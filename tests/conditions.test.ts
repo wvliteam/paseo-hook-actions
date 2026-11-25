@@ -37,6 +37,15 @@ test("legacy conversion preserves wrapped codes and token boundaries", () => {
     }
   }
 });
+test("the default turn-limit rule matches the wrapped proxy error for the codex provider", () => {
+  const error = "[System Error] " + JSON.stringify({ error: {
+    message: "CC Switch local proxy failed; this conversation has reached 100 model turns",
+    type: "invalid_request_error", code: "session_turn_limit_exceeded",
+    provider: "星驰API公益站",
+  } });
+  assert.equal(matchRecoveryRule(DEFAULT_RECOVERY_RULES, "codex", { message: error })?.id, "codex-turn-limit");
+  assert.equal(matchRecoveryRule(DEFAULT_RECOVERY_RULES, "other-provider", { message: error }), undefined);
+});
 
 test("expression is one line with escaped literals and ordered action configuration", () => {
   const rule = recoveryRulesSchema.parse([{

@@ -61,12 +61,19 @@ export class Controller {
       const agent = await read(session.snapshot());
       assertUsable(agent, settings); assertIdle(agent);
       if (event.outcome.kind !== "failed") return;
-      const matchedRule = matchRecoveryRule(settings.rules, agent.provider, event.outcome.error);
+      const errorCandidates = [event.outcome.error];
+      if (agent.lastError && event.outcome.error.message &&
+          (agent.lastError.includes(event.outcome.error.message) || event.outcome.error.message.includes(agent.lastError))) {
+        // Some adapters expose only the outer proxy error in the hook and retain the
+        // complete structured [System Error] envelope in the agent snapshot.
+        errorCandidates.push({ message: agent.lastError });
+      }
+      const matchedRule = matchRecoveryRule(settings.rules, agent.provider, errorCandidates);
       const rule = matchedRule ? structuredClone(matchedRule) : undefined;
       if (!rule || !agent.lastError || !(matchesRuleError(rule, { message: agent.lastError }, agent.provider) ||
         (event.outcome.error.message === agent.lastError && matchesRuleError(rule, event.outcome.error, agent.provider)))) return;
       const page = await read(session.page());
-      if (page.error || page.gap || page.staleCursor) throw new Stop("paused", "无法定位失败时间线");
+      if (page.error || page.reset || page.gap || page.staleCursor) throw new Stop("paused", "无法定位失败时间线");
       const lastUser = userSeq(page.entries);
       if (lastUser < 0) throw new Stop("paused", "无法定位失败前的用户输入");
       const old = await this.store.read(session.id);
@@ -82,7 +89,14 @@ export class Controller {
       const lastErrorSeq = errors.at(-1)?.seqEnd;
       if (!event.turnId && (lastErrorSeq === undefined || lastErrorSeq < lastUser)) return;
       const key = hash(`${session.id}:${event.turnId ?? `${page.epoch}:${lastErrorSeq}:${lastUser}`}`);
-      if (!manual && old && (old.processed.includes(key) || old.phase === "tripped" || !terminal.has(old.phase) || old.phase === "uncertain")) return;
+      const supersedesUncertain = old?.phase === "uncertain" && !!event.turnId &&
+        event.turnId !== old.failedTurnId && event.turnId !== old.resumeTurnId &&
+        page.epoch === old.epoch && !!input &&
+        input.seqEnd > Math.max(old.baselineSeq, old.resumeUserSeq ?? old.baselineSeq) &&
+        inputTurnId(input, old) === event.turnId;
+      if (!manual && old && (old.processed.includes(key) || old.phase === "tripped" ||
+        (!terminal.has(old.phase) && old.phase !== "uncertain") ||
+        (old.phase === "uncertain" && !supersedesUncertain))) return;
       const attempts = (old?.attempts ?? []).filter(at => Date.now() - at < 3600000);
       if (attempts.length >= settings.maxRecoveriesPerHourPerAgent) {
         if (old) { old.phase = "tripped"; old.reason = "已达到每小时恢复次数限制"; old.updatedAt = Date.now(); await this.store.write(old); await session.publish(old); }
