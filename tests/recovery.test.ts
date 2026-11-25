@@ -367,6 +367,40 @@ test("repeat limit trips circuit, including future error events", async t => {
   controller.turn(session.event("resume"), session); await controller.waitIdle();
   assert.equal(session.sent.length, 2);
 });
+test("a distinct new turn can recover after an uncertain incident without retrying its continuation", async t => {
+  const { store, controller, session } = await setup(t);
+  session.mode = "resume-unknown";
+  controller.turn(session.event("failed"), session); await controller.waitIdle();
+  assert.equal((await store.read(session.id))?.phase, "uncertain");
+  assert.equal(session.sent.length, 2);
+
+  // The failed continuation belongs to the unresolved incident and must not start a loop.
+  session.mode = "success";
+  controller.turn(session.event("resume"), session); await controller.waitIdle();
+  assert.equal(session.sent.length, 2);
+
+  // A later user input and a distinct failed turn are a new incident.
+  session.agent = { ...session.agent, status: "error", lastError: failure };
+  session.add({ type: "user_message", text: "new task" }, "new-turn");
+  session.add({ type: "error", message: failure }, "new-turn");
+  controller.turn(session.event("new-turn"), session); await controller.waitIdle();
+  assert.deepEqual(session.sent.map(message => message.text), ["/compact", RESUME_PROMPT, "/compact", RESUME_PROMPT]);
+  assert.equal((await store.read(session.id))?.phase, "recovered");
+});
+test("rule matching falls back to the snapshot error when the hook only has the outer proxy error", async t => {
+  const { store, controller, session } = await setup(t);
+  const fullError = "[System Error] " + JSON.stringify({ error: {
+    message: "CC Switch local proxy failed; this conversation has reached 100 model turns",
+    type: "invalid_request_error", code: LIMIT_CODE,
+  } });
+  session.agent.lastError = fullError;
+  session.add({ type: "error", message: fullError }, "failed");
+  controller.turn(session.event("failed", { kind: "failed", error: {
+    code: "invalid_request_error", message: "CC Switch local proxy failed; this conversation has reached 100 model turns",
+  } }), session);
+  await controller.waitIdle();
+  assert.equal((await store.read(session.id))?.phase, "recovered");
+});
 test("no compact command means no send", async t => {
   const { store, controller, session } = await setup(t); session.compactAvailable = false;
   controller.turn(session.event(), session); await controller.waitIdle();

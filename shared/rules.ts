@@ -94,10 +94,12 @@ export function matchesRuleError(rule: RecoveryRule, error: { code?: string; mes
 }
 
 export function matchRecoveryRule(
-  rules: RecoveryRule[], provider: string, error: { code?: string; message: string },
+  rules: RecoveryRule[], provider: string, error: { code?: string; message: string } | readonly { code?: string; message: string }[],
 ): RecoveryRule | undefined {
+  const errors = Array.isArray(error) ? error as readonly { code?: string; message: string }[] : [error as { code?: string; message: string }];
   return rules.find(rule => rule.enabled &&
-    (rule.conditions || rule.providers.includes("*") || rule.providers.includes(provider)) && matchesRuleError(rule, error, provider));
+    (rule.conditions || rule.providers.includes("*") || rule.providers.includes(provider)) &&
+    errors.some(candidate => matchesRuleError(rule, candidate, provider)));
 }
 
 export function isCompactAction(action: RecoveryAction): boolean {
