@@ -1,0 +1,57 @@
+#!/usr/bin/env node
+// Deterministic local Codex app-server fixture. Never calls a model or reads credentials.
+import { createInterface } from 'node:readline';
+import { appendFileSync } from 'node:fs';
+if (process.argv.includes('--version')) { process.stdout.write('codex-cli 0.150.0\n'); process.exit(0); }
+const threadId = 'recovery-fixture-thread';
+let turns = 0;
+let compacted = false;
+const send = data => process.stdout.write(JSON.stringify(data) + '\n');
+const notify = (method, params) => send({ method, params });
+for await (const line of createInterface({ input: process.stdin })) {
+  let request;
+  try { request = JSON.parse(line); } catch { continue; }
+  if (!request.method || request.id === undefined) continue;
+  const { id, method, params = {} } = request;
+  if (process.env.RECOVERY_FIXTURE_LOG) appendFileSync(process.env.RECOVERY_FIXTURE_LOG, JSON.stringify({ method }) + '\n');
+  let result = {};
+  switch (method) {
+    case 'initialize': result = { userAgent: 'codex/0.150.0' }; break;
+    case 'collaborationMode/list': case 'skills/list': case 'thread/loaded/list': case 'thread/backgroundTerminals/list':
+      result = { data: method === 'thread/loaded/list' ? [threadId] : [], nextCursor: null }; break;
+    case 'model/list': result = { data: [{ id: 'gpt-5.4', model: 'gpt-5.4', displayName: 'Fixture', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: 'fixture' }] }] }; break;
+    case 'config/read': case 'getUserSavedConfig': result = { config: {} }; break;
+    case 'account/read': result = { account: null, requiresOpenaiAuth: false }; break;
+    case 'thread/start': result = { thread: { id: threadId, turns: [] }, model: 'gpt-5.4' }; break;
+    case 'thread/resume': case 'thread/read': result = { thread: { id: threadId, turns: [] } }; break;
+    case 'turn/start': {
+      const turnId = `fixture-turn-${++turns}`;
+      result = { turn: { id: turnId } };
+      setTimeout(() => {
+        notify('turn/started', { threadId, turnId });
+        setTimeout(() => {
+          if (!compacted) {
+            const message = JSON.stringify({ error: { code: 'session_turn_limit_exceeded', message: 'fixture turn limit' } });
+            notify('turn/completed', { threadId, turn: { id: turnId, status: 'failed', error: { message } } });
+          } else {
+            notify('item/completed', { threadId, turnId, item: { type: 'agentMessage', id: 'fixture-answer', text: 'RECOVERY_FIXTURE_SUCCESS' } });
+            notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed', error: null } });
+          }
+        }, 80);
+      }, 10);
+      break;
+    }
+    case 'thread/compact/start': {
+      compacted = true;
+      setTimeout(() => {
+        notify('item/started', { threadId, turnId: 'fixture-compaction', item: { type: 'contextCompaction', id: 'fixture-compaction-item' } });
+        setTimeout(() => {
+          notify('item/completed', { threadId, turnId: 'fixture-compaction', item: { type: 'contextCompaction', id: 'fixture-compaction-item' } });
+          notify('thread/compacted', { threadId, turnId: 'fixture-compaction' });
+        }, 80);
+      }, 10);
+      break;
+    }
+  }
+  send({ id, result });
+}

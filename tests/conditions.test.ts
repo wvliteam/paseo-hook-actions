@@ -1,0 +1,50 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { conditionGroupsSchema, matchConditions } from "../shared/conditions";
+import { DEFAULT_RECOVERY_RULES, initialConditions, matchRecoveryRule, recoveryRulesSchema, ruleExpression } from "../shared/rules";
+
+test("groups use AND within a group and OR between groups", () => {
+  const groups = conditionGroupsSchema.parse([
+    [{ field: "provider", op: "equal", value: "codex" }, { field: "error.code", op: "equal", value: "limit" }],
+    [{ field: "error.message", op: "contains", value: "try later" }],
+  ]);
+  assert.equal(matchConditions(groups, "codex", "failed", ["limit"]), true);
+  assert.equal(matchConditions(groups, "claude", "failed", ["limit"]), false);
+  assert.equal(matchConditions(groups, "claude", "Please TRY LATER", []), true);
+});
+
+test("wildcard treats punctuation as literal and regex validates syntax", () => {
+  const groups = conditionGroupsSchema.parse([[{ field: "error.message", op: "wildcard", value: "error [x].*" }]]);
+  assert.equal(matchConditions(groups, "codex", "error [x].details", []), true);
+  assert.equal(matchConditions(groups, "codex", "error xZdetails", []), false);
+  assert.equal(conditionGroupsSchema.safeParse([[{ field: "error.message", op: "regex", value: "[" }]]).success, false);
+  assert.equal(matchConditions([[{ field: "error.message", op: "regex", value: "^timeout [0-9]+$" }]], "codex", "timeout 42", []), true);
+});
+
+test("not_equal checks all codes and a missing code never counts as inequality", () => {
+  const groups = conditionGroupsSchema.parse([[{ field: "error.code", op: "not_equal", value: "limit" }]]);
+  assert.equal(matchConditions(groups, "codex", "failed", ["busy", "limit"]), false);
+  assert.equal(matchConditions(groups, "codex", "failed", ["busy"]), true);
+  assert.equal(matchConditions(groups, "codex", "failed", []), false);
+});
+
+test("legacy conversion preserves wrapped codes and token boundaries", () => {
+  const original = DEFAULT_RECOVERY_RULES[0];
+  const converted = recoveryRulesSchema.parse([{ ...original, providers: ["*"], conditions: initialConditions(original) }]);
+  for (const provider of ["codex", "claude"]) {
+    for (const message of ['HTTP 400: {"code":"session_turn_limit_exceeded"}', "session_turn_limit_exceeded", "session_turn_limit_exceeded_fake", "other"]) {
+      assert.equal(!!matchRecoveryRule(converted, provider, { message }), !!matchRecoveryRule([original], provider, { message }));
+    }
+  }
+});
+
+test("expression is one line with escaped literals and ordered action configuration", () => {
+  const rule = recoveryRulesSchema.parse([{
+    ...DEFAULT_RECOVERY_RULES[0], conditions: [[{ field: "error.message", op: "regex", value: 'a"b\\c\nd' }]],
+    actions: [{ type: "command", command: "compact" }, { type: "prompt", prompt: "Check progress" }, { type: "continue", prompt: "Continue\ncarefully" }],
+  }])[0];
+  const expression = ruleExpression(rule);
+  assert.equal(expression.includes("\n"), false);
+  assert.ok(expression.includes('command("/compact") -> prompt(r"Check progress") -> continue(r"Continue\\ncarefully")'));
+  assert.equal(recoveryRulesSchema.safeParse([{ ...rule, actions: [{ type: "command", command: "unknown" }] }]).success, false);
+});
