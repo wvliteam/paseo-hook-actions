@@ -1,0 +1,20 @@
+node_modules/
+.test-data/
+*.tsbuildinfo
+preview/dist/
+output/
+.playwright-cli/
+
+# Local tooling and generated analysis
+.codegraph/
+graphify-out/
+task_plan.md
+findings.md
+progress.md
+
+# Local settings and credentials
+.DS_Store
+.env
+.env.*
+!.env.example
+*.log
