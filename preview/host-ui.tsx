@@ -1,4 +1,5 @@
 import { Children, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import type { IconProps, ModalContentProps, ModalProps, SettingsSectionProps, SettingsSelectProps, SettingsSwitchProps } from "@getpaseo/plugin/client/ui";
 
 // Browser equivalents for controls supplied at runtime by the Paseo host.
@@ -35,16 +36,16 @@ export function SettingsSwitch({ label, hint, error, value, onValueChange, disab
 
 function PreviewModal({ title, open, onOpenChange, children }: ModalProps) {
   if (!open) return null;
-  return <div className="rule-select-backdrop" onClick={() => onOpenChange(false)}>
+  return createPortal(<div className="rule-select-backdrop" onClick={() => onOpenChange(false)}>
     <section className="rule-select-dialog" role="dialog" aria-modal="true" aria-label={title} onClick={event => event.stopPropagation()}>
       <header><strong>{title}</strong><button aria-label="关闭" onClick={() => onOpenChange(false)}>×</button></header>
       {children}
     </section>
-  </div>;
+  </div>, document.getElementById("preview-overlays")!);
 }
 
-function PreviewModalContent({ children }: ModalContentProps) {
-  return <div className="rule-select-options">{children}</div>;
+function PreviewModalContent({ children, scrollable = true }: ModalContentProps) {
+  return <div className={scrollable ? "rule-select-options" : "rule-modal-viewport"}>{children}</div>;
 }
 
 export const Modal = Object.assign(PreviewModal, { Content: PreviewModalContent });
@@ -53,6 +54,6 @@ export function Icon({ name, size = 18, color = "currentColor" }: IconProps) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
     {name === "Search" ? <><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4" /></> : name === "ChevronDown" ? <path d="m6 9 6 6 6-6" /> : name === "GripVertical" ? <>
       {[5, 12, 19].flatMap(y => [9, 15].map(x => <circle key={`${x}-${y}`} cx={x} cy={y} r="1" />))}
-    </> : <path d="M6 6h12v12H6z" />}
+    </> : name === "Pencil" ? <><path d="m16 3 5 5L8 21H3v-5Z" /><path d="m14 5 5 5" /></> : name === "Trash2" ? <><path d="M3 6h18M9 6V4h6v2M5 6l1 15h12l1-15M10 10v7M14 10v7" /></> : <path d="M6 6h12v12H6z" />}
   </svg>;
 }

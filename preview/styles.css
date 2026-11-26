@@ -24,9 +24,9 @@ h1 { font-size: 25px; font-weight: 650; letter-spacing: -.025em; margin: 0 0 8px
 h2 { font-size: 14px; margin: 0; font-weight: 600; }
 .settings-section { min-width: 0; }
 .settings-card { border: 1px solid var(--border); border-radius: 10px; background: var(--surface0); overflow: hidden; }
-.settings-card-item { min-width: 0; padding: 16px 20px; }
+.settings-card-item { min-width: 0; }
 .settings-card-item + .settings-card-item { border-top: 1px solid var(--border); }
-.settings-control { min-width: 0; width: 100%; display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; font-size: 13px; }
+.settings-control { min-width: 0; width: 100%; display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; font-size: 13px; padding: 16px; }
 .control-copy { display: flex; flex: 1 1 145px; flex-direction: column; gap: 5px; line-height: 1.5; }
 .control-copy small { color: var(--foregroundMuted); font-size: 12px; }
 .settings-control select { flex: 1 1 145px; min-width: 0; max-width: 100%; width: 100%; min-height: 38px; padding: 8px 30px 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface0); color: var(--foreground); font-size: 12px; text-overflow: ellipsis; }
@@ -36,6 +36,9 @@ h2 { font-size: 14px; margin: 0; font-weight: 600; }
 .rule-select-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--border); font-size: 14px; }
 .rule-select-dialog header button { width: 28px; height: 28px; border: 0; border-radius: 6px; background: transparent; color: var(--foregroundMuted); font-size: 20px; }
 .rule-select-options { display: grid; gap: 6px; padding: 10px; }
+.rule-select-dialog:has(> .rule-modal-viewport) { display: flex; flex-direction: column; height: min(860px, 85vh); max-height: 90vh; overflow: hidden; }
+.rule-select-dialog:has(> .rule-modal-viewport) > header { flex: none; }
+.rule-modal-viewport { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .settings-switch { flex-wrap: nowrap; }
 .settings-switch .control-copy { flex-basis: auto; }
 .settings-switch input { appearance: none; flex: 0 0 34px; width: 34px; height: 20px; margin: 0; padding: 2px; border: 0; border-radius: 20px; background: var(--surface2); cursor: pointer; }
@@ -44,5 +47,5 @@ h2 { font-size: 14px; margin: 0; font-weight: 600; }
 .settings-switch input:checked::before { transform: translateX(14px); }
 .preview-footer { font-size: 11px; line-height: 1.8; color: var(--foregroundMuted); border-top: 1px solid var(--border); margin-top: 26px; padding-top: 16px; }
 @media (min-width: 720px) { .settings-card-item > .settings-control > select { flex: 0 1 260px; } }
-@media (max-width: 719px) { .preview-toolbar { padding: 10px 16px; } .preview-note, .save-status { display: none; } .preview-main { padding: 24px 16px 20px; } .page-heading { gap: 12px; margin-bottom: 24px; } .heading-icon { flex: 0 0 44px; width: 44px; height: 44px; border-radius: 9px; } h1 { font-size: 21px; } .page-heading p { font-size: 12px; } .eyebrow { font-size: 9px; } .settings-card-item { padding: 14px; } }
+@media (max-width: 719px) { .preview-toolbar { padding: 10px 16px; } .preview-note, .save-status { display: none; } .preview-main { padding: 24px 16px 20px; } .page-heading { gap: 12px; margin-bottom: 24px; } .heading-icon { flex: 0 0 44px; width: 44px; height: 44px; border-radius: 9px; } h1 { font-size: 21px; } .page-heading p { font-size: 12px; } .eyebrow { font-size: 9px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before { transition: none !important; } }

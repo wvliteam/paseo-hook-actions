@@ -41,6 +41,7 @@ function App() {
       <RecoverySettingsScreen theme={theme} layout={{ compact, platform: "web" }} host={{ id: "h5-preview", label: "H5 预览" }} />
       <footer className="preview-footer">复用插件配置页与规则编辑器；宿主控件使用 Web 适配，保存仅作用于当前浏览器。</footer>
     </main>
+    <div id="preview-overlays" />
   </div>;
 }
 
