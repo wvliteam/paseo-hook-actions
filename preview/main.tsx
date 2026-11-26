@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { RecoverySettingsScreen } from "../client/settings";
 import { PreviewSettingsProvider, usePreviewSettings } from "./settings-store";
+import hookSvg from "../client/hook.svg?raw";
 import "./styles.css";
 
 const themes: Record<"light" | "dark", PluginSurfaceProps["theme"]> = {
@@ -34,8 +35,8 @@ function App() {
     </div>
     <main className="preview-main">
       <header className="page-heading">
-        <div className="heading-icon" aria-hidden="true"><svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z" /><path d="m8.5 12 2.3 2.3 4.7-4.7" /></svg></div>
-        <div><div className="eyebrow">PASEO / RECOVERY RULES</div><h1>自定义规则管理</h1><p>设置匹配条件，编排恢复动作，在原会话中继续任务。</p></div>
+        <div className="heading-icon" aria-hidden="true" dangerouslySetInnerHTML={{ __html: hookSvg }} />
+        <div><div className="eyebrow">HOOKS / CONDITIONS / ACTIONS</div><h1>Paseo Hook Actions</h1><p>配置触发条件，按规则执行动作链。</p></div>
       </header>
       <RecoverySettingsScreen theme={theme} layout={{ compact, platform: "web" }} host={{ id: "h5-preview", label: "H5 预览" }} />
       <footer className="preview-footer">复用插件配置页与规则编辑器；宿主控件使用 Web 适配，保存仅作用于当前浏览器。</footer>

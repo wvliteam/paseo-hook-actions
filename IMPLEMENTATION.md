@@ -2,11 +2,13 @@
 
 ## 规则化实现
 
-新增 shared/rules.ts，集中定义规则 schema、默认规则和匹配函数。Controller 不再按固定错误码筛选；改为按 provider 与错误条件选择第一条匹配规则。runRecovery 根据动作是否包含 compact 选择压缩路径或直接续执行路径，续执行内容来自规则。
+shared/rules.ts 集中定义规则 schema、默认规则和匹配函数；shared/conditions.ts 定义条件组与运算符。Controller 按列表顺序选择第一条启用且匹配的规则。runRecovery 逐步执行最多 8 步动作链，每步确认完成后才进入下一步：command 当前仅支持 compact，prompt 与 continue 向原会话发送配置文本并观察对应回合，continue 预填接续任务提示。旧 providers/trigger 格式仍兼容。
 
 settings schema 为版本 2，migratePreferences 将 v1 allowedProviders 转入默认规则并保留原有开关和限制。规则为空列表表示不自动匹配任何错误。journal 的可选 rule 字段兼容旧记录，并保存新 incident 的规则快照，包括配置提示。任何消息发送后发生未知错误都记为 uncertain，包括不执行 compact 的路径。
 
-设置屏提供 JSON 规则草稿编辑、校验、显式保存和载入默认规则。草稿保存使用开始编辑时的完整设置与 revision；并发修改会拒绝保存并保留草稿。运行中删除、关闭或修改当前规则时暂停后续动作。
+设置屏提供可视化规则列表、搜索、启停筛选、AND/OR 条件构建器、动作增删与上移、只读表达式预览、校验、显式保存和载入默认规则。桌面表格和紧凑卡片均显示优先级与单个六点排序手柄，手柄触控区域为 48×48。PanResponder 在手柄内处理长按与拖动，测量可见行位置并按行中心选择落点；松手后按规则 ID 插入完整列表，取消或上下文变化时撤销拖动。手机手势约 350 毫秒后激活，提前滑动不会排序，桌面鼠标拖动直接激活。轻点或键盘激活手柄打开完整列表的位置选择器，支持不拖动排序和移动筛选隐藏的优先级。只有一条规则时禁用手柄。草稿保存使用开始编辑时的完整设置与 revision；并发修改会拒绝保存并保留草稿。运行中删除、关闭或修改当前规则时暂停后续动作。
+
+Controller 提供同步的压缩槽位申请及幂等释放函数。runRecovery 在每次 compact 前等待槽位，同时检查取消、外部输入、设置与会话状态；压缩和结算窗口确认结束后在 finally 中释放。prompt/continue 不占槽，动作链中的下一次 compact 需重新申请；失败、取消和超时路径也通过 finally 释放已取得的槽位。
 
 每次实际发送前重新核验全局开关与命中规则的完整快照，覆盖命令能力查询和 journal 写入期间的规则变化。provider 字段沿用 v1 的非空字符串列表校验，以保留旧设置接受的数量、长度和拼写。
 
@@ -27,18 +29,20 @@ journal 的可选 lastFailure 保存失败 turn ID、输入序号、错误码及
 | shared/error.ts | 识别结构化或封装文本中的 session_turn_limit_exceeded |
 | shared/contracts.ts | 状态/设置 Zod schema、RPC contract、状态文案及设置默认值 |
 | index.client.tsx | 注册设置页、agent panel、时间线 renderer、slash commands 和 Command Center action |
-| client/settings.tsx | 自动恢复开关和可编辑设置 |
+| client/settings.tsx | 自动规则总开关和可视化规则编辑器 |
+| client/rule-builder.tsx | 可视化 AND/OR 条件、动作链编辑和表达式预览 |
+| client/rule-order-control.tsx、client/rule-order.ts | 拖动手柄、行测量与落点反馈、按 ID 插入完整规则列表 |
 | client/status.tsx | agent 状态面板及时间线状态行 |
 | tests/recovery.test.ts | 错误识别、恢复状态机、停止条件和 journal 行为测试 |
 | tests/daemon-smoke.ts、tests/fake-codex.mjs | 隔离 Paseo daemon 与假 Codex app-server 的集成验证 |
 
 ## 运行时流程
 
-1. agent.turn.after hook 把失败事件交给 Controller。Controller 仅接受 failed outcome 中可识别的轮次上限错误，并排除后台 agent。
+1. agent.turn.after hook 把失败事件交给 Controller。Controller 仅接受 failed outcome 中命中启用规则的错误，并排除后台 agent。默认规则识别轮次上限错误。
 2. Controller 获取 agent 快照和尾部时间线，确认最近用户消息与失败 turn 对得上，检查设置、错误字段、状态、权限、provider、配置摘要和 compact 命令可用性。使用事件 turn ID 优先关联；缺少时以时间线错误条目辅助核对。
 3. 通过 Store 获得 agent 锁，写入 incident journal 和 compact message ID，再开始观察 timeline 和 turn lifecycle。compact dispatch 前再次核对状态与设置。
-4. Session.send("/compact", messageId) 向原 agent 提交 provider 原生命令。插件等待非自动 compaction completed 时间线项。结束后保留 1 秒结算窗口，允许紧随其后的 failed/canceled 事件到达；出现错误或取消则暂停。
-5. compact 完成后再次检查 agent idle、配置与时间线，再提交固定续执行提示。提示的 user timeline entry 和下一次 turn_started 事件用于关联续执行 turn。
+4. compact 步骤取得并发槽位后，Session.send("/compact", messageId) 向原 agent 提交 provider 原生命令。插件等待非自动 compaction completed 时间线项。结束后保留 1 秒结算窗口，允许紧随其后的 failed/canceled 事件到达；出现错误或取消则暂停。离开该步骤即释放槽位。
+5. compact 完成后再次检查 agent idle、配置与时间线，再提交规则中配置的续执行提示。提示的 user timeline entry 和下一次 turn_started 事件用于关联续执行 turn。
 6. 等待关联 turn 完成、失败、取消、权限请求或超时。完成转 recovered；再次出现轮次上限转 tripped；其他错误转 paused；无法确认时转 uncertain。
 
 Live timeline 观察与增量 refetch 同时使用，以覆盖订阅前后产生的事件。遇到 gap、epoch 替换、stale cursor、subscription 恢复或读取失败时按不确定处理。事件队列超过保留窗口也会丢失并触发停止保护。
@@ -59,21 +63,21 @@ Controller 第一次连接 Paseo 时 reconcile 未完成 journal：有 compactSe
 
 | 设置 | 默认值 | 当前设置页 |
 | --- | ---: | --- |
-| enabled | true | 开关 |
-| rules | 默认 Codex compact-first 规则 | JSON 编辑器 |
-| compactTimeoutMs | 120000（2 分钟） | 30 秒至 10 分钟 |
+| enabled | true | “插件设置”中的“启用自动规则”总开关 |
+| rules | 默认 Codex compact-first 规则 | 可视化条件、动作链与规则优先级编辑器 |
+| compactTimeoutMs | 120000（2 分钟） | 内部保护，不提供编辑入口 |
 | settleWindowMs | 1000（1 秒） | 不可编辑 |
-| resumeObservationTimeoutMs | 600000（10 分钟） | 1 分钟至 60 分钟 |
-| maxRecoveriesPerHourPerAgent | 3 | 每小时 1、2、3、5 或 10 次 |
+| resumeObservationTimeoutMs | 600000（10 分钟） | 内部保护，不提供编辑入口 |
+| maxRecoveriesPerHourPerAgent | 3 | 内部保护，不提供编辑入口 |
 | maxConcurrentCompactions | 2 | 不可编辑 |
 
-Settings 使用 scope: host 保存。Agent panel 调用 recovery.inspect、recovery.retry、recovery.cancel；slash commands 分别是 /turn-limit-status、/turn-limit-retry、/turn-limit-cancel。所有 RPC 只传 agent ID，实际 agent 操作留在 daemon 端执行。
+Settings 使用 scope: host 保存。“规则配置”页仅暴露自动规则总开关和规则编辑器；移除超时与恢复次数控件不更改 settings schema 或版本，已有保护参数继续使用，保存开关或规则时保留这些字段。Agent panel 调用 recovery.inspect、recovery.retry、recovery.cancel；slash commands 分别是 /turn-limit-status、/turn-limit-retry、/turn-limit-cancel。所有 RPC 只传 agent ID，实际 agent 操作留在 daemon 端执行。
 
 ## 验证
 
 运行：npm run typecheck、npm test、npx tsx tests/daemon-smoke.ts。
 
-已记录的验证结果：TypeScript typecheck 通过，40 项单元测试通过，隔离 daemon 的 fake Codex app-server smoke test 通过。新增回归覆盖发送前规则变更、重启后的结构化错误码手动重试、旧证据失效和 v1 provider 设置迁移。Smoke test 确认插件识别轮次上限错误后仅发送一次原生 compact 和一次续执行提示，不会访问真实供应商网络。
+单元测试覆盖条件匹配、动作链、防重、取消、发送前规则变更、重启后的结构化错误码手动重试、旧证据失效和 v1 provider 设置迁移。并发回归检查压缩槽位不会被后续提示占用、每个压缩步骤重新遵守上限及退出时释放。Smoke test 使用隔离 daemon 和 fake Codex app-server，检查默认规则仅发送一次原生 compact 和一次续执行提示，不访问真实供应商网络。测试结果以当前版本实际执行的报告为准。
 
 ## 已知限制
 
