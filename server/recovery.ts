@@ -1,3 +1,4 @@
+import { boundList } from "../shared/hook-actions";
 import { isCompactAction } from "../shared/rules";
 import type { PaseoAgent } from "@getpaseo/client";
 import type { Phase, RecoverySettings } from "../shared/contracts";
@@ -173,17 +174,35 @@ export async function runRecovery(
     const settings = await readSettings();
     if (!settings.enabled) throw new Stop("paused", "自动恢复已关闭");
     const currentRule = settings.rules.find(value => value.id === rule.id);
-    if (!currentRule || !currentRule.enabled || stable(currentRule) !== stable(rule)) {
+    if (!currentRule || !currentRule.enabled || (record.ruleConfigHash ? hash(stable([currentRule, boundList(currentRule, settings.actionLists)])) !== record.ruleConfigHash : stable(currentRule) !== stable(rule))) {
       throw new Stop("paused", "恢复规则发生变化，已停止后续自动动作");
     }
     if (signal.aborted) throw new Stop("paused", "自动恢复已取消");
     return settings;
+  };
+  const prepareSend = async (index: number, id: string) => {
+    await store.rememberRecoveryMessage(session.id, id);
+    const status = record.steps?.[index];
+    if (status) {
+      status.deliveryId = id;
+      status.submission = "unknown";
+      status.state = "提交结果待确认";
+      await store.write(record);
+    }
+    try {
+      await checkSettings();
+      inbox.guard();
+    } catch (error) {
+      if (status) { status.state = "未提交"; delete status.submission; }
+      throw error;
+    }
   };
   const fence = async () => {
     inbox.guard();
     const settings = await checkSettings();
     const agent = await read(session.snapshot());
     assertUsable(agent, settings);
+    if (rule.workspaceIds && !rule.workspaceIds.includes(agent.workspaceId ?? "")) throw new Stop("paused", "会话工作区发生变化");
     if (configHash(agent) !== record.configHash) throw new Stop("paused", "会话配置发生变化，已暂停自动续执行");
     await scan(); inbox.guard();
     return agent;
@@ -215,9 +234,10 @@ export async function runRecovery(
       record.resumeSentAt = null;
       record.resumeTurnId = null;
       record.resumeUserSeq = null;
-      if (actionIndex > 0) {
-        record.compactMessageId = "tlr-compact-" + record.incidentId + "-" + actionIndex;
-        record.resumeMessageId = "tlr-resume-" + record.incidentId + "-" + actionIndex;
+      const stepRecord = record.steps?.[actionIndex];
+      if (stepRecord?.stepId || actionIndex > 0) {
+        record.compactMessageId = "tlr-compact-" + record.incidentId + "-" + (stepRecord?.stepId ?? actionIndex);
+        record.resumeMessageId = "tlr-resume-" + record.incidentId + "-" + (stepRecord?.stepId ?? actionIndex);
       }
       if (needsCompact) {
         if (!(await read(session.commands()))) throw new Stop("paused", "当前会话未提供 compact 命令");
@@ -229,7 +249,9 @@ export async function runRecovery(
           inbox.guard();
           await checkSettings();
           inbox.guard();
+          await prepareSend(actionIndex, record.compactMessageId);
           await read(session.send("/compact", record.compactMessageId));
+          if (stepRecord) stepRecord.submission = "accepted";
           await step("compact_waiting");
           const compactDeadline = Date.now() + settings.compactTimeoutMs;
           while (true) {
@@ -244,7 +266,7 @@ export async function runRecovery(
           assertIdle(await fence());
         } finally { releaseCompact(); }
       }
-      if (needsCompact) continue;
+      if (needsCompact) { if (record.steps) record.steps[actionIndex].state = "已完成"; continue; }
       if (action.type !== "continue" && action.type !== "prompt") throw new Stop("paused", "不支持的动作类型");
       const continuation = action;
       let completed = false;
@@ -253,7 +275,9 @@ export async function runRecovery(
       inbox.guard();
       await checkSettings();
       inbox.guard();
+      await prepareSend(actionIndex, record.resumeMessageId);
       await read(session.send(continuation.prompt, record.resumeMessageId));
+      if (stepRecord) stepRecord.submission = "accepted";
       await step("resume_waiting");
       const resumeDeadline = Date.now() + settings.resumeObservationTimeoutMs;
       while (Date.now() < resumeDeadline) {
@@ -263,6 +287,7 @@ export async function runRecovery(
           const outcome = inbox.outcomes.find(value => value.turnId === record.resumeTurnId)?.outcome;
           if (outcome) {
             if (outcome.kind === "completed") { completed = true; break; }
+            if (record.steps) record.steps[actionIndex].state = outcome.kind === "failed" ? "失败" : "已取消";
             if (outcome.kind === "failed" && record.resumeUserSeq !== null) {
               record.lastFailure = {
                 turnId: record.resumeTurnId, inputSeq: record.resumeUserSeq,
@@ -277,6 +302,7 @@ export async function runRecovery(
         if (record.phase !== phase) await step(phase);
         await inbox.waitForChange(pollMs, signal);
       }
+      if (completed && record.steps) record.steps[actionIndex].state = "已完成";
       if (!completed) throw new Stop("uncertain", "未在限定时间内确认续执行结果，未重发提示");
       assertIdle(await fence());
     }

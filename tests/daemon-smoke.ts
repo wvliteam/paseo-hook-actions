@@ -4,8 +4,11 @@ import { mkdtemp, readFile, writeFile, mkdir, readdir, rm } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer } from "node:net";
-import { createPaseoClient } from "@getpaseo/client";
-import { STATUS_KEY } from "../shared/contracts";
+import { createServer as createWebhook } from "node:http";
+import type { AddressInfo } from "node:net";
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { createPaseoApi } from "@getpaseo/client";
+import { PLUGIN_ID, STATUS_KEY, settingsSchema } from "../shared/contracts";
 
 const home = await mkdtemp(join(tmpdir(), "paseo-recovery-daemon-"));
 const server = createServer();
@@ -23,7 +26,8 @@ const child = spawn("paseo", ["daemon", "run", "--home", home], { env: { ...proc
 let output = "";
 child.stdout.on("data", b => { output = (output + b).slice(-20000); });
 child.stderr.on("data", b => { output = (output + b).slice(-20000); });
-const client = createPaseoClient({ url: `ws://127.0.0.1:${port}/ws`, connectTimeoutMs: 5000, reconnect: { enabled: false } });
+const daemon = new DaemonClient({ clientId: "hook-actions-fixture", clientType: "cli", url: `ws://127.0.0.1:${port}/ws`, connectTimeoutMs: 5000, reconnect: { enabled: false } });
+const client = createPaseoApi(daemon);
 const pause = (ms: number) => new Promise(r => setTimeout(r, ms));
 console.log("Isolated daemon home:", home);
 try {
@@ -36,7 +40,7 @@ try {
   assert.ok(connected, "isolated daemon did not become ready: " + output);
   const install = execFileSync("paseo", ["plugin", "install", resolve("."), "--home", home], { encoding: "utf8", env: { ...process.env, PASEO_HOME: home }, timeout: 60000 });
   console.log(install.trim());
-  await client.connect();
+  await daemon.connect();
   const agent = await client.agents.create({ config: { provider: "codex/gpt-5.4" }, cwd: join(home, "workspace"), title: "Recovery isolated fixture" });
   await agent.send("Trigger local recovery fixture.");
   let phase: unknown;
@@ -55,12 +59,142 @@ try {
   const data = join(home, "plugin-data", "paseo-turn-limit-recovery");
   assert.ok((await readdir(data)).some(n => n.endsWith(".json")));
   console.log("PASS: real daemon hook -> native compact -> one continuation -> recovered; correct daemon home");
+  const saved = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string; values: unknown };
+  const library = await daemon.invokePluginRpc(PLUGIN_ID, "settings.action-templates.read", {}) as { revision: string; values: unknown };
+  assert.deepEqual(library.values, { templates: [] });
+  const templates = [{ name: "通知正文", action: { type: "notify", text: "请查看会话", target: "" } }];
+  const writeTemplate = (revision: string) => daemon.invokePluginRpc(PLUGIN_ID, "settings.action-templates.write", { revision, values: { templates } }) as Promise<{ status: string }>;
+  assert.equal((await writeTemplate(library.revision)).status, "saved");
+  assert.equal((await writeTemplate(library.revision)).status, "conflict");
+  const reread = await daemon.invokePluginRpc(PLUGIN_ID, "settings.action-templates.read", {}) as { values: unknown };
+  assert.deepEqual(reread.values, { templates });
+  console.log("PASS: host saves partial action templates independently and rejects stale writes");
+  const values = settingsSchema.parse(saved.values);
+  values.hookRules = [{ id: "success-note", event: "completed", enabled: true, providers: ["codex"], actions: [{ type: "note", text: "Fixture note" }] }];
+  const result = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.write", { revision: saved.revision, values }) as { status: string };
+  assert.equal(result.status, "saved");
+  const receipt = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.user-input", { agentId: agent.id });
+  assert.equal(typeof receipt, "string");
+  await agent.send("Confirmed user task", { messageId: String(receipt) });
+  let noted = false;
+  for (let i = 0; i < 40; i++) {
+    const page = await agent.timeline.refetch({ direction: "tail", projection: "canonical", limit: 200, wholeTurns: true });
+    const notes = page.entries.filter(row => row.item.type === "plugin" && row.item.kind === "hook-note");
+    if (notes.length === 1) { noted = true; break; }
+    if (i === 39) console.log("Fixture turn evidence", page.entries.map(row => [row.seqEnd, row.turnId, row.item.type, row.item.type === "user_message" && row.item.clientMessageId]));
+    await pause(200);
+  }
+  assert.ok(noted, "confirmed user turn should append one fixed note");
+  const after = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line).method);
+  assert.equal(after.filter(m => m === "turn/start").length, 3, "writing the note starts zero model turns");
+  console.log("PASS: confirmed user input -> one note, zero additional model turns");
+  const ready = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
+  await agent.refresh();
+  assert.ok(agent.workspaceId);
+  values.hookRules = [{ ...values.hookRules[0], id: "one-followup", workspaceIds: [agent.workspaceId], actions: [{ type: "prompt", prompt: "Fixture followup" }] }];
+  assert.equal((await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.write", { revision: ready.revision, values }) as { status: string }).status, "saved");
+  const input = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.user-input", { agentId: agent.id });
+  await agent.send("Second confirmed task", { messageId: String(input) });
+  let confirmed = false;
+  for (let i = 0; i < 40; i++) {
+    const history = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.history", { agentId: agent.id }) as { state: string; ruleId: string }[];
+    if (history.some(e => e.ruleId === "one-followup" && e.state === "confirmed")) { confirmed = true; break; }
+    if (i === 39) {
+      const page = await agent.timeline.refetch({ direction: "tail", projection: "canonical", limit: 200, wholeTurns: true });
+      console.log("Fixture correlation", history, page.entries.map(r => [r.seqEnd, r.turnId, r.item.type, r.item.type === "tool_call" ? r.item.callId : r.item.type === "user_message" ? r.item.clientMessageId : ""]));
+    }
+    await pause(200);
+  }
+  assert.ok(confirmed, "followup terminal event should settle the originating execution");
+  const finalMethods = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line).method);
+  assert.equal(finalMethods.filter(m => m === "turn/start").length, 5);
+  console.log("PASS: workspace-scoped user success -> exactly one confirmed model followup");
+  const beforeCreate = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
+  values.rules = [];
+  values.hookRules = [{ id: "startup", event: "create", enabled: true, workspaceIds: [agent.workspaceId], providers: ["codex"], actions: [{ type: "instruction", text: "HOOK_STARTUP_FIXTURE" }, { type: "env", key: "HOOK_COMBINED", value: "yes" }] }];
+  assert.equal((await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.write", { revision: beforeCreate.revision, values }) as { status: string }).status, "saved");
+  const created = await client.workspaces.ref(agent.workspaceId).agents.create({ config: { provider: "codex/gpt-5.4" }, title: "Startup fixture", prompt: "Initial user task" });
+  let initialized = false;
+  for (let i = 0; i < 30; i++) {
+    const calls = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    if (calls.filter(c => c.method === "turn/start").length >= 6) {
+      assert.equal(calls.filter(c => c.method === "turn/start").length, 6);
+      initialized = calls.some(c => c.hasStartupInstruction && c.hasStartupEnv);
+      break;
+    }
+    await pause(250);
+  }
+  assert.ok(initialized, "startup instruction should reach the provider before the initial task");
+  console.log("PASS: creation with initial user task receives combined system instructions and environment without an extra turn");
+  const beforeEvents = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
+  values.hookRules = [{ id: "started-title", enabled: true, event: "started", providers: ["*"],
+    tests: [[{ field: "agent.title", op: "contains", value: "Startup fixture" }]], actions: [{ type: "note", text: "NEW_RULE_HIT" }] }];
+  assert.equal((await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.write", { revision: beforeEvents.revision, values }) as { status: string }).status, "saved");
+  await created.send("Check the predefined start rule.");
+  let matched = false;
+  for (let i = 0; i < 40; i++) {
+    const page = await created.timeline.refetch({ direction: "tail", limit: 100, projection: "canonical" });
+    if (page.entries.some(e => e.item.type === "plugin" && e.item.kind === "hook-note" && JSON.stringify(e.item.data).includes("NEW_RULE_HIT"))) {
+      matched = true; break;
+    }
+    await pause(200);
+  }
+  assert.ok(matched, "the configured native start hook should match the title and append the note");
+  console.log("PASS: saved trigger + typed condition + action dispatch on the next real daemon turn");
+  const deliveries: { event: string; text: string; agentId: string; deliveryId: string }[] = [];
+  const webhook = createWebhook(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    deliveries.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    response.writeHead(204).end();
+  });
+  await new Promise<void>(resolve => webhook.listen(0, "127.0.0.1", resolve));
+  try {
+    const feedbackDir = join(home, "feedback-workspace");
+    await mkdir(feedbackDir);
+    const failed = await client.agents.create({ config: { provider: "codex/gpt-5.4" }, cwd: feedbackDir, title: "Feedback-only fixture" });
+    await failed.refresh();
+    assert.ok(failed.workspaceId);
+    assert.notEqual(failed.workspaceId, agent.workspaceId);
+    const current = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
+    const fallback = { ...settingsSchema.parse({}).rules[0], workspaceIds: [failed.workspaceId] };
+    values.hookRules = [];
+    values.targets = [{ id: "test-webhook", kind: "webhook", url: "http://127.0.0.1:" + (webhook.address() as AddressInfo).port }];
+    values.rules = [{ ...fallback, id: "feedback-only", actions: [
+      { type: "note", text: "Failure observed" },
+      { type: "notify", target: "test-webhook", text: "{{error.code}}", substitute: true },
+    ] }, fallback];
+    const written = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.write", { revision: current.revision, values }) as { status: string };
+    assert.equal(written.status, "saved");
+    const countCalls = async () => {
+      const calls = (await readFile(log, "utf8")).trim().split("\n").map(row => JSON.parse(row).method);
+      return [calls.filter(m => m === "turn/start").length, calls.filter(m => m === "thread/compact/start").length];
+    };
+    const [turns, compacts] = await countCalls();
+    await failed.send("Trigger one failure");
+    let run;
+    for (let i = 0; i < 50; i++) {
+      const history = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.history", { agentId: failed.id }) as { ruleId: string; state: string; steps: { type: string; deliveryId: string }[] }[];
+      run = history.find(row => row.ruleId === "feedback-only" && row.state === "confirmed");
+      if (run) break;
+      await pause(200);
+    }
+    assert.ok(run, "the first matching failure rule must finish both feedback steps");
+    assert.deepEqual(run.steps.map(s => s.type), ["note", "notify"]);
+    assert.deepEqual(deliveries, [{ event: "failed", text: "session_turn_limit_exceeded", agentId: failed.id, deliveryId: run.steps[1].deliveryId }]);
+    const phase = await daemon.invokePluginRpc(PLUGIN_ID, "recovery.inspect", { agentId: failed.id }) as { phase: string };
+    assert.equal(phase.phase, "idle");
+    assert.deepEqual(await countCalls(), [turns + 1, compacts]);
+    await failed.archive();
+    console.log("PASS: actual failed turn writes a note and posts one webhook with no recovery attempt or extra model turn");
+  } finally { webhook.closeAllConnections(); await new Promise<void>(resolve => webhook.close(() => resolve())); }
+  await created.archive();
   await agent.archive();
 } catch (error) {
   console.error(output.split("\n").filter(line => /error|failed|plugin.*stderr/i.test(line)).slice(-8).join("\n"));
   throw error;
 } finally {
-  await client.close().catch(() => {});
+  await daemon.close().catch(() => {});
   child.kill("SIGTERM");
   await Promise.race([new Promise<void>(r => child.once("exit", () => r())), pause(5000)]);
   if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");

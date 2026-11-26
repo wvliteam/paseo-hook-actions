@@ -49,10 +49,53 @@ async page => {
       }
     }
     await page.goto(preview);
+    if (width === 375) await page.getByRole("button", { name: "切换配色" }).click();
     await page.getByRole("button", { name: "新增规则", exact: true }).click();
     const editor = page.getByRole("dialog", { name: "新增规则" });
     const menu = editor.getByTestId("rule-select-options");
     const scroller = editor.getByTestId("rule-editor-scroll");
+    const timing = editor.getByRole("button", { name: /^Hook 时机:/ });
+    const enable = editor.getByRole("checkbox", { name: "启用规则" });
+    const formLayout = async valueLabel => {
+      const box = locator => locator.boundingBox();
+      const select = label => editor.getByRole("button", { name: new RegExp("^" + label + ":") }).first();
+      const [hook, toggle, id, field, operator, value, remove, scope, action, cancel, confirm] = await Promise.all([
+        timing, enable, editor.getByRole("textbox", { name: "规则 ID" }), select("字段"), select("运算符"),
+        editor.getByRole("textbox", { name: valueLabel, exact: true }), editor.getByRole("button", { name: "删除条件" }),
+        editor.getByRole("button", { name: "工作区范围" }), select("操作类型"),
+        editor.getByRole("button", { name: "取消", exact: true }), editor.getByRole("button", { name: "添加规则", exact: true }),
+      ].map(box));
+      if (!(hook.y < toggle.y && toggle.y < id.y && id.y < field.y && field.y < scope.y && scope.y < action.y &&
+        action.y < confirm.y && Math.abs(cancel.y - confirm.y) <= 1 && cancel.x < confirm.x)) throw new Error("规则编辑区段或底部按钮顺序不一致");
+      if (Math.abs(field.y - operator.y) > 1 || remove.x <= operator.x ||
+        (width === 375 ? value.y < field.y + field.height : Math.abs(field.y - value.y) > 3)) throw new Error("条件行没有按可用宽度排列");
+      return [toggle.y - hook.y, id.y - toggle.y, field.x, field.width, operator.x, value.width, value.y - field.y, remove.x, confirm.width];
+    };
+    const recoveryLayout = await formLayout("目标值");
+    const beforeTiming = await enable.boundingBox();
+    await timing.click();
+    await menu.waitFor();
+    const [triggerBox, menuBox, afterTiming] = await Promise.all([timing.boundingBox(), menu.boundingBox(), enable.boundingBox()]);
+    if (!beforeTiming || !afterTiming || !triggerBox || !menuBox || Math.abs(beforeTiming.y - afterTiming.y) > 1 ||
+      Math.abs(triggerBox.y + triggerBox.height - menuBox.y) > 8 || menuBox.height > 281) throw new Error("Hook 菜单应限高并浮在原表单上方");
+    const success = menu.getByRole("button", { name: "agent.turn.after · completed", exact: true });
+    await success.hover();
+    await menu.getByText(/仅匹配经 \/hook-input 确认/).waitFor({ state: "visible" });
+    await menu.getByRole("button", { name: "agent.archive.after", exact: true }).click();
+    await editor.getByRole("button", { name: "Hook 时机: agent.archive.after" }).waitFor();
+    await timing.click();
+    await menu.getByRole("button", { name: "agent.open.before · create", exact: true }).click();
+    await editor.getByRole("button", { name: "添加匹配条件" }).click();
+    const eventLayout = await formLayout("条件值");
+    if (eventLayout.some((n, i) => Math.abs(n - recoveryLayout[i]) > 1)) throw new Error("切换 Hook 后共用控件的间距、宽度或对齐发生改变");
+    if (await enable.getAttribute("aria-checked") !== "false") throw new Error("新建事件规则应默认停用");
+    await enable.click();
+    await editor.getByRole("button", { name: "删除条件" }).click();
+    await editor.getByRole("button", { name: "添加匹配条件" }).waitFor();
+    results.push({ name: width + "px · 启动与失败规则共用布局、独立启用状态和可选条件", status: "passed" });
+    await timing.click();
+    await menu.getByRole("button", { name: "agent.turn.after · failed", exact: true }).click();
+    results.push({ name: width + "px · Hook 菜单限高、悬停说明和滚动选择", status: "passed" });
     const action = editor.getByRole("button", { name: /^操作类型:/ }).first();
     await action.evaluate(el => el.scrollIntoView({ block: "end" }));
     await action.click();
@@ -60,8 +103,9 @@ async page => {
     const [source, list] = await Promise.all([action.boundingBox(), menu.boundingBox()]);
     if (!source || !list || Math.abs(source.y - list.y - list.height) > 8) throw new Error("底部菜单应向上展开");
     await menu.getByRole("button", { name: "command · 执行命令" }).click();
-    await editor.getByLabel("候选命令: /compact · 压缩上下文").waitFor();
-    results.push({ name: width + "px · 底部向上展开、动作和只读命令展示", status: "passed" });
+    await editor.getByRole("button", { name: "命令参数: /compact · 压缩上下文" }).click();
+    await menu.getByRole("button", { name: "/compact · 压缩上下文" }).click();
+    results.push({ name: width + "px · 底部向上展开、动作和命令参数选择", status: "passed" });
 
     await editor.getByRole("button", { name: "＋ 添加动作" }).click();
     const field = editor.getByRole("button", { name: /^字段:/ }).first();

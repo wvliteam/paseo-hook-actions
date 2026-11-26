@@ -22,6 +22,9 @@ export function sessionFor(paseo: PaseoApi, id: string): Session {
       return { ready: off.ready, close: off };
     },
     send: (text, messageId) => agent.send(text, { messageId, sourceAgentId: id, activeTurnBehavior: "queue" }),
+    async appendNote(id, text) {
+      await agent.timeline.append({ type: "plugin", id, kind: "hook-note", version: 1, data: { text } });
+    },
     async publish(status: RecoveryStatus) {
       const { agentId, incidentId, phase, updatedAt, reason } = status;
       const data = { agentId, incidentId, phase, updatedAt, reason };

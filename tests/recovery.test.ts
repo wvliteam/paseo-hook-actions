@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PaseoAgent } from "@getpaseo/client";
+import { HookRunner } from "../server/hook-runner";
 import { Controller } from "../server/controller";
 import { Store, hash } from "../server/store";
 import { RESUME_PROMPT } from "../server/recovery";
@@ -14,6 +15,8 @@ import { DEFAULT_RECOVERY_RULES, matchRecoveryRule, recoveryRulesSchema } from "
 
 const failure = JSON.stringify({ error: { code: LIMIT_CODE, message: "limit" } });
 class FakeSession implements Session {
+  notes: { id: string; text: string }[] = [];
+  async appendNote(id: string, text: string) { this.notes.push({ id, text }); }
   id = "agent-test";
   agent = { id: this.id, provider: "codex", cwd: "/tmp", workspaceId: "workspace", model: "test", currentModeId: null, persistence: null, status: "error", activeTurn: null, pendingPermissions: [], lastError: failure, archivedAt: null, background: false } as unknown as PaseoAgent;
   rows: Entry[] = []; listeners = new Set<(e: Live) => void>();
@@ -557,4 +560,191 @@ test("store uses private atomic files and enforces process lock", async t => {
   assert.equal(JSON.parse(await readFile(filename, "utf8")).schemaVersion, 1);
   const release = await store.acquire(session.id);
   await assert.rejects(store.acquire(session.id)); await release();
+});
+
+for (const prior of [0, 2, 3]) {
+  test(`success notes preserve ${prior} consumed recovery attempts and the breaker`, async t => {
+    const { session, store, controller, settings } = await setup(t);
+    const fail = async (id: string) => {
+      session.agent.lastError = failure;
+      session.add({ type: "user_message", text: id }, id);
+      session.add({ type: "error", message: failure }, id);
+      controller.turn(session.event(id), session);
+      await controller.waitIdle();
+    };
+    for (let i = 0; i < prior; i++) await fail("before-" + i);
+    if (prior === 3) await fail("trip");
+    settings.hookRules = [{ id: "note", enabled: true, event: "completed", providers: ["*"], actions: [{ type: "note", text: "done" }] }];
+    const hooks = new HookRunner(store, async () => settings, id => controller.busy(id));
+    const before = await store.read(session.id);
+    const modelTurns = session.sent.length;
+    const notes: string[] = [];
+    const append = async (id: string) => { notes.push(id); };
+    for (let i = 0; i < (prior === 0 ? 4 : 1); i++) {
+      const turn = "user-" + i;
+      session.add({ type: "user_message", text: "task", clientMessageId: await hooks.userInput(session.id) }, turn);
+      const completed = session.event(turn, { kind: "completed" });
+      await Promise.all([hooks.turn(completed, session, append), hooks.turn(completed, session, append)]);
+      await new HookRunner(store, async () => settings, () => false).turn(completed, session, append);
+    }
+    assert.equal(notes.length, prior === 0 ? 4 : 1);
+    assert.equal(new Set(notes).size, notes.length);
+    assert.equal(session.sent.length, modelTurns);
+    assert.deepEqual(await store.read(session.id), before);
+    if (prior === 3) assert.equal(before?.phase, "tripped");
+    else {
+      await fail("genuine-failure");
+      assert.equal((await store.read(session.id))?.phase, "recovered");
+      assert.equal((await store.read(session.id))?.attempts.length, prior + 1);
+    }
+  });
+}
+
+test("only a completed turn tied to affirmative user input can write a success note", async t => {
+  const { session, store, settings } = await setup(t);
+  settings.hookRules = [{ id: "note", enabled: true, event: "completed", providers: ["*"], actions: [{ type: "note", text: "done" }] }];
+  const runner = new HookRunner(store, async () => settings, () => false);
+  const append = async () => { assert.fail("unexpected note"); };
+  session.add({ type: "user_message", text: "unattributed", clientMessageId: "client-id" }, "unknown");
+  await runner.turn(session.event("unknown", { kind: "completed" }), session, append);
+  await runner.turn(session.event(null, { kind: "completed" }), session, append);
+  for (const id of ["failed-input", "canceled-input"]) {
+    session.add({ type: "user_message", text: "task", clientMessageId: await runner.userInput(session.id) }, id);
+    await runner.turn(session.event(id, id === "failed-input" ? { kind: "failed", error: { message: "err" } } : { kind: "canceled", reason: "user" }), session, append);
+  }
+  for (const type of ["prompt", "continue"]) {
+    const id = type + "-message";
+    await store.rememberRecoveryMessage(session.id, id);
+    session.add({ type: "user_message", clientMessageId: id, text: "automated" }, type);
+    assert.equal(await runner.turn(session.event(type, { kind: "completed" }), session, append), true);
+  }
+  assert.deepEqual((await runner.history(session.id)).map(r => r.reason), ["轮次来源不明", "轮次来源不明"]);
+});
+
+test("success prompt ownership survives reload, honors workspace and has its own rolling limit", async t => {
+  const { session, store, settings } = await setup(t);
+  settings.maxHookTurnsPerHour = 1;
+  settings.hookRules = [{ id: "summary", enabled: true, event: "completed", workspaceIds: ["workspace"], providers: ["*"], actions: [{ type: "prompt", prompt: "summarize" }] }];
+  session.mode = "resume-unknown";
+  let hooks = new HookRunner(store, async () => settings, () => false);
+  const handle = (id: string) => hooks.turn(session.event(id, { kind: "completed" }), session, async () => assert.fail());
+  const user = async (id: string) => session.add({ type: "user_message", text: "go", clientMessageId: await hooks.userInput(session.id) }, id);
+  await user("A");
+  const eventB = session.event("A", { kind: "completed" });
+  eventB.agent.workspaceId = "B";
+  await hooks.turn(eventB, session, async () => assert.fail());
+  assert.equal(session.sent.length, 0);
+  await handle("A");
+  assert.equal(session.sent.length, 1);
+  hooks = new HookRunner(store, async () => settings, () => false);
+  assert.equal(await handle("resume"), true);
+  assert.equal((await hooks.history(session.id))[0].state, "confirmed");
+  await user("B"); await handle("B");
+  assert.match((await hooks.history(session.id))[0].reason, /上限/);
+  assert.equal(session.sent.length, 1);
+  assert.equal(await store.read(session.id), null);
+});
+
+test("a shared chain edited after compact pauses the next step", async t => {
+  const { session, settings, store, controller } = await setup(t);
+  settings.actionLists = [{ id: "shared", name: "shared", revision: 1, actions: [...settings.rules[0].actions] }];
+  settings.rules[0] = { ...settings.rules[0], actionListId: "shared", actions: [] };
+  const send = session.send.bind(session);
+  session.send = async (text, id) => { await send(text,id); settings.actionLists[0].revision++; };
+  controller.turn(session.event(), session); await controller.waitIdle();
+  assert.deepEqual(session.sent.map(s => s.text), ["/compact"]);
+  const record = await store.read(session.id);
+  assert.equal(record?.revision, 1);
+  assert.equal(record?.phase, "paused");
+});
+
+test("missing substitution value stops before the first compact", async t => {
+  const { session, settings, store, controller } = await setup(t);
+  settings.rules[0].actions = [{ type: "compact" }, { type: "continue", prompt: "Continue {{agent.title}}", substitute: true }];
+  controller.turn(session.event(), session); await controller.waitIdle();
+  assert.deepEqual(session.sent, []);
+  assert.match((await store.read(session.id))?.reason ?? "", /步骤 2 缺少字段 agent.title/);
+});
+
+test("uncertain note appends are not retried and leave later notes and recovery available", async t => {
+  const { session, store, settings } = await setup(t);
+  settings.hookRules = [{ id: "note", event: "completed", enabled: true, providers: ["*"], actions: [{ type: "note", text: "ok" }] }];
+  let runner = new HookRunner(store, async () => settings, () => false);
+  const eventA = session.event("first", { kind: "completed" });
+  session.add({ type: "user_message", clientMessageId: await runner.userInput(session.id), text: "a" }, "first");
+  let writes = 0;
+  await runner.turn(eventA, session, async () => { writes++; throw new Error("lost ack"); });
+  runner = new HookRunner(store, async () => settings, () => false);
+  await runner.turn(eventA, session, async () => { writes++; });
+  assert.equal(writes, 1);
+  session.add({ type: "user_message", clientMessageId: await runner.userInput(session.id), text: "b" }, "second");
+  await runner.turn(session.event("second", { kind: "completed" }), session, async () => { writes++; });
+  assert.equal(writes, 2);
+  assert.deepEqual((await runner.history(session.id)).map(r => r.state), ["confirmed", "pending"]);
+  assert.equal(await store.read(session.id), null);
+});
+
+test("changing a success rule during preparation prevents submission", async t => {
+  const { session, store, settings } = await setup(t);
+  settings.hookRules = [{ id: "summary", enabled: true, event: "completed", workspaceIds: ["workspace"], providers: ["codex"], actions: [{ type: "prompt", prompt: "followup" }] }];
+  let reads = 0;
+  const runner = new HookRunner(store, async () => {
+    if (++reads === 2) settings.hookRules = [];
+    return settings;
+  }, () => false);
+  session.add({ type: "user_message", clientMessageId: await runner.userInput(session.id), text: "a" }, "user");
+  await runner.turn(session.event("user", { kind: "completed" }), session, async () => assert.fail());
+  assert.deepEqual(session.sent, []);
+  assert.equal((await runner.history(session.id))[0].steps[0].state, "未提交");
+});
+
+test("feedback-only failures share first-match priority and keep the recovery breaker, journal and model budget isolated", async t => {
+  const { store, settings, controller, session } = await setup(t);
+  const active = settings.rules[0];
+  const feedback = { ...active, id: "only-note", actions: [{ type: "note" as const, text: "{{error.code}}", substitute: true }] };
+  settings.rules = [feedback, active];
+  controller.turn(session.event(), session);
+  await controller.waitIdle();
+  assert.equal(session.notes[0].text, LIMIT_CODE);
+  assert.equal(await store.read(session.id), null);
+  assert.deepEqual(session.sent, []);
+  settings.rules = [active, feedback];
+  controller.turn(session.event(), session);
+  await controller.waitIdle();
+  assert.deepEqual(session.sent, []);
+  session.mode = "repeated-limit";
+  session.add({ type: "user_message", text: "another turn" }, "next");
+  session.add({ type: "error", message: failure }, "next");
+  controller.turn(session.event("next"), session);
+  await controller.waitIdle();
+  const before = await store.read(session.id);
+  assert.equal(before?.phase, "tripped");
+  settings.rules = [feedback, active];
+  for (const id of ["third", "fourth", "fourth"]) controller.turn(session.event(id), session);
+  await controller.waitIdle();
+  assert.equal(session.notes.length, 3);
+  assert.deepEqual(await store.read(session.id), before);
+});
+
+test("success notifications require affirmative user input and consume no model or recovery turns", async t => {
+  const { createServer } = await import("node:http");
+  const hits: string[] = [];
+  const receiver = createServer((req, res) => { hits.push(String(req.headers["idempotency-key"])); res.end(); });
+  await new Promise<void>(resolve => receiver.listen(0, "127.0.0.1", resolve));
+  t.after(async () => { receiver.close(); });
+  const { controller, store, session, settings } = await setup(t);
+  const hooks = controller.hooks;
+  settings.targets = [{ id: "w", kind: "webhook", url: "http://127.0.0.1:" + (receiver.address() as import("node:net").AddressInfo).port }];
+  settings.hookRules = [{ id: "success", event: "completed", providers: ["*"], enabled: true,
+    actions: [{ type: "note", text: "ok" }, { type: "notify", text: "ok", target: "w", maxPerHour: 1 }] }];
+  const handle = (turn: string) => hooks.turn(session.event(turn, { kind: "completed" }), session, (id, text) => session.appendNote(id, text));
+  await handle("unknown");
+  for (const turn of ["first", "second"]) {
+    session.add({ type: "user_message", text: "task", clientMessageId: await hooks.userInput(session.id) }, turn);
+    await handle(turn); await handle(turn);
+  }
+  assert.equal(hits.length, 1); assert.equal(session.notes.length, 2);
+  assert.deepEqual(session.sent, []);
+  assert.equal(await store.read(session.id), null);
+  assert.ok((await hooks.history(session.id)).some(r => r.state === "skipped" && r.steps[0].state === "备注已写入"));
 });

@@ -13,7 +13,7 @@ async page => {
     await button("添加规则").click();
   };
   const saveAndRead = async () => {
-    await button("保存规则").click();
+    await button("保存更改").click();
     await button("编辑规则列表").waitFor();
     return page.evaluate(key => JSON.parse(localStorage.getItem(key)).rules, storageKey);
   };

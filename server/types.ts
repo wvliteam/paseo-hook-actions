@@ -12,5 +12,8 @@ export interface Session {
   after(epoch: string, seq: number): Promise<Page>;
   observe(listener: (event: Live) => void): { ready: Promise<unknown>; close(): void };
   send(text: string, messageId: string): Promise<void>;
-  publish(status: import("../shared/contracts").RecoveryStatus): Promise<void>;
+  appendNote(id: string, text: string): Promise<void>;
+  publish(status: import("./store").Journal): Promise<void>;
 }
+
+export class DeliveryUncertain extends Error {}

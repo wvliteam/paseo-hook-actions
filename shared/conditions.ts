@@ -4,14 +4,14 @@ export const FIELD_OPTIONS = [
   { value: "provider", label: "Provider" },
   { value: "error.code", label: "错误码" },
   { value: "error.message", label: "错误文本" },
-];
+] as const;
 export const OP_OPTIONS = [
   { value: "equal", label: "equal · 等于" },
   { value: "not_equal", label: "not_equal · 不等于" },
   { value: "contains", label: "contains · 包含" },
   { value: "wildcard", label: "wildcard · 通配符" },
   { value: "regex", label: "regex · 正则" },
-];
+] as const;
 export const conditionSchema = z.object({
   field: z.enum(["provider", "error.code", "error.message"]),
   op: z.enum(["equal", "not_equal", "contains", "wildcard", "regex"]),

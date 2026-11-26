@@ -13,7 +13,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   try { request = JSON.parse(line); } catch { continue; }
   if (!request.method || request.id === undefined) continue;
   const { id, method, params = {} } = request;
-  if (process.env.RECOVERY_FIXTURE_LOG) appendFileSync(process.env.RECOVERY_FIXTURE_LOG, JSON.stringify({ method }) + '\n');
+  if (process.env.RECOVERY_FIXTURE_LOG) appendFileSync(process.env.RECOVERY_FIXTURE_LOG, JSON.stringify({ method, ...(method === 'thread/start' ? { hasStartupInstruction: JSON.stringify(params).includes('HOOK_STARTUP_FIXTURE'), hasStartupEnv: process.env.HOOK_COMBINED === 'yes' } : {}) }) + '\n');
   let result = {};
   switch (method) {
     case 'initialize': result = { userAgent: 'codex/0.150.0' }; break;

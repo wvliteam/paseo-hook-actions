@@ -2,6 +2,8 @@ import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { DEFAULT_RECOVERY_RULES, recoveryRulesSchema } from "./rules";
 
+import { actionListSchema, hookRuleSchema, targetSchema, executionSchema, validateBindings } from "./hook-actions";
+
 export const PLUGIN_ID = "paseo-turn-limit-recovery";
 export const STATUS_KEY = `${PLUGIN_ID}.status`;
 export const phaseSchema = z.enum([
@@ -18,12 +20,16 @@ export type RecoveryStatus = z.infer<typeof statusSchema>;
 export const settingsSchema = z.object({
   enabled: z.boolean().default(true),
   rules: recoveryRulesSchema.default(DEFAULT_RECOVERY_RULES),
+  hookRules: z.array(hookRuleSchema).max(20).default([]),
+  actionLists: z.array(actionListSchema).max(40).default([]),
+  targets: z.array(targetSchema).max(64).default([]),
+  maxHookTurnsPerHour: z.number().int().min(1).max(20).default(3),
   compactTimeoutMs: z.number().int().min(30000).max(600000).default(120000),
   settleWindowMs: z.number().int().min(500).max(5000).default(1000),
   resumeObservationTimeoutMs: z.number().int().min(30000).max(3600000).default(600000),
   maxRecoveriesPerHourPerAgent: z.number().int().min(1).max(20).default(3),
   maxConcurrentCompactions: z.number().int().min(1).max(8).default(2),
-});
+}).superRefine(validateBindings);
 export type RecoverySettings = z.infer<typeof settingsSchema>;
 const legacySettingsSchema = z.object({
   enabled: z.boolean().default(true),
@@ -47,7 +53,7 @@ export function migratePreferences(values: unknown, fromVersion: number) {
     maxConcurrentCompactions: legacy.maxConcurrentCompactions,
   };
 }
-export const preferences = defineSettings({ id: "recovery", scope: "host", version: 2, schema: settingsSchema, migrate: migratePreferences });
+export const preferences = defineSettings({ id: "recovery", scope: "host", version: 6, schema: settingsSchema, migrate: migratePreferences });
 const input = z.object({ agentId: z.string().min(1).max(256) });
 export const inspectRpc = defineRpc({ name: "recovery.inspect", input, output: statusSchema });
 export const retryRpc = defineRpc({ name: "recovery.retry", input, output: statusSchema });
@@ -61,3 +67,7 @@ export const phaseLabels: Record<Phase, string> = {
   recovered: "已恢复并继续执行", paused: "自动恢复已暂停",
   uncertain: "结果尚未确认，未自动重发", tripped: "已触发恢复限制，自动恢复已停止",
 };
+
+export const historyRpc = defineRpc({ name: "hooks.history", input, output: z.array(executionSchema) });
+export const userInputRpc = defineRpc({ name: "hooks.user-input", input, output: z.string() });
+export const noteSchema = z.object({ text: z.string() });

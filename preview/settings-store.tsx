@@ -1,4 +1,6 @@
 import { createContext, useContext, useRef, useState, type ReactNode } from "react";
+import type { z } from "zod";
+import { actionTemplates, templateLibrarySchema } from "../shared/action-templates";
 import type { SettingsState } from "@getpaseo/plugin/client";
 import { settingsSchema, type RecoverySettings } from "../shared/contracts";
 import { DEFAULT_RECOVERY_RULES, initialConditions } from "../shared/rules";
@@ -26,47 +28,55 @@ const demoValues = (): RecoverySettings => settingsSchema.parse({
   ],
 });
 
-function loadValues() {
-  try {
-    const stored = localStorage.getItem(storageKey);
-    const parsed = stored && settingsSchema.safeParse(JSON.parse(stored));
-    if (parsed && parsed.success) return parsed.data;
-  } catch { /* A restricted browser still supports an in-memory preview. */ }
-  return demoValues();
-}
-
-type PreviewSettings = SettingsState<typeof settingsSchema> & { resetDemo(): void; saved: boolean };
-const PreviewContext = createContext<PreviewSettings | null>(null);
-
-export function PreviewSettingsProvider({ children }: { children: ReactNode }) {
+function usePreviewDocument<S extends z.ZodType>(key: string, schema: S, defaults: () => z.output<S>) {
+  const loadValues = (): z.output<S> => {
+    try {
+      const stored = localStorage.getItem(key);
+      const parsed = stored && schema.safeParse(JSON.parse(stored));
+      if (parsed && parsed.success) return parsed.data;
+    } catch { /* A restricted browser still supports an in-memory preview. */ }
+    return defaults();
+  };
   const [values, setValues] = useState(loadValues);
   const revision = useRef(0);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-  const commit = (next: RecoverySettings) => {
+  const commit = (next: z.output<S>) => {
     revision.current += 1;
-    setValues(next);
+    setValues(() => next);
     setSaveError(null);
-    try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* Memory only. */ }
+    try { localStorage.setItem(key, JSON.stringify(next)); } catch { /* Memory only. */ }
   };
-  const state: PreviewSettings = {
-    status: "ready", values, revision: String(revision.current), saving: false, saveError, saved,
+  const resetDemo = () => { commit(defaults()); setSaved(false); };
+  const state: SettingsState<S> = {
+    status: "ready", values, revision: String(revision.current), saving: false, saveError,
     async save(next, expectedRevision) {
       if (expectedRevision !== String(revision.current)) {
-        setSaveError("预览数据已更新，请放弃草稿后重试。");
+        setSaveError("预览数据已更新，请重新打开后重试。");
         return false;
       }
-      const parsed = settingsSchema.safeParse(next);
+      const parsed = schema.safeParse(next);
       if (!parsed.success) { setSaveError(parsed.error.message); return false; }
       commit(parsed.data);
       setSaved(true);
       return true;
     },
-    async reset() { commit(demoValues()); setSaved(false); return true; },
+    async reset() { resetDemo(); return true; },
     async reload() { commit(loadValues()); },
-    resetDemo() { commit(demoValues()); setSaved(false); },
   };
-  return <PreviewContext.Provider value={state}>{children}</PreviewContext.Provider>;
+  return { state, resetDemo, saved };
+}
+
+type PreviewSettings = {
+  recovery: SettingsState<typeof settingsSchema>; library: SettingsState<typeof templateLibrarySchema>;
+  resetDemo(): void; saved: boolean;
+};
+const PreviewContext = createContext<PreviewSettings | null>(null);
+export function PreviewSettingsProvider({ children }: { children: ReactNode }) {
+  const recovery = usePreviewDocument(storageKey, settingsSchema, demoValues);
+  const library = usePreviewDocument("paseo-action-templates-h5-preview-v1", templateLibrarySchema, () => ({ templates: [] }));
+  return <PreviewContext.Provider value={{ recovery: recovery.state, library: library.state, saved: recovery.saved || library.saved,
+    resetDemo() { recovery.resetDemo(); library.resetDemo(); } }}>{children}</PreviewContext.Provider>;
 }
 
 export function usePreviewSettings() {
@@ -75,5 +85,12 @@ export function usePreviewSettings() {
   return state;
 }
 
-// Vite aliases just the host settings hook; the complete plugin screen is reused.
-export function useSettings(_definition: unknown) { return usePreviewSettings(); }
+export function useSettings(definition: { id: string }) {
+  const preview = usePreviewSettings();
+  return definition.id === actionTemplates.id ? preview.library : preview.recovery;
+}
+
+export function useWorkspaces() { return [{ id: "preview-workspace" }]; }
+export function useWorkspace(id: string, select: (w: { title: string; name: string }) => string) {
+  return id === "preview-workspace" ? select({ title: "预览工作区", name: "预览工作区" }) : null;
+}

@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { z } from "zod";
+import { executionStepSchema, type Execution } from "../shared/hook-actions";
 import { statusSchema } from "../shared/contracts";
 import { recoveryRuleSchema } from "../shared/rules";
 
@@ -10,6 +11,8 @@ export const journalSchema = statusSchema.extend({
   epoch: z.string(), baselineSeq: z.number(), userSeq: z.number(), configHash: z.string(),
   compactMessageId: z.string(), resumeMessageId: z.string(),
   rule: recoveryRuleSchema.optional(),
+  ruleConfigHash: z.string().optional(), actionListId: z.string().optional(), revision: z.number().optional(),
+  steps: z.array(executionStepSchema).optional(),
   lastFailure: z.object({
     turnId: z.string(), inputSeq: z.number(), messageHash: z.string(), code: z.string().optional(),
   }).optional(),
@@ -55,20 +58,26 @@ export class Store {
       throw new Error("恢复日志不可读或版本不兼容，已停止自动恢复");
     }
   }
+  async rememberRecoveryMessage(agentId: string, messageId: string) {
+    await writeAtomic(join(this.directory, "hooks", hash(agentId), "messages", hash(messageId) + ".json"), { recovery: true });
+  }
   async write(record: Journal): Promise<void> {
     journalSchema.parse(record);
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     const target = this.path(record.agentId);
-    const temporary = `${target}.${randomUUID()}.tmp`;
-    try {
-      const file = await open(temporary, "wx", 0o600);
-      try { await file.writeFile(JSON.stringify(record)); await file.sync(); } finally { await file.close(); }
-      await rename(temporary, target);
-      if (process.platform !== "win32") {
-        const dir = await open(this.directory, "r");
-        try { await dir.sync(); } finally { await dir.close(); }
-      }
-    } finally { await unlink(temporary).catch(() => {}); }
+    await writeAtomic(target, record);
+    if (record.steps) await this.archive(record);
+  }
+  private async archive(record: Journal) {
+    const path = join(this.directory, "history", hash(record.agentId), hash(record.incidentId) + ".json");
+    const phase = record.phase;
+    const state: Execution["state"] = phase === "recovered" ? "confirmed" : phase === "uncertain" ? "pending"
+      : phase === "paused" || phase === "tripped" ? "failed" : "pending";
+    const entry: Execution = { schemaVersion: 2, id: record.incidentId, event: "failed", source: "unknown", turnId: record.failedTurnId,
+      ruleId: record.rule?.id ?? "", configHash: record.ruleConfigHash ?? record.configHash, actionListId: record.actionListId,
+      revision: record.revision, steps: record.steps ?? [], state, reason: record.reason || phase,
+      startedAt: record.startedAt, updatedAt: record.updatedAt };
+    await writeAtomic(path, entry);
   }
   async list(): Promise<Journal[]> {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
@@ -88,4 +97,18 @@ export class Store {
     }
     return result;
   }
+}
+
+export async function writeAtomic(target: string, value: unknown) {
+  await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  try {
+    const file = await open(temporary, "wx", 0o600);
+    try { await file.writeFile(JSON.stringify(value)); await file.sync(); } finally { await file.close(); }
+    await rename(temporary, target);
+    if (process.platform !== "win32") {
+      const dir = await open(dirname(target), "r");
+      try { await dir.sync(); } finally { await dir.close(); }
+    }
+  } finally { await unlink(temporary).catch(() => {}); }
 }
