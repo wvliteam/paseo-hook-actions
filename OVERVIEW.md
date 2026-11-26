@@ -1,6 +1,8 @@
+Configure a rule by selecting a hook, field conditions, and an action with parameters. Events cover turns, permissions, tool failures, context usage, timers, and the session lifecycle. Actions include notes, notifications, permission responses, and launch configuration. Error recovery supports ordered action steps.
+
 Supports configurable error recovery rules by provider, error code or message fragment. Actions support optional compact followed by one continuation. The following describes the default rule.
 
-Automatically recovers a Codex chat after the provider reports session_turn_limit_exceeded. It sends /compact to the same session, waits for the compaction event, then submits one continuation prompt to that same session. It never forks, replays tools, approves permissions, or loops if the limit appears again.
+Automatically recovers a Codex chat after the provider reports session_turn_limit_exceeded. It sends /compact to the same session, waits for the compaction event, then submits one continuation prompt to that same session. The default recovery rule never forks, replays tools, approves permissions, or loops if the limit appears again.
 
 Install on a Paseo 0.17.4 or newer daemon with plugins enabled. The plugin reads agent status and timeline events, and records recovery state under the daemon's plugin-data directory. You can disable automatic recovery, inspect its status, retry, or cancel pending automatic actions. An uncertain send is never retried automatically.
 
