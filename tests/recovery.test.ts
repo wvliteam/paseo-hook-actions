@@ -21,7 +21,11 @@ class FakeSession implements Session {
   mode = "success"; compactAvailable = true; controller!: Controller; errorCode?: string;
   resumeCount = 0;
   resumeAsAgentMessage = false;
-  constructor() { this.add({ type: "user_message", text: "finish task" }, "failed"); this.add({ type: "error", message: failure }, "failed"); }
+  constructor(id = "agent-test") {
+    this.id = id; this.agent = { ...this.agent, id };
+    this.add({ type: "user_message", text: "finish task" }, "failed");
+    this.add({ type: "error", message: failure }, "failed");
+  }
   add(item: Entry["item"], turnId?: string) {
     const seq = this.rows.length + 1;
     const entry = { item, turnId, seqStart: seq, seqEnd: seq, timestamp: new Date().toISOString(), provider: "codex", sourceSeqRanges: [], collapsed: [] } as Entry;
@@ -90,6 +94,13 @@ async function setup(
   session.controller = controller;
   t.after(async () => { await controller.dispose(); await rm(directory, { recursive: true, force: true }); });
   return { store, controller, session, settings, directory };
+}
+async function waitFor(check: () => boolean, message: string) {
+  const deadline = Date.now() + 2000;
+  while (!check()) {
+    assert.ok(Date.now() < deadline, message);
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
 }
 test("failed initialization can retry while concurrent calls share bootstrap", async t => {
   const { controller, store } = await setup(t);
@@ -185,6 +196,100 @@ test("multiple commands each wait for their own compaction event", async t => {
   assert.deepEqual(session.sent.map(message => message.text), ["/compact", "/compact"]);
   assert.equal((await store.read(session.id))?.phase, "uncertain");
 });
+for (const mode of ["resume-unknown", "permission"]) {
+  test(`completed compaction releases capacity while continuation waits: ${mode}`, async t => {
+    const { controller, session: first, store } = await setup(t, {
+      maxConcurrentCompactions: 1, resumeObservationTimeoutMs: 5000,
+    });
+    first.mode = mode;
+    controller.turn(first.event(), first);
+    await waitFor(() => first.statuses.some(status => status.phase === (mode === "permission" ? "awaiting_permission" : "resume_waiting")), "first continuation did not start");
+    const second = new FakeSession("second-agent");
+    second.controller = controller;
+    controller.turn(second.event(), second);
+    await waitFor(() => second.statuses.some(status => status.phase === "recovered"), "second compact was blocked by the first continuation");
+    assert.equal(first.sent.length, 2);
+    assert.ok(!first.statuses.some(status => status.phase === "recovered"));
+    first.agent = { ...first.agent, status: "idle", lastError: undefined, pendingPermissions: [] };
+    controller.turn(first.event("resume", { kind: "completed" }), first);
+    await controller.waitIdle();
+    assert.equal((await store.read(first.id))?.phase, "recovered");
+    assert.equal((await store.read(second.id))?.phase, "recovered");
+  });
+}
+test("every compact in a multi-step chain reacquires capacity and respects the limit", async t => {
+  const rules = recoveryRulesSchema.parse([{
+    ...DEFAULT_RECOVERY_RULES[0], conditions: [[{ field: "error.code", op: "equal", value: LIMIT_CODE }]],
+    actions: [{ type: "command", command: "compact" }, { type: "prompt", prompt: "Check progress" }, { type: "command", command: "compact" }, { type: "continue", prompt: "Continue" }],
+  }]);
+  const { controller, session: first, store } = await setup(t, { rules, maxConcurrentCompactions: 1, compactTimeoutMs: 5000 });
+  const second = new FakeSession("second-agent");
+  second.controller = controller;
+  const pending: FakeSession[] = [];
+  let active = 0, maxActive = 0;
+  for (const session of [first, second]) {
+    const send = session.send.bind(session);
+    session.send = async (text, id) => {
+      session.mode = text === "/compact" ? "timeout" : "success";
+      if (text === "/compact") {
+        active++; maxActive = Math.max(maxActive, active); pending.push(session);
+      }
+      await send(text, id);
+    };
+    controller.turn(session.event(), session);
+  }
+  for (let step = 0; step < 4; step++) {
+    await waitFor(() => pending.length > 0, "next compact did not start");
+    const session = pending.shift()!;
+    active--;
+    session.add({ type: "compaction", status: "completed", trigger: "manual" });
+  }
+  await controller.waitIdle();
+  assert.equal(maxActive, 1);
+  for (const session of [first, second]) {
+    assert.deepEqual(session.sent.map(message => message.text), ["/compact", "Check progress", "/compact", "Continue"]);
+    assert.equal((await store.read(session.id))?.phase, "recovered");
+  }
+});
+for (const interruption of ["cancel", "foreign-input"]) {
+  test(`waiting for compact capacity stops on ${interruption} without leaking a slot`, async t => {
+    const { controller, session: first, store } = await setup(t, { maxConcurrentCompactions: 1, compactTimeoutMs: 5000 });
+    first.mode = "timeout";
+    controller.turn(first.event(), first);
+    await waitFor(() => first.sent.length === 1, "first compact did not start");
+    const second = new FakeSession("second-agent");
+    second.controller = controller;
+    controller.turn(second.event(), second);
+    await waitFor(() => second.statuses.some(status => status.phase === "checking"), "second recovery did not start");
+    if (interruption === "cancel") await controller.cancel(second.id, second);
+    else second.add({ type: "user_message", text: "new user task" }, "new-turn");
+    await waitFor(() => second.statuses.some(status => status.phase === "paused"), "queued recovery did not pause");
+    assert.equal(second.sent.length, 0);
+    const third = new FakeSession("third-agent");
+    third.controller = controller;
+    controller.turn(third.event(), third);
+    first.add({ type: "compaction", status: "completed", trigger: "manual" });
+    await controller.waitIdle();
+    assert.equal((await store.read(third.id))?.phase, "recovered");
+  });
+}
+for (const mode of ["send-unknown", "error-text", "timeout", "cancel"]) {
+  test(`compact capacity is released after ${mode}`, async t => {
+    const { controller, session: first, store } = await setup(t, { maxConcurrentCompactions: 1 });
+    first.mode = mode === "cancel" ? "timeout" : mode;
+    controller.turn(first.event(), first);
+    if (mode === "cancel") {
+      await waitFor(() => first.sent.length === 1, "compact did not start");
+      await controller.cancel(first.id, first);
+    }
+    await controller.waitIdle();
+    const second = new FakeSession("second-agent");
+    second.controller = controller;
+    controller.turn(second.event(), second);
+    await controller.waitIdle();
+    assert.equal((await store.read(second.id))?.phase, "recovered");
+  });
+}
 test("a failed action prevents later actions in a chain", async t => {
   const rules = recoveryRulesSchema.parse([{
     ...DEFAULT_RECOVERY_RULES[0], conditions: [[{ field: "error.code", op: "equal", value: LIMIT_CODE }]],
