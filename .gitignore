@@ -6,7 +6,9 @@ output/
 .playwright-cli/
 
 # Local tooling and generated analysis
+.agents/
 .codegraph/
+draft/
 graphify-out/
 task_plan.md
 findings.md
