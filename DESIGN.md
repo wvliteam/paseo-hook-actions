@@ -2,17 +2,19 @@
 
 ## 规则化恢复
 
-恢复触发器现由 host 设置中的 rules 列表提供，详见 [规则配置](RULES.md)。按顺序选择第一条启用且匹配 provider 与错误条件的规则。下面的 compact-first 流程描述默认规则；自定义规则可以省略 compact，仅发送一次自定义续执行提示。
+恢复触发器由 host 设置中的 rules 列表提供，详见 [规则配置](RULES.md)。可视化编辑器支持新增、编辑、搜索、启停及通过单个手柄排序规则；手机长按拖动，桌面鼠标拖动，也可轻点或键盘激活手柄选择目标位置。列表越靠前优先级越高，只执行首条启用且匹配的规则。排序作用于完整列表，包含筛选隐藏的规则，并保留其他规则之间的相对顺序；修改与恢复默认值均需点击“保存规则”才生效。
 
-规则动作当前支持可选 compact，随后一个 continue。观察条件、再次命中时熔断和每小时恢复限制是所有规则共享的执行保护，不支持任意脚本或任意命令。规则修改或停用时停止该 incident 的后续动作。journal 保存命中规则的快照（包括用户配置的续执行提示），不保存聊天正文或凭证。v1 设置自动迁移到等效默认规则。
+条件字段为 provider、error.code 和 error.message，支持 equal、not_equal、contains、wildcard、regex；组内 AND、组间 OR。新规则动作链最多 8 步：command 当前仅支持 /compact，prompt 与 continue 均发送普通文本并观察对应回合完成，continue 预填接续任务提示。每一步确认完成后才执行下一步。旧 providers/trigger 格式及其 compact/continue 行为仍兼容。
+
+下面的 compact-first 流程描述内置默认规则。观察条件、再次命中时熔断和每小时恢复限制是所有规则共享的执行保护，不支持任意脚本或任意命令。规则修改或停用时停止该 incident 的后续动作。journal 保存命中规则的快照（包括用户配置的提示），不保存聊天正文或凭证。v1 设置自动迁移到等效默认规则。
 
 ## 目标与边界
 
-当 Codex 会话因 session_turn_limit_exceeded 结束本轮时，插件尝试在原会话内先执行原生 /compact，再提交一条续执行提示。当前版本不 fork agent，也不创建新会话；不自动批准权限；每个已识别事件最多自动提交一次 compact 和一次续执行提示。若无法可靠确认操作结果，插件暂停，不会因为超时而自动重发。
+当 Codex 会话因 session_turn_limit_exceeded 结束本轮时，默认规则尝试在原会话内先执行原生 /compact，再提交一条续执行提示。当前版本不 fork agent，也不创建新会话；不自动批准权限；每个 incident 的每个动作步骤最多提交一次，多步规则为各步分配不同消息 ID。若无法可靠确认操作结果，插件暂停，不会因为超时而自动重发。
 
 兼容要求为 Paseo daemon 0.17.4 或更高版本。自动恢复默认只针对 provider ID 为 codex 的前台 agent。真实第三方供应商在 compact 后是否会重置 100 轮计数尚未实测，因此压缩完成不等于供应商一定允许下一轮请求。
 
-## 触发条件
+## 默认规则触发条件
 
 插件监听 Paseo 的 agent.turn.after 事件。自动恢复要求同时满足：
 
@@ -46,7 +48,7 @@ failed + turn-limit error → detected → checking → compact_dispatching → 
 
 - 每个 agent 以失败 turn ID（缺少时使用时间线 epoch、错误位置和最近用户消息序号）生成去重键。已处理事件不会被自动重复执行；手动重试会创建单独的 incident ID。
 - 开始发送前，journal 会先写入对应的 dispatch 标记和稳定的 message ID。若 Paseo 返回超时或插件在调用期间重载，结果按 uncertain 处理，不据此重发。
-- 同一插件进程按 agent ID 只运行一个 worker；每个 agent 另有文件锁，避免并行写 journal。压缩最多同时运行 2 个，默认每个 agent 每小时最多恢复 3 次。
+- 同一插件进程按 agent ID 只运行一个 worker；每个 agent 另有文件锁，避免并行写 journal。默认压缩并发上限为 2，每个 compact 步骤单独获取槽位，确认压缩和结算窗口结束后即释放，不占用后续 prompt/continue 的等待时间。动作链中的后续 compact 必须重新获取槽位；失败、取消或超时退出该步骤时同样释放。默认每个 agent 每小时最多恢复 3 次。
 - 观察期间反复检查 agent 状态、配置哈希和时间线游标。检测到外部输入、配置变化、权限请求、错误、时间线替换或断线时停止或标记 uncertain。
 - Paseo SDK 没有“仅当 agent 仍空闲时原子发送”的条件式 API。检查 agent 空闲与调用 send 之间仍存在竞态；消息采用 queue 行为以避免打断新 turn，但无法保证覆盖所有用户输入竞态。
 
@@ -58,7 +60,7 @@ journal 位于 Paseo daemon 的 plugin-data/paseo-turn-limit-recovery/ 目录。
 
 ## 用户控制
 
-插件设置屏可关闭自动恢复，并调整 compact 等待时间、每小时恢复次数和续执行观察时限。Agent 面板显示当前记录，并提供检查状态、手动重试和取消操作。Slash commands 为 /turn-limit-status、/turn-limit-retry 与 /turn-limit-cancel。
+“规则配置”设置屏顶部的“插件设置”仅提供“启用自动规则”总开关，下方配置匹配条件、动作链和规则优先级。压缩等待、续执行观察时限和每小时恢复次数属于执行器内部保护，不在页面提供调节入口；默认分别为 2 分钟、10 分钟和每会话每小时 3 次，已有持久化值继续生效并在保存时保留。Agent 面板显示当前记录，并提供检查状态、手动重试和取消操作。Slash commands 为 /turn-limit-status、/turn-limit-retry 与 /turn-limit-cancel。
 
 手动重试仍会先核对原会话；如果上次 dispatch 的结果不确定，只有时间线出现对应终结证据时才允许再试。取消可终止插件 worker 和后续动作，但已经提交给 agent 的操作可能继续运行。
 

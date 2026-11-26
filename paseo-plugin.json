@@ -1,8 +1,9 @@
 {
   "id": "paseo-turn-limit-recovery",
+  "icon": "assets/icon.png",
   "media": [],
   "requirements": {
     "paseo": ">=0.17.4"
   },
-  "name": "Codex 轮次上限自动恢复"
+  "name": "Paseo Hook Actions"
 }
