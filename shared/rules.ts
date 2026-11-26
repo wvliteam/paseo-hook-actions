@@ -38,7 +38,8 @@ export const recoveryRuleSchema = z.object({
 });
 export type RecoveryRule = z.infer<typeof recoveryRuleSchema>;
 
-export const recoveryRulesSchema = z.array(recoveryRuleSchema).max(20).superRefine((rules, context) => {
+export const MAX_RECOVERY_RULES = 20;
+export const recoveryRulesSchema = z.array(recoveryRuleSchema).max(MAX_RECOVERY_RULES).superRefine((rules, context) => {
   const seen = new Set<string>();
   rules.forEach((rule, index) => {
     if (seen.has(rule.id)) context.addIssue({ code: "custom", path: [index, "id"], message: "规则 ID 必须唯一" });
@@ -111,6 +112,26 @@ export function ruleExpression(rule: RecoveryRule): string {
   const actions = rule.actions.map(action => isCompactAction(action) ? 'command("/compact")' :
     action.type === "prompt" || action.type === "continue" ? action.type + "(r" + JSON.stringify(action.prompt) + ")" : "").join(" -> ");
   return "[" + condition + "] -> (" + actions + ")";
+}
+
+export function ruleProviderSummary(rule: RecoveryRule): string {
+  if (!rule.conditions) {
+    if (rule.providers.includes("*")) return "全部";
+    return rule.providers.join(", ") || "未配置";
+  }
+  const hasAnyProviderCondition = rule.conditions.some(group => group.some(condition => condition.field === "provider"));
+  if (!hasAnyProviderCondition) return "全部";
+  const providers: string[] = [];
+  for (const group of rule.conditions) {
+    const providerConditions = group.filter(condition => condition.field === "provider");
+    if (!providerConditions.length) return "按条件匹配";
+    if (providerConditions.some(condition => condition.op !== "equal")) return "按条件匹配";
+    const uniqueInGroup = new Set(providerConditions.map(condition => condition.value));
+    if (uniqueInGroup.size !== 1) return "按条件匹配";
+    const [value] = uniqueInGroup;
+    if (!providers.includes(value)) providers.push(value);
+  }
+  return providers.length ? providers.join(", ") : "按条件匹配";
 }
 
 // Legacy matching is retained until the user explicitly edits its conditions.

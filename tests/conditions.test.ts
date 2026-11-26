@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { conditionGroupsSchema, matchConditions } from "../shared/conditions";
-import { DEFAULT_RECOVERY_RULES, initialConditions, matchRecoveryRule, recoveryRulesSchema, ruleExpression } from "../shared/rules";
+import { DEFAULT_RECOVERY_RULES, initialConditions, matchRecoveryRule, recoveryRulesSchema, ruleExpression, ruleProviderSummary } from "../shared/rules";
 
 test("groups use AND within a group and OR between groups", () => {
   const groups = conditionGroupsSchema.parse([
@@ -56,4 +56,25 @@ test("expression is one line with escaped literals and ordered action configurat
   assert.equal(expression.includes("\n"), false);
   assert.ok(expression.includes('command("/compact") -> prompt(r"Check progress") -> continue(r"Continue\\ncarefully")'));
   assert.equal(recoveryRulesSchema.safeParse([{ ...rule, actions: [{ type: "command", command: "unknown" }] }]).success, false);
+});
+
+test("ruleProviderSummary preserves exact match semantics including counter-examples", () => {
+  const base = DEFAULT_RECOVERY_RULES[0];
+  assert.equal(ruleProviderSummary(base), "codex");
+  assert.equal(ruleProviderSummary({ ...base, providers: ["*"] }), "全部");
+  assert.equal(ruleProviderSummary({ ...base, conditions: [[{ field: "error.code", op: "equal", value: "limit" }]] }), "全部");
+  assert.equal(ruleProviderSummary({ ...base, conditions: [
+    [{ field: "provider", op: "equal", value: "codex" }, { field: "error.code", op: "equal", value: "limit" }],
+    [{ field: "provider", op: "equal", value: "claude" }, { field: "error.message", op: "contains", value: "quota" }],
+  ] }), "codex, claude");
+  assert.equal(ruleProviderSummary({ ...base, conditions: [[{ field: "provider", op: "not_equal", value: "codex" }]] }), "按条件匹配");
+  assert.equal(ruleProviderSummary({ ...base, conditions: [
+    [{ field: "provider", op: "equal", value: "codex" }],
+    [{ field: "error.code", op: "equal", value: "limit" }],
+  ] }), "按条件匹配");
+  assert.equal(ruleProviderSummary({ ...base, conditions: [[{ field: "provider", op: "wildcard", value: "cod*" }]] }), "按条件匹配");
+  assert.equal(ruleProviderSummary({ ...base, conditions: [[
+    { field: "provider", op: "equal", value: "codex" },
+    { field: "provider", op: "equal", value: "claude" },
+  ]] }), "按条件匹配");
 });

@@ -60,10 +60,8 @@ async page => {
     const [source, list] = await Promise.all([action.boundingBox(), menu.boundingBox()]);
     if (!source || !list || Math.abs(source.y - list.y - list.height) > 8) throw new Error("底部菜单应向上展开");
     await menu.getByRole("button", { name: "command · 执行命令" }).click();
-    const command = editor.getByRole("button", { name: /^候选命令:/ });
-    await command.click();
-    await menu.getByRole("button", { name: "/compact · 压缩上下文" }).click();
-    results.push({ name: width + "px · 底部向上展开、动作和命令点选", status: "passed" });
+    await editor.getByLabel("候选命令: /compact · 压缩上下文").waitFor();
+    results.push({ name: width + "px · 底部向上展开、动作和只读命令展示", status: "passed" });
 
     await editor.getByRole("button", { name: "＋ 添加动作" }).click();
     const field = editor.getByRole("button", { name: /^字段:/ }).first();

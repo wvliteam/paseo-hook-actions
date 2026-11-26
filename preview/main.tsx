@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { RecoverySettingsScreen } from "../client/settings";
 import { PreviewSettingsProvider, usePreviewSettings } from "./settings-store";
+import { PreviewToastViewport } from "./host-ui";
 import hookSvg from "../client/hook.svg?raw";
 import "./styles.css";
 
@@ -42,6 +43,7 @@ function App() {
       <footer className="preview-footer">复用插件配置页与规则编辑器；宿主控件使用 Web 适配，保存仅作用于当前浏览器。</footer>
     </main>
     <div id="preview-overlays" />
+    <PreviewToastViewport />
   </div>;
 }
 
