@@ -144,7 +144,7 @@ export class Inbox {
 export async function runRecovery(
   session: Session, store: Store, record: Journal, inbox: Inbox,
   rule: RecoveryRule, readSettings: () => Promise<RecoverySettings>, signal: AbortSignal,
-  options: { pollMs?: number; releaseCompact?: () => void } = {},
+  options: { pollMs?: number; tryAcquireCompact?: (limit: number) => (() => void) | undefined } = {},
 ) {
   const pollMs = options.pollMs ?? 500;
   let cursor = record.baselineSeq;
@@ -188,6 +188,16 @@ export async function runRecovery(
     await scan(); inbox.guard();
     return agent;
   };
+  const acquireCompact = async () => {
+    while (options.tryAcquireCompact) {
+      assertIdle(await fence());
+      const settings = await checkSettings();
+      const release = options.tryAcquireCompact(settings.maxConcurrentCompactions);
+      if (release) return release;
+      await inbox.waitForChange(pollMs, signal);
+    }
+    return () => {};
+  };
   try {
     await step("checking");
     const observation = session.observe(event => inbox.live(event));
@@ -211,24 +221,28 @@ export async function runRecovery(
       }
       if (needsCompact) {
         if (!(await read(session.commands()))) throw new Stop("paused", "当前会话未提供 compact 命令");
-        record.compactSentAt = Date.now();
-        await step("compact_dispatching");
-        inbox.guard();
-        await checkSettings();
-        inbox.guard();
-        await read(session.send("/compact", record.compactMessageId));
-        await step("compact_waiting");
-        const compactDeadline = Date.now() + settings.compactTimeoutMs;
-        while (true) {
-          await fence();
-          if (inbox.compactEndedAt !== null) {
-            if (record.phase !== "settling") await step("settling");
-            if (Date.now() - inbox.compactEndedAt >= settings.settleWindowMs) break;
+        const releaseCompact = await acquireCompact();
+        try {
+          assertIdle(await fence());
+          record.compactSentAt = Date.now();
+          await step("compact_dispatching");
+          inbox.guard();
+          await checkSettings();
+          inbox.guard();
+          await read(session.send("/compact", record.compactMessageId));
+          await step("compact_waiting");
+          const compactDeadline = Date.now() + settings.compactTimeoutMs;
+          while (true) {
+            await fence();
+            if (inbox.compactEndedAt !== null) {
+              if (record.phase !== "settling") await step("settling");
+              if (Date.now() - inbox.compactEndedAt >= settings.settleWindowMs) break;
+            }
+            if (Date.now() >= compactDeadline) throw new Stop("uncertain", "未在限定时间内确认压缩结束，已暂停自动续执行");
+            await inbox.waitForChange(pollMs, signal);
           }
-          if (Date.now() >= compactDeadline) throw new Stop("uncertain", "未在限定时间内确认压缩结束，已暂停自动续执行");
-          await inbox.waitForChange(pollMs, signal);
-        }
-        assertIdle(await fence());
+          assertIdle(await fence());
+        } finally { releaseCompact(); }
       }
       if (needsCompact) continue;
       if (action.type !== "continue" && action.type !== "prompt") throw new Stop("paused", "不支持的动作类型");
@@ -272,5 +286,5 @@ export async function runRecovery(
     const reason = error instanceof Stop ? error.message : "恢复操作无法确认完成，未自动重发；请检查插件日志和会话状态";
     await step(phase, reason);
     if (!(error instanceof Stop)) console.error("Recovery operation failed", { agentId: record.agentId, phase });
-  } finally { unsubscribe?.(); options.releaseCompact?.(); }
+  } finally { unsubscribe?.(); }
 }

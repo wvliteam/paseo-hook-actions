@@ -1,9 +1,8 @@
-import { isCompactAction } from "../shared/rules";
 import { randomUUID } from "node:crypto";
 import type { PaseoApi } from "@getpaseo/client";
 import type { RecoverySettings, RecoveryStatus } from "../shared/contracts";
-import { matchRecoveryRule, matchesRuleError } from "../shared/rules";
-import { assertIdle, assertUsable, bounded, configHash, delay, Inbox, inputTurnId, latestInput, runRecovery, Stop, userSeq } from "./recovery";
+import { isCompactAction, matchRecoveryRule, matchesRuleError } from "../shared/rules";
+import { assertIdle, assertUsable, bounded, configHash, Inbox, inputTurnId, latestInput, runRecovery, Stop, userSeq } from "./recovery";
 import { hash, Store, terminal, type Journal } from "./store";
 import { sessionFor } from "./paseo-session";
 import type { Session, TurnEvent } from "./types";
@@ -15,6 +14,15 @@ export class Controller {
   private stopped = false;
   private bootstrap: Promise<void> | undefined;
   constructor(readonly store: Store, readonly settings: () => Promise<RecoverySettings>, readonly pollMs = 2000) {}
+
+  private tryAcquireCompact(limit: number): (() => void) | undefined {
+    if (this.compactCount >= limit) return;
+    this.compactCount++;
+    let released = false;
+    return () => {
+      if (!released) { released = true; this.compactCount--; }
+    };
+  }
 
   connect(paseo: PaseoApi) {
     this.bootstrap ??= this.reconcile(paseo).catch(error => {
@@ -54,10 +62,8 @@ export class Controller {
     const signal = worker.abort.signal;
     const read = <T>(promise: Promise<T>) => bounded(promise, signal);
     const release = await this.store.acquire(session.id);
-    let ownsSlot = false;
-    const releaseSlot = () => { if (ownsSlot) { this.compactCount--; ownsSlot = false; } };
     try {
-      let settings = await this.settings();
+      const settings = await this.settings();
       const agent = await read(session.snapshot());
       assertUsable(agent, settings); assertIdle(agent);
       if (event.outcome.kind !== "failed") return;
@@ -120,16 +126,10 @@ export class Controller {
       await this.store.write(record);
       void session.publish(record).catch(() => {});
       worker.inbox = new Inbox(record, rule);
-      const needsCompact = rule.actions.some(isCompactAction);
-      if (needsCompact) {
-        while (this.compactCount >= settings.maxConcurrentCompactions) {
-          await delay(this.pollMs, signal); settings = await this.settings();
-          assertUsable(await read(session.snapshot()), settings);
-        }
-        this.compactCount++; ownsSlot = true;
-      }
-      await runRecovery(session, this.store, record, worker.inbox, rule, this.settings, signal, { pollMs: this.pollMs, releaseCompact: releaseSlot });
-    } finally { releaseSlot(); await release(); }
+      await runRecovery(session, this.store, record, worker.inbox, rule, this.settings, signal, {
+        pollMs: this.pollMs, tryAcquireCompact: limit => this.tryAcquireCompact(limit),
+      });
+    } finally { await release(); }
   }
   async inspect(agentId: string): Promise<RecoveryStatus> {
     const record = await this.store.read(agentId);
