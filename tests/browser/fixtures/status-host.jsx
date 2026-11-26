@@ -4,7 +4,10 @@ import { RecoveryPanel } from "../../../client/status";
 
 const requests = [];
 const callRpc = () => new Promise((resolve, reject) => requests.push({ resolve, reject }));
-export const useRpc = () => callRpc;
+const readHistory = async () => host.history;
+export const useRpc = contract => contract.name === "hooks.history" ? readHistory : callRpc;
+export const useWorkspaces = () => [];
+export const useWorkspace = () => null;
 export function useAgent() {
   const [metadata, setMetadata] = useState(null);
   host.publish = setMetadata;
@@ -13,6 +16,7 @@ export function useAgent() {
 
 export const SettingsCard = ({ children }) => children;
 export const SettingsSection = SettingsCard;
+export const Icon = () => null;
 export function SettingsAction({ disabled, onPress, actionLabel }) {
   return <button disabled={disabled} onClick={onPress}>{actionLabel}</button>;
 }
@@ -20,6 +24,7 @@ export function SettingsAction({ disabled, onPress, actionLabel }) {
 const root = createRoot(document.getElementById("root"));
 export const host = {
   requests,
+  history: [],
   publish: null,
   open(agentId) {
     root.render(<RecoveryPanel params={{ agentId }} theme={{ colors: {} }} layout={{ compact: false }} />);

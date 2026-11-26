@@ -1,8 +1,11 @@
+import { ActionButton } from "./hook-settings";
+import { eventNames } from "../shared/event-catalog";
+import type { Execution } from "../shared/hook-actions";
 import { useAgent, useRpc, type PluginAgentPanelProps, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
-import { cancelRpc, inspectRpc, phaseLabels, retryRpc, STATUS_KEY, statusSchema, type Phase, type RecoveryStatus } from "../shared/contracts";
+import { cancelRpc, historyRpc, inspectRpc, phaseLabels, retryRpc, STATUS_KEY, statusSchema, type Phase, type RecoveryStatus } from "../shared/contracts";
 
 const ACTIVE_PHASES = new Set<Phase>([
   "detected", "checking", "compact_dispatching", "compact_waiting",
@@ -122,5 +125,46 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
       <SettingsAction label="按当前规则手动重试一次" actionLabel={activeAction === "retry" ? "重试中…" : "重试恢复"} disabled={busy} onPress={() => void act("retry", retry)} />
       <SettingsAction label="停止尚未提交的自动动作" hint={!canCancel && status ? "当前没有进行中的自动动作" : undefined} actionLabel={activeAction === "cancel" ? "取消中…" : "取消自动续执行"} disabled={busy || !canCancel} onPress={() => void act("cancel", cancel)} />
     </SettingsCard></SettingsSection>
+    <ExecutionHistory agentId={agentId} theme={theme} />
   </View>;
+}
+
+const submissionLabels = { not_sent: "未提交", unknown: "接收情况未知", accepted: "SDK 已接收" };
+function permissionHistory(evidence: NonNullable<Execution["permission"]>) {
+  const attempt = evidence.attempted;
+  const intent = [attempt?.behavior ?? evidence.decision, attempt?.selectedActionId ?? evidence.option].filter(Boolean).join(" · ");
+  const final = evidence.final;
+  return [`请求 ${evidence.requestId}`, `插件应答 ${intent || "未知"} · ${submissionLabels[evidence.submission]}`,
+    final && `请求最终结果 ${final.behavior}${final.selectedActionId ? " · " + final.selectedActionId : ""}（应答方未知）`]
+    .filter(Boolean).join("\n");
+}
+
+function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAgentPanelProps["theme"] }) {
+  const load = useRpc(historyRpc);
+  const [rows, setRows] = useState<Execution[]>([]);
+  const [error, setError] = useState("");
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [filter, setFilter] = useState<string>("全部");
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    let current = true;
+    void load({ agentId }).then(items => { if (current) { setRows(items); setError(""); } })
+      .catch(() => { if (current) setError("无法读取执行历史"); });
+    return () => { current = false; };
+  }, [agentId, load, revision]);
+  return <SettingsSection title="最近执行"><SettingsCard><View style={{ padding: 12, gap: 8 }}>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+      {["全部", ...new Set(rows.map(r => r.event))].map(f => <ActionButton key={f} label={(filter === f ? "✓ " : "") + (eventNames[f as Execution["event"]] ?? f)} theme={theme} onPress={() => setFilter(f)} />)}
+      <ActionButton label="刷新记录" theme={theme} onPress={() => setRevision(n => n + 1)} />
+    </View>
+    {!!error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{error}</Text>}
+    {rows.filter(r => filter === "全部" || r.event === filter).map(row => <View key={row.id} style={{ gap: 4 }}>
+      <ActionButton label={formatUpdatedAt(row.startedAt) + " · " + row.ruleId + " · " + row.reason} theme={theme} onPress={() => setExpanded(id => id === row.id ? null : row.id)} />
+      {expanded === row.id && <Text selectable style={{ color: theme.colors.foreground }}>{[row.event + " · " + row.source,
+        row.actionListId && row.actionListId + " · 修订 " + row.revision, row.permission && permissionHistory(row.permission),
+        ...row.steps.map((step, i) => [(i + 1) + ". " + step.type, step.stepId, step.submission && submissionLabels[step.submission], step.state, step.deliveryId].filter(Boolean).join(" · ")),
+        !row.steps.some(step => step.deliveryId === row.deliveryId) && row.deliveryId].filter(Boolean).join("\n")}</Text>}
+    </View>)}
+    {!error && !rows.some(r => filter === "全部" || r.event === filter) && <Text style={{ color: theme.colors.foregroundMuted }}>暂无执行记录</Text>}
+  </View></SettingsCard></SettingsSection>;
 }

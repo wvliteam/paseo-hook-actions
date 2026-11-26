@@ -69,6 +69,16 @@ async page => {
     await nextPaint();
     if (!await cancel.isEnabled() || await page.getByRole("alert").count()) throw new Error("过期错误或旧元数据覆盖了手动检查");
     results.push({ name: "手动检查成功后忽略较早的请求错误和元数据", status: "passed" });
+    await page.evaluate(() => {
+      window.host.history = [{ id: "permission-run", ruleId: "tool-reply", event: "permission", source: "event",
+        startedAt: 1000, reason: "请求最终 deny", state: "settled", steps: [{ stepId: "step-1", type: "permission", state: "已处理" }],
+        permission: { requestId: "fixture-request", decision: "allow", submission: "unknown", final: { behavior: "deny" } },
+      }];
+    });
+    await button("刷新记录").click();
+    await page.getByRole("button", { name: /tool-reply/ }).click();
+    await page.getByText(/插件应答 allow · 接收情况未知[\s\S]*请求最终结果 deny（应答方未知）/).waitFor();
+    results.push({ name: "历史分别显示插件尝试、接收证据与请求的最终结果", status: "passed" });
     return results;
   } finally {
     await page.unroute(adapters);
