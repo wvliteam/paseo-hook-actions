@@ -51,6 +51,8 @@ export const Modal = Object.assign(PreviewModal, { Content: PreviewModalContent 
 
 export function Icon({ name, size = 18, color = "currentColor" }: IconProps) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
-    {name === "Search" ? <><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4" /></> : <path d="M6 6h12v12H6z" />}
+    {name === "Search" ? <><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4" /></> : name === "ChevronDown" ? <path d="m6 9 6 6 6-6" /> : name === "GripVertical" ? <>
+      {[5, 12, 19].flatMap(y => [9, 15].map(x => <circle key={`${x}-${y}`} cx={x} cy={y} r="1" />))}
+    </> : <path d="M6 6h12v12H6z" />}
   </svg>;
 }

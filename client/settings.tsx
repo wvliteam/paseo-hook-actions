@@ -1,10 +1,51 @@
 import { RuleBuilder } from "./rule-builder";
+import { RuleOrderHandle, useRuleDrag } from "./rule-order-control";
+import { moveRuleToIndex } from "./rule-order";
 import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Icon, Modal, SettingsCard, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, SettingsCard, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { preferences, type RecoverySettings } from "../shared/contracts";
 import { DEFAULT_CONTINUATION_PROMPT, DEFAULT_RECOVERY_RULES, recoveryRuleSchema, recoveryRulesSchema, ruleExpression, type RecoveryRule } from "../shared/rules";
+
+const ruleStatusOptions = [
+  { value: "all", label: "全部状态" },
+  { value: "enabled", label: "仅启用" },
+  { value: "disabled", label: "仅停用" },
+] as const;
+
+function RuleStatusFilter({ value, disabled, theme, onValueChange }: {
+  value: string;
+  disabled: boolean;
+  theme: PluginSurfaceProps["theme"];
+  onValueChange(value: string): void;
+}) {
+  const [open, setOpen] = useState(false);
+  const selected = ruleStatusOptions.find(option => option.value === value) ?? ruleStatusOptions[0];
+  return <>
+    <Pressable accessibilityRole="button" accessibilityLabel="筛选规则状态"
+      accessibilityHint="选择要显示的规则状态" accessibilityState={{ disabled, expanded: open }}
+      accessibilityValue={{ text: selected.label }} aria-expanded={open} disabled={disabled}
+      onPress={() => setOpen(true)}
+      style={({ pressed }) => ({ minWidth: 130, minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingHorizontal: 10, paddingVertical: 8, borderWidth: 1, borderColor: theme.colors.surface2, borderRadius: 5, backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0, opacity: disabled ? 0.5 : 1 })}>
+      <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 14 }}>{selected.label}</Text>
+      <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
+    </Pressable>
+    <Modal title="规则状态" open={open} onOpenChange={setOpen}>
+      <Modal.Content>
+        <View style={{ gap: 6 }}>
+          {ruleStatusOptions.map(option => <Pressable key={option.value} accessibilityRole="button"
+            accessibilityLabel={option.label} accessibilityState={{ selected: option.value === value, disabled }} aria-selected={option.value === value}
+            disabled={disabled} onPress={() => { onValueChange(option.value); setOpen(false); }}
+            style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, paddingHorizontal: 12, borderRadius: 6, backgroundColor: pressed || option.value === value ? theme.colors.surface1 : theme.colors.surface0 })}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>{option.label}</Text>
+            {option.value === value && <Text style={{ color: theme.colors.accent, fontSize: 14 }}>✓</Text>}
+          </Pressable>)}
+        </View>
+      </Modal.Content>
+    </Modal>
+  </>;
+}
 
 export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(preferences);
@@ -18,6 +59,8 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [newRuleDraft, setNewRuleDraft] = useState<RecoveryRule | null>(null);
   const [newRuleError, setNewRuleError] = useState("");
   const [editRuleError, setEditRuleError] = useState("");
+  const [orderingRuleId, setOrderingRuleId] = useState<string | null>(null);
+  const [ruleTableWidth, setRuleTableWidth] = useState(900);
   useEffect(() => {
     if (settings.status === "ready" && !dirty) {
       setDraftBase({ values: settings.values, revision: settings.revision });
@@ -25,7 +68,21 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       setRulesError("");
     }
   }, [settings.status === "ready" ? settings.revision : "loading", dirty]);
-  if (settings.status !== "ready") return <Text style={{ color: theme.colors.foreground }}>{settings.status === "loading" ? "正在读取设置…" : "无法读取恢复设置，请检查插件连接和日志。"}</Text>;
+  const moveRule = (id: string, target: number) => {
+    if (settings.status !== "ready" || settings.saving || moveRuleToIndex(rulesDraft, id, target) === rulesDraft) return;
+    setRulesDraft(current => moveRuleToIndex(current, id, target));
+    setDirty(true);
+    setRulesError("");
+  };
+  const visibleRules = rulesDraft.map((rule, index) => ({ rule, index })).filter(({ rule }) => {
+    const matchesStatus = statusFilter === "all" || (statusFilter === "enabled" ? rule.enabled : !rule.enabled);
+    const text = (rule.id + " " + ruleExpression(rule)).toLocaleLowerCase();
+    return matchesStatus && text.includes(searchQuery.trim().toLocaleLowerCase());
+  });
+  const ruleDrag = useRuleDrag(visibleRules.map(({ rule }) => rule.id), settings.status !== "ready" || settings.saving || editingRule !== null || newRuleDraft !== null || orderingRuleId !== null,
+    `${layout.compact}:${searchQuery}:${statusFilter}:${settings.status === "ready" ? settings.revision : "loading"}`,
+    (id, targetId) => moveRule(id, rulesDraft.findIndex(rule => rule.id === targetId)));
+  if (settings.status !== "ready") return <Text style={{ color: theme.colors.foreground }}>{settings.status === "loading" ? "正在读取设置…" : "无法读取规则设置，请检查插件连接和日志。"}</Text>;
   const save = (patch: Partial<typeof settings.values>) => { void settings.save({ ...settings.values, ...patch }, settings.revision); };
   const saveRules = async () => {
     const parsed = recoveryRulesSchema.safeParse(rulesDraft);
@@ -98,44 +155,39 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     setEditingRule(null);
     setEditRuleError("");
   };
-  const select = (label: string, key: "compactTimeoutMs" | "maxRecoveriesPerHourPerAgent" | "resumeObservationTimeoutMs", choices: number[], unit: string, scale = 1) => (
-    <SettingsSelect label={label} value={String(settings.values[key])} disabled={settings.saving}
-      options={choices.map(value => ({ value: String(value), label: `${value / scale} ${unit}` }))}
-      onValueChange={value => save({ [key]: Number(value) })} />
-  );
   const updateRule = (index: number, update: Partial<RecoveryRule>) => setRulesDraft(current => current.map((rule, i) => i === index ? { ...rule, ...update } : rule));
-  const visibleRules = rulesDraft.map((rule, index) => ({ rule, index })).filter(({ rule }) => {
-    const matchesStatus = statusFilter === "all" || (statusFilter === "enabled" ? rule.enabled : !rule.enabled);
-    const text = (rule.id + " " + ruleExpression(rule)).toLocaleLowerCase();
-    return matchesStatus && text.includes(searchQuery.trim().toLocaleLowerCase());
-  });
+  const orderControl = (rule: RecoveryRule, index: number) => <RuleOrderHandle id={rule.id} index={index} total={rulesDraft.length}
+    disabled={settings.saving || rulesDraft.length < 2} active={ruleDrag.drag?.id === rule.id} theme={theme}
+    onChoosePosition={() => setOrderingRuleId(rule.id)} onStart={() => ruleDrag.start(rule.id)} onMove={ruleDrag.move} onEnd={ruleDrag.end} />;
+  const dropMarker = (id: string) => ruleDrag.drag?.targetId === id && ruleDrag.drag.id !== id ? <View pointerEvents="none"
+    style={{ position: "absolute", left: 0, right: 0, height: 3, backgroundColor: theme.colors.accent, ...(ruleDrag.drag.after ? { bottom: 0 } : { top: 0 }) }} /> : null;
 
   const buttonStyle = (primary = false) => ({ minHeight: 34, justifyContent: "center" as const, paddingHorizontal: 12, borderRadius: 5, backgroundColor: primary ? theme.colors.accent : theme.colors.surface2, opacity: settings.saving ? 0.5 : 1 });
   return <View style={{ gap: 20 }}>
-    <SettingsSection title="原会话自动恢复"><SettingsCard>
-      <SettingsSwitch label="启用错误恢复规则" value={settings.values.enabled}
+    <SettingsSection title="插件设置"><SettingsCard>
+      <SettingsSwitch label="启用自动规则" value={settings.values.enabled}
         disabled={settings.saving} onValueChange={enabled => save({ enabled })}
-        hint="按启用规则处理匹配的错误；不自动新建会话或批准权限。" />
-      {select("等待压缩结束", "compactTimeoutMs", [30000, 60000, 120000, 300000, 600000], "秒", 1000)}
-      {select("每个会话每小时最多恢复", "maxRecoveriesPerHourPerAgent", [1, 2, 3, 5, 10], "次")}
-      {select("等待续执行结果", "resumeObservationTimeoutMs", [60000, 300000, 600000, 1800000, 3600000], "分钟", 60000)}
+        hint="会话出错时，按顺序匹配已启用的规则并执行动作链。" />
     </SettingsCard></SettingsSection>
     <SettingsSection title="自定义规则管理"><SettingsCard>
-      <Text style={{ color: theme.colors.foregroundMuted, lineHeight: 20 }}>按顺序匹配，首条命中后停止。每类条件内部任一项匹配即可；错误码与文本条件同时填写时需同时满足。</Text>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10, paddingVertical: 4 }}>
-        <View style={{ flex: 1, minWidth: 190, flexDirection: "row", alignItems: "center", gap: 8, minHeight: 38, paddingHorizontal: 10, borderWidth: 1, borderColor: theme.colors.surface2, borderRadius: 6, backgroundColor: theme.colors.surface0 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, lineHeight: 20 }}>按顺序匹配，首条命中后停止。条件组内为 AND，组间为 OR。长按手柄拖动排序；轻点手柄可选择完整列表中的优先级（含筛选隐藏的规则），保存后生效。</Text>
+      <View style={{ flexDirection: layout.compact ? "column" : "row", alignItems: layout.compact ? "stretch" : "center", gap: 10, paddingVertical: 4 }}>
+        <View style={{ flex: layout.compact ? undefined : 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, minHeight: 44, paddingHorizontal: 10, borderWidth: 1, borderColor: theme.colors.surface2, borderRadius: 6, backgroundColor: theme.colors.surface0 }}>
           <Icon name="Search" size={15} color={theme.colors.foregroundMuted} />
           <TextInput accessibilityLabel="搜索规则" value={searchQuery} onChangeText={setSearchQuery} placeholder="搜索规则 ID、provider、条件…" placeholderTextColor={theme.colors.foregroundMuted} style={{ flex: 1, minWidth: 0, paddingVertical: 6, color: theme.colors.foreground }} />
         </View>
-        <View style={{ minWidth: 130 }}><SettingsSelect label="筛选规则状态" value={statusFilter} disabled={settings.saving} options={[{ value: "all", label: "全部状态" }, { value: "enabled", label: "仅启用" }, { value: "disabled", label: "仅停用" }]} onValueChange={setStatusFilter} /></View>
-        {rulesDraft.length < 20 && <Pressable accessibilityRole="button" disabled={settings.saving} onPress={startNewRule} style={buttonStyle(true)}><Text style={{ color: theme.colors.accentForeground }}>＋ 新增规则</Text></Pressable>}
+        <View style={{ flexDirection: "row", alignItems: "stretch", flexShrink: 0, gap: 10 }}>
+          <RuleStatusFilter value={statusFilter} disabled={settings.saving} theme={theme} onValueChange={setStatusFilter} />
+          {rulesDraft.length < 20 && <Pressable accessibilityRole="button" disabled={settings.saving} onPress={startNewRule} style={({ pressed }) => [buttonStyle(true), { minHeight: 44, paddingVertical: 8, opacity: settings.saving ? 0.5 : pressed ? 0.8 : 1 }]}><Text style={{ color: theme.colors.accentForeground, fontSize: 14 }}>＋ 新增规则</Text></Pressable>}
+        </View>
       </View>
-      {layout.compact ? <View style={{ gap: 10 }}>
+      {layout.compact ? <View style={{ padding: 16, gap: 12 }}>
         {visibleRules.map(({ rule, index }) => {
           const condition = rule.conditions ? ruleExpression(rule).split("] ->")[0] + "]" : rule.trigger.errorCodes.length ? rule.trigger.errorCodes.join(", ") : "任意错误码";
           const actions = rule.actions.map(action => action.type === "compact" || action.type === "command" ? "/compact" : action.type).join(" → ");
-          return <View key={index} style={{ borderWidth: 1, borderColor: theme.colors.surface2, borderRadius: 8, overflow: "hidden", backgroundColor: theme.colors.surface0 }}>
-            <View style={{ padding: 12, gap: 10 }}>
+          return <View key={rule.id} ref={node => ruleDrag.register(rule.id, node)} collapsable={false}
+            style={[{ borderWidth: 1, borderColor: ruleDrag.drag?.id === rule.id ? theme.colors.accent : theme.colors.surface2, borderRadius: 8, overflow: "hidden", backgroundColor: theme.colors.surface0 }, ruleDrag.rowStyle(rule.id)]}>
+            <View style={{ padding: 16, gap: 12 }}>
               <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
                 <View style={{ flex: 1, minWidth: 150, gap: 3 }}>
                   <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontWeight: "600" }}>{rule.id || "规则 " + (index + 1)}</Text>
@@ -147,6 +199,10 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 </Pressable>
               </View>
               <Text numberOfLines={3} style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 17 }}>{condition}</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>匹配优先级 {index + 1}</Text>
+                {orderControl(rule, index)}
+              </View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <Text style={{ color: theme.colors.accent, backgroundColor: theme.colors.surface1, paddingHorizontal: 9, paddingVertical: 5, borderRadius: 5, fontSize: 11 }}>{actions}</Text>
                 <View style={{ flex: 1 }} />
@@ -155,28 +211,30 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
               </View>
             </View>
 
+            {dropMarker(rule.id)}
           </View>;
         })}
         {!visibleRules.length && <View style={{ padding: 24, alignItems: "center" }}><Text style={{ color: theme.colors.foregroundMuted }}>{rulesDraft.length ? "没有符合筛选条件的规则" : "暂无规则，新增一条规则开始配置"}</Text></View>}
-      </View> : <ScrollView horizontal showsHorizontalScrollIndicator>
-      <View style={{ minWidth: 820, borderWidth: 1, borderColor: theme.colors.surface2, borderRadius: 6, overflow: "hidden" }}>
+      </View> : <ScrollView horizontal showsHorizontalScrollIndicator onLayout={event => setRuleTableWidth(event.nativeEvent.layout.width)}>
+      <View style={{ width: Math.max(900, ruleTableWidth), borderWidth: 1, borderColor: theme.colors.surface2, borderRadius: 6, overflow: "hidden" }}>
         <View style={{ minHeight: 38, flexDirection: "row", alignItems: "center", paddingHorizontal: 12, backgroundColor: theme.colors.surface1, borderBottomWidth: 1, borderColor: theme.colors.surface2 }}>
           <Text style={{ flex: 1.4, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>规则名称</Text>
           <Text style={{ flex: 0.8, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>Provider</Text>
           <Text style={{ flex: 1.5, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>匹配条件</Text>
           <Text style={{ flex: 0.9, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>执行操作</Text>
           <Text style={{ width: 80, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>状态</Text>
-          <Text style={{ width: 90, textAlign: "right", color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>操作</Text>
+          <Text style={{ width: 164, textAlign: "right", color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>优先级与操作</Text>
         </View>
         {visibleRules.map(({ rule, index }) => {
           const codes = rule.conditions ? ruleExpression(rule).split("] ->")[0] + "]" : rule.trigger.errorCodes.length ? rule.trigger.errorCodes.join(", ") : "任意错误码";
           const phrases = rule.trigger.messageContains.length ? rule.trigger.messageContains.join(", ") : "任意错误文本";
           const actions = rule.actions.map(action => action.type === "compact" || action.type === "command" ? "/compact" : action.type).join(" → ");
-          return <View key={index} style={{ borderBottomWidth: 1, borderColor: theme.colors.surface2 }}>
+          return <View key={rule.id} ref={node => ruleDrag.register(rule.id, node)} collapsable={false}
+            style={[{ borderBottomWidth: 1, borderColor: ruleDrag.drag?.id === rule.id ? theme.colors.accent : theme.colors.surface2 }, ruleDrag.rowStyle(rule.id)]}>
             <View style={{ minHeight: 62, flexDirection: "row", alignItems: "center", paddingHorizontal: 12, gap: 12, backgroundColor: index % 2 ? theme.colors.surface0 : theme.colors.surface1 }}>
               <View style={{ flex: 1.4, minWidth: 0, gap: 3 }}>
                 <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontWeight: "600" }}>{rule.id || "规则 " + (index + 1)}</Text>
-                <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>恢复规则</Text>
+                <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>匹配优先级 {index + 1}</Text>
               </View>
               <Text numberOfLines={2} style={{ flex: 0.8, color: theme.colors.foreground }}>{rule.conditions ? "条件内配置" : rule.providers.join(", ") || "未配置"}</Text>
               <Text numberOfLines={2} style={{ flex: 1.5, color: theme.colors.foregroundMuted, fontSize: 12 }}>{codes}{rule.trigger.messageContains.length ? " · " + phrases : ""}</Text>
@@ -185,12 +243,14 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: rule.enabled ? "#16a765" : theme.colors.foregroundMuted }} />
                 <Text style={{ color: theme.colors.foreground }}>{rule.enabled ? "启用" : "停用"}</Text>
               </Pressable>
-              <View style={{ width: 90, flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+              <View style={{ width: 164, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 8 }}>
+                {orderControl(rule, index)}
                 <Pressable accessibilityRole="button" accessibilityLabel={"编辑规则 " + rule.id} disabled={settings.saving} onPress={() => startEditRule(index)} style={{ padding: 6 }}><Text style={{ color: theme.colors.accent, fontSize: 12 }}>编辑</Text></Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel={"删除规则 " + rule.id} disabled={settings.saving} onPress={() => { setDirty(true); setRulesDraft(current => current.filter((_, i) => i !== index)); if (editingRule?.index === index) setEditingRule(null); }} style={{ padding: 6 }}><Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>删除</Text></Pressable>
               </View>
             </View>
 
+            {dropMarker(rule.id)}
           </View>;
         })}
         {!visibleRules.length && <View style={{ padding: 24, alignItems: "center" }}><Text style={{ color: theme.colors.foregroundMuted }}>{rulesDraft.length ? "没有符合筛选条件的规则" : "暂无规则，新增一条规则开始配置"}</Text></View>}
@@ -206,6 +266,23 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         </View>
       </View>
     </SettingsCard></SettingsSection>
+    <Modal title="调整规则顺序" open={orderingRuleId !== null} onOpenChange={open => { if (!open) setOrderingRuleId(null); }}>
+      <Modal.Content>
+        <Text style={{ color: theme.colors.foregroundMuted, lineHeight: 20 }}>选择“{orderingRuleId}”在完整列表中的位置，保存规则后生效。</Text>
+        <View style={{ gap: 8 }}>
+          {rulesDraft.map((rule, index) => {
+            const current = rule.id === orderingRuleId;
+            return <Pressable key={rule.id} accessibilityRole="button" accessibilityLabel={`移至优先级 ${index + 1}`}
+              accessibilityState={{ selected: current, disabled: settings.saving }} aria-selected={current} disabled={settings.saving}
+              onPress={() => { if (orderingRuleId) moveRule(orderingRuleId, index); setOrderingRuleId(null); }}
+              style={({ pressed }) => ({ minHeight: 48, padding: 12, gap: 4, borderRadius: 6, backgroundColor: pressed ? theme.colors.surface2 : current ? theme.colors.surface1 : theme.colors.surface0 })}>
+              <Text style={{ color: current ? theme.colors.accent : theme.colors.foreground }}>第 {index + 1} 位{current ? " · 当前位置" : ""}</Text>
+              <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{rule.id}</Text>
+            </Pressable>;
+          })}
+        </View>
+      </Modal.Content>
+    </Modal>
     <Modal title="编辑规则" open={editingRule !== null} onOpenChange={open => { if (!open) { setEditingRule(null); setEditRuleError(""); } }}>
       <Modal.Content>
         {editingRule && <View style={{ gap: 16 }}>
