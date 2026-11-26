@@ -1,5 +1,6 @@
 import { ActionButton, DryRun, HookEditor, TimingPicker, eventDraft, switchEvent, EventForm, TargetEditor } from "./hook-settings";
 import { RuleFooter } from "./rule-form";
+import { ActionTemplatePanel } from "./action-template-panel";
 import { actionTemplates } from "../shared/action-templates";
 import { RuleEditorScroll } from "./rule-select";
 import { type HookEvent, hookEvents } from "../shared/event-catalog";
@@ -390,6 +391,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         hint="按事件和优先级匹配启用的规则。" />
     </SettingsCard></SettingsSection>
 
+    <ActionTemplatePanel state={library} theme={theme} compact={layout.compact} targets={settings.values.targets} />
 
     <SettingsSection title="自定义规则管理" trailing={<Text style={countStyle}>{rulesDraft.length + hookDraft.hookRules.length} 条规则</Text>}><SettingsCard>
       <View testID="rules-content" onLayout={event => setRuleWidth(event.nativeEvent.layout.width)} style={{ padding: compactRules ? 16 : 20, gap: 16, minWidth: 0 }}>
