@@ -1,0 +1,156 @@
+import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { PanResponder, Platform, Pressable, View, type ViewStyle } from "react-native";
+import { ruleDropTarget, type RuleFrame } from "./rule-order";
+
+type Drag = { id: string; offset: number; targetId: string; after: boolean };
+type Session = { id: string; offset: number; frames: RuleFrame[] };
+
+export function useRuleDrag(ids: string[], disabled: boolean, resetKey: string, onMove: (id: string, targetId: string) => void) {
+  const rows = useRef(new Map<string, View>());
+  const session = useRef<Session | null>(null);
+  const latest = useRef({ ids, disabled, onMove });
+  latest.current = { ids, disabled, onMove };
+  const [drag, setDrag] = useState<Drag | null>(null);
+  const cancel = () => { session.current = null; setDrag(null); };
+  const idsKey = JSON.stringify(ids);
+  useEffect(cancel, [idsKey, disabled, resetKey]);
+  useEffect(() => () => { session.current = null; }, []);
+
+  const update = (current: Session) => {
+    if (session.current !== current) return;
+    const target = ruleDropTarget(current.frames, current.id, current.offset);
+    setDrag({ id: current.id, offset: target.offset, targetId: target.id, after: target.after });
+  };
+  return {
+    drag,
+    register(id: string, node: View | null) {
+      if (node) rows.current.set(id, node);
+      else rows.current.delete(id);
+    },
+    start(id: string) {
+      if (latest.current.disabled || latest.current.ids.length < 2 || session.current) return false;
+      const current: Session = { id, offset: 0, frames: [] };
+      session.current = current;
+      setDrag({ id, offset: 0, targetId: id, after: false });
+      const nodes = latest.current.ids.flatMap(rowId => {
+        const node = rows.current.get(rowId);
+        return node ? [{ id: rowId, node }] : [];
+      });
+      let remaining = nodes.length;
+      for (const { id: rowId, node } of nodes) {
+        node.measureInWindow((_x, y, _width, height) => {
+          if (session.current !== current) return;
+          if (height > 0) current.frames.push({ id: rowId, y, height });
+          if (--remaining === 0) {
+            current.frames.sort((a, b) => a.y - b.y);
+            update(current);
+          }
+        });
+      }
+      return true;
+    },
+    move(offset: number) {
+      const current = session.current;
+      if (!current) return;
+      current.offset = offset;
+      update(current);
+    },
+    end(cancelled: boolean) {
+      const current = session.current;
+      session.current = null;
+      setDrag(null);
+      if (!current || cancelled || latest.current.disabled) return;
+      const target = ruleDropTarget(current.frames, current.id, current.offset);
+      if (target.id !== current.id) latest.current.onMove(current.id, target.id);
+    },
+    rowStyle(id: string): ViewStyle | undefined {
+      return drag?.id === id ? { zIndex: 2, elevation: 4, opacity: 0.95, transform: [{ translateY: drag.offset }] } : undefined;
+    },
+  };
+}
+
+type HandleProps = {
+  id: string;
+  index: number;
+  total: number;
+  disabled: boolean;
+  active: boolean;
+  theme: PluginSurfaceProps["theme"];
+  onChoosePosition(): void;
+  onStart(): boolean;
+  onMove(offset: number): void;
+  onEnd(cancelled: boolean): void;
+};
+
+export function RuleOrderHandle(props: HandleProps) {
+  const latest = useRef(props);
+  latest.current = props;
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const gesture = useRef({ down: false, active: false, moved: false, mouse: false });
+  const suppressClick = useRef(false);
+  const clearTimer = () => { if (timer.current) clearTimeout(timer.current); timer.current = null; };
+  const finish = (cancelled: boolean) => {
+    clearTimer();
+    const current = gesture.current;
+    if (!current.down) return;
+    gesture.current = { down: false, active: false, moved: false, mouse: false };
+    suppressClick.current = cancelled || current.active || current.moved;
+    if (current.active) latest.current.onEnd(cancelled);
+    // Web opens on the following click so a touch release cannot click through the new modal.
+    else if (Platform.OS !== "web" && !cancelled && !current.moved && !latest.current.disabled) latest.current.onChoosePosition();
+  };
+  useEffect(() => { if (props.disabled) finish(true); }, [props.disabled]);
+  useEffect(() => () => { clearTimer(); if (gesture.current.active) latest.current.onEnd(true); }, []);
+
+  const responder = useMemo(() => {
+    const activate = () => {
+      clearTimer();
+      const current = gesture.current;
+      if (current.down && !latest.current.disabled) current.active = latest.current.onStart();
+    };
+    return PanResponder.create({
+      onStartShouldSetPanResponderCapture: () => !latest.current.disabled,
+      onPanResponderGrant: event => {
+        suppressClick.current = false;
+        // React Native Web retains the original input type on its responder event.
+        const type = (event.nativeEvent as typeof event.nativeEvent & { type?: string }).type;
+        gesture.current = { down: true, active: false, moved: false, mouse: Platform.OS === "web" && !!type?.startsWith("mouse") };
+        if (!gesture.current.mouse) timer.current = setTimeout(activate, 350);
+      },
+      onPanResponderStart: (_event, state) => { if (state.numberActiveTouches > 1) finish(true); },
+      onPanResponderMove: (_event, state) => {
+        const current = gesture.current;
+        if (!current.down) return;
+        if (state.numberActiveTouches > 1) { finish(true); return; }
+        if (!current.active && Math.hypot(state.dx, state.dy) > (current.mouse ? 4 : 8)) {
+          clearTimer();
+          current.moved = true;
+          if (current.mouse) activate();
+        }
+        if (current.active) latest.current.onMove(state.dy);
+      },
+      onPanResponderRelease: () => finish(false),
+      onPanResponderTerminate: () => finish(true),
+      onPanResponderTerminationRequest: () => !gesture.current.active,
+      onShouldBlockNativeResponder: () => true,
+    });
+  }, []);
+  // Only the handle owns the touch gesture; scrolling elsewhere stays host-owned.
+  const webStyle = Platform.OS === "web" ? { touchAction: "none", userSelect: "none" } as ViewStyle : undefined;
+  return <View {...responder.panHandlers} style={webStyle}>
+    <Pressable accessibilityRole="button" accessibilityLabel={"调整规则顺序 " + props.id}
+      accessibilityHint="长按并上下拖动排序；轻点选择匹配优先级" accessibilityState={{ disabled: props.disabled, selected: props.active }}
+      accessibilityValue={{ text: `匹配优先级 ${props.index + 1}，共 ${props.total} 条规则` }}
+      aria-selected={props.active} aria-disabled={props.disabled} aria-valuetext={`匹配优先级 ${props.index + 1}，共 ${props.total} 条规则`}
+      disabled={props.disabled} onPress={event => {
+        const detail = (event.nativeEvent as typeof event.nativeEvent & { detail?: number }).detail;
+        if (!latest.current.disabled && (!suppressClick.current || detail === 0)) latest.current.onChoosePosition();
+        suppressClick.current = false;
+      }}
+      style={({ pressed }) => ({ width: 48, height: 48, alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: props.active ? props.theme.colors.accent : pressed ? props.theme.colors.surface2 : props.theme.colors.surface1, opacity: props.disabled ? 0.4 : 1 })}>
+      <Icon name="GripVertical" size={20} color={props.active ? props.theme.colors.accentForeground : props.theme.colors.foregroundMuted} />
+    </Pressable>
+  </View>;
+}
