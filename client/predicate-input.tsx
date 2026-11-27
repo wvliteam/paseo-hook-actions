@@ -27,12 +27,19 @@ export function PredicateInput({ test, theme, change, label = "条件值", disab
           return <Pressable key={value} accessibilityRole="checkbox" accessibilityState={{ checked, disabled }}
             aria-checked={checked} disabled={disabled}
             onPress={() => { closeMenu(); set(checked ? selected.filter(item => item !== value) : [...selected, value]); }}
-            style={({ pressed }) => ({
-              minHeight: 36, justifyContent: "center", paddingHorizontal: 12, borderRadius: 6, borderWidth: 1,
-              borderColor: checked ? theme.colors.accent : theme.colors.border,
-              backgroundColor: checked ? theme.colors.accent : pressed ? theme.colors.surface2 : theme.colors.surface0,
-              opacity: disabled ? 0.4 : pressed && checked ? 0.85 : 1,
-            })}>
+            style={state => {
+              const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+              return {
+                minHeight: 36,
+                justifyContent: "center",
+                paddingHorizontal: 12,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: checked ? theme.colors.accent : hovered && !disabled ? theme.colors.foregroundMuted : theme.colors.border,
+                backgroundColor: checked ? theme.colors.accent : state.pressed ? theme.colors.surface2 : hovered ? theme.colors.surface1 : theme.colors.surface0,
+                opacity: disabled ? 0.45 : state.pressed && checked ? 0.85 : hovered && checked ? 0.92 : 1,
+              };
+            }}>
             <Text style={{ color: checked ? theme.colors.accentForeground : theme.colors.foreground, fontSize: 12, fontWeight: checked ? "600" : "400" }}>
               {(checked ? "✓ " : "") + value}
             </Text>

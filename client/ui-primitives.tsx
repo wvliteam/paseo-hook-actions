@@ -1,6 +1,6 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View, type ViewStyle } from "react-native";
 import { useCloseRuleMenu } from "./rule-select";
 
 type Theme = PluginSurfaceProps["theme"];
@@ -9,6 +9,80 @@ export type ChoiceOption<Value extends string = string> = {
   label: string;
   description?: string;
 };
+
+/** Derives a translucent RGBA tint from a hex color token so components stay theme-agnostic. */
+export function withAlpha(color: string, alpha: number): string {
+  const hex = color.trim();
+  if (!hex.startsWith("#")) return color;
+  const raw = hex.slice(1);
+  if (raw.length === 3) {
+    const r = parseInt(raw[0] + raw[0], 16);
+    const g = parseInt(raw[1] + raw[1], 16);
+    const b = parseInt(raw[2] + raw[2], 16);
+    if (!Number.isNaN(r + g + b)) return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  } else if (raw.length === 6) {
+    const r = parseInt(raw.slice(0, 2), 16);
+    const g = parseInt(raw.slice(2, 4), 16);
+    const b = parseInt(raw.slice(4, 6), 16);
+    if (!Number.isNaN(r + g + b)) return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+  return color;
+}
+
+export function CountPill({ children, theme }: { children: ReactNode; theme: Theme }) {
+  const colors = theme.colors;
+  return (
+    <View
+      style={{
+        paddingHorizontal: 8,
+        paddingVertical: 2,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface0,
+      }}
+    >
+      <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500", fontVariant: ["tabular-nums"] }}>
+        {children}
+      </Text>
+    </View>
+  );
+}
+
+export function StatusPill({
+  label,
+  color,
+  theme,
+  muted = false,
+}: {
+  label: string;
+  color: string;
+  theme: Theme;
+  muted?: boolean;
+}) {
+  const colors = theme.colors;
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        alignSelf: "flex-start",
+        gap: 6,
+        paddingHorizontal: 8,
+        paddingVertical: 3,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: muted ? colors.border : withAlpha(color, 0.3),
+        backgroundColor: muted ? colors.surface1 : withAlpha(color, 0.1),
+      }}
+    >
+      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: color }} />
+      <Text style={{ color: muted ? colors.foregroundMuted : color, fontSize: 12, fontWeight: "600" }}>
+        {label}
+      </Text>
+    </View>
+  );
+}
 
 type RadioOrientation = "horizontal" | "vertical";
 type RadioOptionProps = ComponentProps<typeof Pressable> & {
@@ -83,12 +157,12 @@ export function SegmentedControl<Value extends string>({
         flexDirection: "row",
         flexWrap: "wrap",
         alignItems: "stretch",
-        minHeight: 44,
-        padding: 4,
-        gap: 4,
+        minHeight: 40,
+        padding: 3,
+        gap: 3,
         borderWidth: 1,
         borderColor: colors.border,
-        borderRadius: 8,
+        borderRadius: 9,
         backgroundColor: colors.surface1,
         opacity: disabled ? 0.5 : 1,
       }}
@@ -108,23 +182,29 @@ export function SegmentedControl<Value extends string>({
               closeMenu();
               onValueChange(option.value);
             }}
-            style={({ pressed }) => ({
-              minHeight: 36,
-              justifyContent: "center",
-              alignItems: "center",
-              paddingHorizontal: 10,
-              borderRadius: 4,
-              backgroundColor: selected ? colors.surface0 : pressed ? colors.surface2 : "transparent",
-              borderWidth: selected ? 1 : 0,
-              borderColor: selected ? colors.border : "transparent",
-            })}
+            style={state => {
+              const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+              return {
+                minHeight: 32,
+                justifyContent: "center",
+                alignItems: "center",
+                paddingHorizontal: 11,
+                borderRadius: 6,
+                backgroundColor: selected ? colors.surface0 : state.pressed ? colors.surface2 : hovered ? withAlpha(colors.foreground, 0.04) : "transparent",
+                borderWidth: 1,
+                borderColor: selected ? colors.border : "transparent",
+                ...(selected && Platform.OS === "web"
+                  ? ({ boxShadow: "0 1px 2px rgba(15, 23, 42, 0.08)" } as ViewStyle)
+                  : undefined),
+              };
+            }}
           >
             <Text
               numberOfLines={1}
               style={{
                 color: selected ? colors.foreground : colors.foregroundMuted,
-                fontSize: 13,
-                fontWeight: selected ? "600" : "400",
+                fontSize: 12,
+                fontWeight: selected ? "600" : "500",
               }}
             >
               {option.label}
@@ -156,11 +236,11 @@ export function RadioGroup<Value extends string>({
   const colors = theme.colors;
   return (
     <View style={{ gap: 6 }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{label}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>{label}</Text>
       <View
         accessibilityRole="radiogroup"
         accessibilityLabel={label}
-        style={{ gap: 6, opacity: disabled ? 0.5 : 1 }}
+        style={{ gap: 8, opacity: disabled ? 0.5 : 1 }}
       >
         {options.map((option, index) => {
           const selected = option.value === value;
@@ -177,18 +257,27 @@ export function RadioGroup<Value extends string>({
                 closeMenu();
                 onValueChange(option.value);
               }}
-              style={({ pressed }) => ({
-                minHeight: 44,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 10,
-                paddingHorizontal: 12,
-                paddingVertical: 8,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: selected ? colors.accent : colors.border,
-                backgroundColor: pressed ? colors.surface2 : selected ? colors.surface1 : colors.surface0,
-              })}
+              style={state => {
+                const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+                return {
+                  minHeight: 44,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 10,
+                  paddingHorizontal: 12,
+                  paddingVertical: 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: selected ? colors.accent : hovered ? withAlpha(colors.foregroundMuted, 0.45) : colors.border,
+                  backgroundColor: state.pressed
+                    ? colors.surface2
+                    : selected
+                      ? withAlpha(colors.accent, 0.06)
+                      : hovered
+                        ? colors.surface1
+                        : colors.surface0,
+                };
+              }}
             >
               <View
                 style={{
@@ -213,11 +302,11 @@ export function RadioGroup<Value extends string>({
                 )}
               </View>
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: selected ? "600" : "400" }}>
+                <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: selected ? "600" : "500" }}>
                   {option.label}
                 </Text>
                 {!!option.description && (
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
                     {option.description}
                   </Text>
                 )}
@@ -252,17 +341,20 @@ export function AlertBanner({
         alignItems: "center",
         justifyContent: "space-between",
         gap: 10,
-        paddingHorizontal: 12,
+        paddingHorizontal: 14,
         paddingVertical: 10,
-        borderRadius: 8,
+        borderRadius: 9,
         borderWidth: 1,
-        borderColor: accent,
-        backgroundColor: colors.surface1,
+        borderColor: withAlpha(accent, 0.32),
+        backgroundColor: withAlpha(accent, 0.08),
       }}
     >
-      <Text style={{ flex: 1, minWidth: 160, color: accent, fontSize: 12, lineHeight: 18 }}>
-        {children}
-      </Text>
+      <View style={{ flex: 1, minWidth: 160, flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: accent, flexShrink: 0 }} />
+        <Text style={{ flex: 1, color: accent, fontSize: 12, fontWeight: "500", lineHeight: 18 }}>
+          {children}
+        </Text>
+      </View>
       {action}
     </View>
   );

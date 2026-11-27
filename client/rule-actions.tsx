@@ -88,8 +88,10 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
         system ? system.label : "当前配置 · " + (actionLabels[canonicalType(action)] ?? action.type);
       const options = replacements(i);
       return <RuleCard theme={theme} key={step.stepId}>
-        <View style={{ flexDirection: "row", flexWrap: compact ? "wrap" : "nowrap", alignItems: "center", gap: 8 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{i + 1}</Text>
+        <View style={{ flexDirection: "row", flexWrap: compact ? "wrap" : "nowrap", alignItems: "center", gap: 10 }}>
+          <View style={{ width: 24, height: 24, borderRadius: 12, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0, alignItems: "center", justifyContent: "center" }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>{i + 1}</Text>
+          </View>
           <View style={{ flex: 1, minWidth: 150 }}>
             <RuleSelect label="执行动作" value={selected} displayValue={display} options={options} disabled={disabled || !options.length} theme={theme}
               onSelect={id => {
@@ -106,8 +108,8 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
             <RuleButton label="删除" theme={theme} disabled={disabled} onPress={() => change(stored.filter((_, n) => i !== n))} />
           </View>}
         </View>
-        {!!issues[i] && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>步骤 {i + 1} · {issues[i]}</Text>}
-        {(!step.shortcutId || entry) && <Text selectable style={{ color: theme.colors.foregroundMuted, lineHeight: 20 }}>{shortcutSummary(action)}</Text>}
+        {!!issues[i] && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12 }}>步骤 {i + 1} · {issues[i]}</Text>}
+        {(!step.shortcutId || entry) && <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>{shortcutSummary(action)}</Text>}
       </RuleCard>;
     })}
     {appendChoices.length > 0 && <RuleSelect label="添加动作" buttonText="＋ 添加动作" value="" options={appendChoices} theme={theme} disabled={disabled}

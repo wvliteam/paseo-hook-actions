@@ -3,6 +3,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { useCloseRuleMenu } from "./rule-select";
+import { withAlpha } from "./ui-primitives";
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -21,25 +22,48 @@ function WorkspaceScope({ ids, theme, change }: ScopeProps) {
     ids.length === 1 ? <WorkspaceName id={ids[0]} /> : `已选 ${ids.length} 个工作区`;
   const row = (checked: boolean, name: ReactNode, onPress: () => void, key?: string) =>
     <Pressable key={key} accessibilityRole="checkbox" accessibilityState={{ checked }} aria-checked={checked} onPress={onPress}
-      style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 12, backgroundColor: pressed ? colors.surface2 : colors.surface0 })}>
-      <View style={{ width: 18, height: 18, borderRadius: 4, borderWidth: 1, borderColor: checked ? colors.accent : colors.border,
+      style={state => {
+        const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+        return {
+          minHeight: 42,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          paddingHorizontal: 12,
+          backgroundColor: state.pressed ? colors.surface2 : hovered ? colors.surface1 : colors.surface0,
+        };
+      }}>
+      <View style={{ width: 18, height: 18, borderRadius: 5, borderWidth: 1.5, borderColor: checked ? colors.accent : colors.border,
         backgroundColor: checked ? colors.accent : colors.surface0, alignItems: "center", justifyContent: "center" }}>
-        {checked && <Icon name="Check" size={14} color={colors.accentForeground} />}
+        {checked && <Icon name="Check" size={13} color={colors.accentForeground} />}
       </View>
       <Text style={{ flex: 1, color: colors.foreground, fontSize: 13 }}>{name}</Text>
     </Pressable>;
-  return <View style={{ gap: 4 }}>
+  return <View style={{ gap: 6 }}>
     <Pressable accessibilityRole="button" accessibilityLabel="工作区范围" accessibilityState={{ expanded: open }} aria-expanded={open}
       onPress={() => { closeMenu(); setOpen(!open); }}
-      style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 6,
-        borderWidth: 1, borderRadius: 6, borderColor: open ? colors.accent : colors.border }}>
+      style={state => {
+        const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+        return {
+          minHeight: 44,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingHorizontal: 12,
+          paddingVertical: 6,
+          borderWidth: 1,
+          borderRadius: 8,
+          borderColor: open ? colors.accent : hovered ? withAlpha(colors.foregroundMuted, 0.45) : colors.border,
+          backgroundColor: state.pressed ? colors.surface2 : colors.surface0,
+        };
+      }}>
       <View style={{ flex: 1, gap: 2 }}>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>工作区范围</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>工作区范围</Text>
         <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13 }}>{summary}</Text>
       </View>
       <Icon name={open ? "ChevronUp" : "ChevronDown"} size={14} color={colors.foregroundMuted} />
     </Pressable>
-    {open && <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled" style={{ maxHeight: 220, borderWidth: 1, borderColor: colors.border, borderRadius: 6 }}>
+    {open && <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled" style={{ maxHeight: 220, borderWidth: 1, borderColor: colors.border, borderRadius: 8, backgroundColor: colors.surface0 }}>
       {row(ids === undefined, "所有工作区", () => change(undefined))}
       {options.map(id => row(ids?.includes(id) ?? false, <WorkspaceName id={id} />,
         () => change(ids?.includes(id) ? ids.filter(other => other !== id) : [...ids ?? [], id]), id))}
@@ -54,8 +78,8 @@ export function RuleInput({ label, value, onChange, theme, disabled = false, mul
   const colors = theme.colors;
   return <TextInput accessibilityLabel={label} value={value} onFocus={() => closeMenu()} onChangeText={onChange} editable={!disabled}
     autoCapitalize="none" autoCorrect={false} multiline={multiline} placeholder={placeholder} placeholderTextColor={colors.foregroundMuted}
-    textAlignVertical={multiline ? "top" : "center"} style={{ width: "100%", minWidth: 0, minHeight: multiline ? 104 : 44,
-      padding: 10, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 13 }} />;
+    textAlignVertical={multiline ? "top" : "center"} style={{ width: "100%", minWidth: 0, minHeight: multiline ? 104 : 42,
+      paddingHorizontal: 12, paddingVertical: 9, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 13, lineHeight: 19 }} />;
 }
 
 export function RuleButton({ label, onPress, theme, disabled = false }: {
@@ -64,14 +88,25 @@ export function RuleButton({ label, onPress, theme, disabled = false }: {
   const closeMenu = useCloseRuleMenu();
   const colors = theme.colors;
   return <Pressable accessibilityRole="button" disabled={disabled} onPress={() => { closeMenu(); onPress(); }}
-    style={({ pressed }) => ({ minHeight: 36, justifyContent: "center", paddingHorizontal: 12, borderRadius: 6, borderWidth: 1,
-      borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface0, opacity: disabled ? 0.4 : 1 })}>
-    <Text style={{ color: colors.foreground, fontSize: 12 }}>{label}</Text>
+    style={state => {
+      const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+      return {
+        minHeight: 38,
+        justifyContent: "center",
+        paddingHorizontal: 12,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: hovered && !disabled ? withAlpha(colors.foregroundMuted, 0.45) : colors.border,
+        backgroundColor: state.pressed ? colors.surface2 : hovered ? colors.surface1 : colors.surface0,
+        opacity: disabled ? 0.45 : 1,
+      };
+    }}>
+    <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "500" }}>{label}</Text>
   </Pressable>;
 }
 
 export function RuleCard({ theme, children }: { theme: Theme; children: ReactNode }) {
-  return <View style={{ padding: 12, gap: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, backgroundColor: theme.colors.surface1 }}>{children}</View>;
+  return <View style={{ padding: 14, gap: 12, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, backgroundColor: theme.colors.surface1 }}>{children}</View>;
 }
 
 type ConditionControls = { field: ReactNode; operator: ReactNode; target?: ReactNode; validationMessage?: string };
@@ -86,7 +121,13 @@ export function ConditionGroups<T>({ groups, theme, compact, disabled = false, a
   const closeMenu = useCloseRuleMenu();
   return <>
     {groups.map((group, groupIndex) => <View key={groupIndex} style={{ gap: 8 }}>
-      {groupIndex > 0 && <Text style={{ color: colors.accent, fontWeight: "600", fontSize: 12 }}>OR · 或者</Text>}
+      {groupIndex > 0 && <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ flex: 1, height: 1, backgroundColor: colors.border }} />
+        <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, borderWidth: 1, borderColor: withAlpha(colors.accent, 0.3), backgroundColor: withAlpha(colors.accent, 0.08) }}>
+          <Text style={{ color: colors.accent, fontWeight: "600", fontSize: 11 }}>OR · 或者</Text>
+        </View>
+        <View style={{ flex: 1, height: 1, backgroundColor: colors.border }} />
+      </View>}
       <RuleCard theme={theme}>
         {group.map((condition, conditionIndex) => {
           const { field, operator, target, validationMessage } = controls(condition, groupIndex, conditionIndex);
@@ -96,11 +137,28 @@ export function ConditionGroups<T>({ groups, theme, compact, disabled = false, a
               closeMenu();
               onDelete(groupIndex, conditionIndex);
             }}
-            style={({ pressed }) => ({ flexGrow: 0, flexShrink: 0, width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface0, opacity: deleteDisabled ? 0.4 : 1 })}>
+            style={state => {
+              const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+              return {
+                flexGrow: 0,
+                flexShrink: 0,
+                width: 42,
+                height: 42,
+                alignItems: "center",
+                justifyContent: "center",
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: hovered && !deleteDisabled ? withAlpha(colors.statusDanger, 0.45) : colors.border,
+                backgroundColor: state.pressed ? colors.surface2 : hovered && !deleteDisabled ? withAlpha(colors.statusDanger, 0.08) : colors.surface0,
+                opacity: deleteDisabled ? 0.4 : 1,
+              };
+            }}>
             <Text style={{ color: colors.foregroundMuted, fontSize: 18, lineHeight: 20 }}>×</Text>
           </Pressable>;
           return <View key={conditionIndex} style={{ width: "100%", minWidth: 0, gap: 6 }}>
-            {conditionIndex > 0 && <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>AND · 并且</Text>}
+            {conditionIndex > 0 && <View style={{ alignSelf: "flex-start", paddingHorizontal: 7, paddingVertical: 2, borderRadius: 5, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 10.5, fontWeight: "600" }}>AND · 并且</Text>
+            </View>}
             {compact ? <View style={{ gap: 8 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <View style={{ flex: 1, minWidth: 0 }}>{field}</View>
@@ -140,12 +198,27 @@ export function RuleForm({ id, enabled, workspaceIds, theme, disabled = false, o
   return <View style={{ gap: 16 }}>
     <Pressable accessibilityRole="checkbox" accessibilityLabel="启用规则" accessibilityState={{ checked: enabled, disabled }} aria-checked={enabled} disabled={disabled}
       onPress={() => { closeMenu(); onEnabled(!enabled); }}
-      style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 12, paddingVertical: 10, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: pressed ? colors.surface1 : colors.surface0, opacity: disabled ? 0.5 : 1 })}>
-      <View style={{ width: 20, height: 20, borderRadius: 4, borderWidth: 1.5, borderColor: enabled ? colors.accent : colors.foregroundMuted, backgroundColor: enabled ? colors.accent : "transparent", alignItems: "center", justifyContent: "center" }}>
-        {enabled && <Icon name="Check" size={14} color={colors.accentForeground} />}
+      style={state => {
+        const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+        return {
+          minHeight: 46,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          paddingHorizontal: 14,
+          paddingVertical: 10,
+          borderRadius: 9,
+          borderWidth: 1,
+          borderColor: enabled ? withAlpha(colors.accent, 0.35) : colors.border,
+          backgroundColor: state.pressed ? colors.surface2 : hovered ? colors.surface1 : enabled ? withAlpha(colors.accent, 0.05) : colors.surface0,
+          opacity: disabled ? 0.5 : 1,
+        };
+      }}>
+      <View style={{ width: 20, height: 20, borderRadius: 5, borderWidth: 1.5, borderColor: enabled ? colors.accent : colors.foregroundMuted, backgroundColor: enabled ? colors.accent : "transparent", alignItems: "center", justifyContent: "center" }}>
+        {enabled && <Icon name="Check" size={13} color={colors.accentForeground} />}
       </View>
       <View style={{ flex: 1, gap: 2 }}>
-        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>启用规则</Text>
+        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>启用规则</Text>
         <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>确认并点击“保存更改”后生效</Text>
       </View>
     </Pressable>
@@ -156,18 +229,18 @@ export function RuleForm({ id, enabled, workspaceIds, theme, disabled = false, o
       <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>以字母或数字开头，支持字母、数字及 . _ -</Text>
     </View>
     {providerScope}
-    <View style={{ gap: 12 }}>
+    <View style={{ gap: 10 }}>
       {heading("当以下条件匹配时")}
       {conditions}
     </View>
     <WorkspaceScope theme={theme} ids={workspaceIds} change={onScope} />
-    <View style={{ gap: 12 }}>
+    <View style={{ gap: 10 }}>
       {heading(actionTitle)}
       {actions}
     </View>
     <View style={{ gap: 6 }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>表达式预览</Text>
-      <Text selectable style={{ color: colors.foreground, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, padding: 12, borderRadius: 8, fontFamily: "monospace", fontSize: 12, lineHeight: 20 }}>{expression}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>表达式预览</Text>
+      <Text selectable style={{ color: colors.foreground, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, padding: 12, borderRadius: 9, fontFamily: "monospace", fontSize: 12, lineHeight: 20 }}>{expression}</Text>
     </View>
   </View>;
 }
@@ -177,15 +250,36 @@ export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme 
 }) {
   const colors = theme.colors;
   return <>
-    {!!error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12 }}>{error}</Text>}
-    <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8, paddingTop: 12, borderTopWidth: 1, borderColor: colors.border }}>
-      <Pressable accessibilityRole="button" onPress={onCancel} style={{ minHeight: 36, justifyContent: "center", paddingHorizontal: 12,
-        borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
-        <Text style={{ color: colors.foreground, fontSize: 13 }}>取消</Text>
+    {!!error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{error}</Text>}
+    <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8, paddingTop: 14, borderTopWidth: 1, borderColor: colors.border }}>
+      <Pressable accessibilityRole="button" onPress={onCancel}
+        style={state => {
+          const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+          return {
+            minHeight: 38,
+            justifyContent: "center",
+            paddingHorizontal: 14,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: state.pressed ? colors.surface2 : hovered ? colors.surface1 : colors.surface0,
+          };
+        }}>
+        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>取消</Text>
       </Pressable>
-      <Pressable accessibilityRole="button" disabled={disabled} onPress={onConfirm} style={{ minHeight: 36, justifyContent: "center", paddingHorizontal: 12,
-        borderRadius: 6, backgroundColor: colors.accent, opacity: disabled ? 0.5 : 1 }}>
-        <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "500" }}>{label}</Text>
+      <Pressable accessibilityRole="button" disabled={disabled} onPress={onConfirm}
+        style={state => {
+          const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+          return {
+            minHeight: 38,
+            justifyContent: "center",
+            paddingHorizontal: 16,
+            borderRadius: 8,
+            backgroundColor: colors.accent,
+            opacity: disabled ? 0.45 : state.pressed ? 0.85 : hovered ? 0.92 : 1,
+          };
+        }}>
+        <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>{label}</Text>
       </Pressable>
     </View>
   </>;

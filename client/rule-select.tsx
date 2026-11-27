@@ -49,10 +49,26 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, b
         if (option) onChoose.current(option.value);
       } });
     }}
-    style={({ pressed }) => ({ width: "100%", minWidth: 0, minHeight: 44, justifyContent: "center", gap: 2, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: open ? colors.accent : colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface0, opacity: disabled ? 0.45 : 1 })}>
+    style={state => {
+      const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+      return {
+        width: "100%",
+        minWidth: 0,
+        minHeight: 44,
+        justifyContent: "center",
+        gap: 2,
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: open ? colors.accent : hovered && !disabled ? colors.foregroundMuted : colors.border,
+        backgroundColor: state.pressed ? colors.surface2 : colors.surface0,
+        opacity: disabled ? 0.45 : 1,
+      };
+    }}>
     <View style={{ minWidth: 0, gap: 2 }}>
-      {!buttonText && <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 14 }}>{label}</Text>}
-      <View style={{ minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
+      {!buttonText && <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500", lineHeight: 14 }}>{label}</Text>}
+      <View style={{ minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
         <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 13, lineHeight: 18 }}>{buttonText ?? displayValue ?? selected?.label ?? (value || "请选择")}</Text>
         <View style={{ transform: [{ rotate: open ? "180deg" : "0deg" }] }}>
           <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />

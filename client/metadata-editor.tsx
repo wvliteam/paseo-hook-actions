@@ -26,7 +26,7 @@ function JsonInput({ value, theme, change }: { value: Literal; theme: Theme; cha
     <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>JSON 值（文本请加双引号）</Text>
     <TextInput accessibilityLabel="JSON 值" value={draft} onFocus={() => closeMenu()} autoCapitalize="none" autoCorrect={false}
       multiline placeholder="JSON 值" placeholderTextColor={colors.foregroundMuted} textAlignVertical="top"
-      style={{ width: "100%", minWidth: 0, minHeight: 88, padding: 10, borderRadius: 6, borderWidth: 1,
+      style={{ width: "100%", minWidth: 0, minHeight: 88, paddingHorizontal: 12, paddingVertical: 10, borderRadius: 8, borderWidth: 1,
         borderColor: invalid ? colors.statusDanger : colors.border, backgroundColor: colors.surface0,
         color: colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}
       onChangeText={text => {

@@ -11,7 +11,7 @@ import { RuleButton, RuleFooter } from "./rule-form";
 import { RuleEditorScroll, RuleSelect } from "./rule-select";
 import { settingsTableStyles } from "./settings-table";
 import { shortcutSummary } from "./shortcut-summary";
-import { SkeletonLines, useDelayedFlag } from "./ui-primitives";
+import { CountPill, SkeletonLines, useDelayedFlag } from "./ui-primitives";
 
 type Edit = { mode: "save" | "delete"; revision: string; originalId?: string; draft: ActionTemplate };
 const types = [
@@ -22,7 +22,7 @@ const columns = {
   name: { flex: 1.3, minWidth: 0 },
   type: { flex: 1, minWidth: 0 },
   parameters: { flex: 1.8, minWidth: 0 },
-  actions: { width: 92 },
+  actions: { width: 84 },
 };
 
 export function ActionTemplatePanel({ state, theme, compact, compactTable, targets, onManageTargets, targetsDisabled, validateChange }: {
@@ -92,16 +92,28 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
   };
 
   return <>
-    <SettingsSection title="动作管理" trailing={<Text style={{ color: colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{templates.length} 个快捷动作</Text>}>
+    <SettingsSection title="动作管理" trailing={<CountPill theme={theme}>{templates.length} 个快捷动作</CountPill>}>
       <SettingsCard>
         <View style={{ padding: compactTable ? 16 : 20, gap: 16, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-            <Text style={{ flex: 1, minWidth: 150, color: colors.foregroundMuted, fontSize: 13 }}>在此配置完整参数。引用同一快捷动作的规则会使用其最新配置。</Text>
-            <RuleButton theme={theme} label="管理通知目标和 MCP 服务" disabled={targetsDisabled || state.saving} onPress={onManageTargets} />
-            <Pressable accessibilityRole="button" accessibilityLabel="新建动作" disabled={state.saving} onPress={() => open()}
-              style={({ pressed }) => ({ minHeight: 36, justifyContent: "center", paddingHorizontal: 12, borderRadius: 6, backgroundColor: colors.accent, opacity: state.saving ? 0.5 : pressed ? 0.85 : 1 })}>
-              <Text style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "500" }}>＋ 新建动作</Text>
-            </Pressable>
+            <Text style={{ flex: 1, minWidth: 180, color: colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>在此配置完整参数。引用同一快捷动作的规则会使用其最新配置。</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              <RuleButton theme={theme} label="管理通知目标和 MCP 服务" disabled={targetsDisabled || state.saving} onPress={onManageTargets} />
+              <Pressable accessibilityRole="button" accessibilityLabel="新建动作" disabled={state.saving} onPress={() => open()}
+                style={s => {
+                  const hovered = "hovered" in s && Boolean((s as { hovered?: boolean }).hovered);
+                  return {
+                    minHeight: 38,
+                    justifyContent: "center",
+                    paddingHorizontal: 14,
+                    borderRadius: 8,
+                    backgroundColor: colors.accent,
+                    opacity: state.saving ? 0.5 : s.pressed ? 0.85 : hovered ? 0.92 : 1,
+                  };
+                }}>
+                <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>＋ 新建动作</Text>
+              </Pressable>
+            </View>
           </View>
           <View role="table" accessibilityLabel="快捷动作列表" style={table.frame}>
             <View role="row" style={table.header}>
@@ -121,33 +133,50 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
               const expandable = summary.length > 80 || summary.split("\n").length > 2;
               const parameters = <View role={compactTable ? undefined : "cell"} style={compactTable ? undefined : columns.parameters}>
                 <Text selectable numberOfLines={expandable && expanded !== id ? 2 : undefined}
-                  style={{ color: colors.foregroundMuted, fontSize: compactTable ? 12 : 13 }}>{summary}</Text>
+                  style={{ color: colors.foregroundMuted, fontSize: compactTable ? 12 : 12.5, lineHeight: 18 }}>{summary}</Text>
                 {expandable && <Pressable accessibilityRole="button" accessibilityLabel={(expanded === id ? "收起参数 " : "展开参数 ") + entry.name}
                   accessibilityState={{ expanded: expanded === id }} onPress={() => setExpanded(expanded === id ? null : id)}
-                  style={{ minHeight: 36, alignSelf: "flex-start", justifyContent: "center" }}>
-                  <Text style={{ color: colors.accent, fontSize: 12 }}>{expanded === id ? "收起参数" : "展开参数"}</Text>
+                  style={{ minHeight: 32, alignSelf: "flex-start", justifyContent: "center" }}>
+                  <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "500" }}>{expanded === id ? "收起参数" : "展开参数"}</Text>
                 </Pressable>}
               </View>;
-              return <View key={id} role="row" style={[table.row, { paddingVertical: 8,
+              return <View key={id} role="row" style={[table.row, {
                 borderTopWidth: index ? 1 : 0, borderColor: colors.border }]}>
                 <View role="cell" style={[columns.name, { gap: 4 }]}>
                   <Text numberOfLines={2} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{entry.name}</Text>
-                  {!!issue && <Text style={{ color: colors.statusWarning, fontSize: 12 }}>待补全 · {issue}</Text>}
-                  {compactTable && <><Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12 }}>{typeLabel}</Text>{parameters}</>}
+                  {!!issue && <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                    <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.statusWarning }} />
+                    <Text style={{ color: colors.statusWarning, fontSize: 12, fontWeight: "500" }}>待补全 · {issue}</Text>
+                  </View>}
+                  {compactTable && <><View style={{ alignSelf: "flex-start", paddingHorizontal: 7, paddingVertical: 2, borderRadius: 5, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
+                    <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11, fontWeight: "500" }}>{typeLabel}</Text>
+                  </View>{parameters}</>}
                 </View>
-                {!compactTable && <><Text role="cell" numberOfLines={2} style={[columns.type, { color: colors.foreground, fontSize: 13 }]}>{typeLabel}</Text>{parameters}</>}
-                <View role="cell" style={[columns.actions, { flexDirection: "row", alignItems: "center", gap: 4 }]}>
+                {!compactTable && <>
+                  <View role="cell" style={[columns.type, { alignItems: "flex-start" }]}>
+                    <View style={{ maxWidth: "100%", paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
+                      <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>{typeLabel}</Text>
+                    </View>
+                  </View>
+                  {parameters}
+                </>}
+                <View role="cell" style={[columns.actions, { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 4 }]}>
                   <Pressable accessibilityRole="button" accessibilityLabel={"编辑动作 " + entry.name} disabled={state.saving} onPress={() => open(entry)} style={table.action}>
-                    <Icon name="Pencil" size={16} color={colors.accent} />
+                    <Icon name="Pencil" size={15} color={colors.accent} />
                   </Pressable>
                   <Pressable accessibilityRole="button" accessibilityLabel={"删除动作 " + entry.name} disabled={state.saving} onPress={() => open(entry, "delete")} style={table.action}>
-                    <Icon name="Trash2" size={16} color={colors.statusDanger} />
+                    <Icon name="Trash2" size={15} color={colors.statusDanger} />
                   </Pressable>
                 </View>
               </View>;
             })}
-            {!templates.length && <View role="row" style={[table.row, { justifyContent: "center" }]}>
-              <Text role="cell" style={{ color: colors.foregroundMuted, fontSize: 13 }}>暂无快捷动作</Text>
+            {!templates.length && <View role="row" style={[table.row, { justifyContent: "center", paddingVertical: 28 }]}>
+              <View role="cell" style={{ alignItems: "center", gap: 6, width: "100%", minWidth: 0, maxWidth: 380 }}>
+                <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>暂无快捷动作</Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18, width: "100%", textAlign: "center" }}>
+                  将常用的提示词、Webhook 通知或 MCP 调用保存为快捷动作，多条规则可直接复用。
+                </Text>
+              </View>
             </View>}
           </View>
         </View>

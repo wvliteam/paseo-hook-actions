@@ -16,12 +16,26 @@ import { RuleActions } from "./rule-actions";
 import { Field, Picker } from "./action-parameters";
 import type { ActionTemplate } from "../shared/action-templates";
 
+import { withAlpha } from "./ui-primitives";
+
 type Theme = PluginSurfaceProps["theme"];
 export function ActionButton({ label, onPress, theme, disabled = false }: { label: string; onPress(): void; theme: Theme; disabled?: boolean }) {
   const closeMenu = useCloseRuleMenu();
   return <Pressable accessibilityRole="button" disabled={disabled} onPress={() => { closeMenu(); onPress(); }}
-    style={({ pressed }) => ({ paddingHorizontal: 10, minHeight: 36, justifyContent: "center", borderWidth: 1, borderRadius: 6, borderColor: theme.colors.border, backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0, opacity: disabled ? 0.5 : 1 })}>
-    <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{label}</Text>
+    style={state => {
+      const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+      return {
+        paddingHorizontal: 12,
+        minHeight: 36,
+        justifyContent: "center",
+        borderWidth: 1,
+        borderRadius: 8,
+        borderColor: hovered && !disabled ? withAlpha(theme.colors.foregroundMuted, 0.45) : theme.colors.border,
+        backgroundColor: state.pressed ? theme.colors.surface2 : hovered ? theme.colors.surface1 : theme.colors.surface0,
+        opacity: disabled ? 0.45 : 1,
+      };
+    }}>
+    <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>{label}</Text>
   </Pressable>;
 }
 function sampleText(input: string, nullable?: boolean) {

@@ -196,8 +196,27 @@ export function RuleOrderHandle(props: HandleProps) {
         if (!latest.current.disabled && (!suppressClick.current || detail === 0)) latest.current.onChoosePosition();
         suppressClick.current = false;
       }}
-      style={({ pressed }) => ({ width: 48, height: 48, alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: props.active ? props.theme.colors.accent : pressed ? props.theme.colors.surface2 : props.theme.colors.surface1, opacity: props.disabled ? 0.4 : 1 })}>
-      <Icon name="GripVertical" size={20} color={props.active ? props.theme.colors.accentForeground : props.theme.colors.foregroundMuted} />
+      style={state => {
+        const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+        return {
+          width: 36,
+          height: 36,
+          alignItems: "center",
+          justifyContent: "center",
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: props.active ? props.theme.colors.accent : hovered ? props.theme.colors.border : "transparent",
+          backgroundColor: props.active
+            ? props.theme.colors.accent
+            : state.pressed
+              ? props.theme.colors.surface2
+              : hovered
+                ? props.theme.colors.surface1
+                : "transparent",
+          opacity: props.disabled ? 0.35 : 1,
+        };
+      }}>
+      <Icon name="GripVertical" size={18} color={props.active ? props.theme.colors.accentForeground : props.theme.colors.foregroundMuted} />
     </Pressable>
   </View>;
 }

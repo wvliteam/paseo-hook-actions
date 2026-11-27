@@ -1,5 +1,5 @@
 import { ActionButton } from "./hook-settings";
-import { SkeletonLines, useDelayedFlag } from "./ui-primitives";
+import { SkeletonLines, StatusPill, useDelayedFlag } from "./ui-primitives";
 import { eventNames } from "../shared/event-catalog";
 import type { Execution } from "../shared/hook-actions";
 import { useAgent, useRpc, type PluginAgentPanelProps, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
@@ -116,10 +116,7 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
     <View style={{ gap: 8 }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
         <Text style={{ color: theme.colors.foreground, fontSize: 18, fontWeight: "600" }}>{heading}</Text>
-        {tone && <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
-          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: tone.color }} />
-          <Text style={{ color: tone.color, fontSize: 12, fontWeight: "600" }}>{tone.label}</Text>
-        </View>}
+        {tone && <StatusPill label={tone.label} color={tone.color} muted={tone.color === theme.colors.foregroundMuted} theme={theme} />}
       </View>
       {!!updatedText && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>更新于 {updatedText}</Text>}
       {!!status?.reason && <Text style={{ color: theme.colors.foregroundMuted, lineHeight: 20 }}>{status.reason}</Text>}
