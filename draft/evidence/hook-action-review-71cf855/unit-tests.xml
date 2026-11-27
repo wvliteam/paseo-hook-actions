@@ -1,0 +1,169 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testcase name="groups use AND within a group and OR between groups" time="0.015357" classname="test" file="/home/work/paseo-hook-actions/tests/conditions.test.ts"/>
+	<testcase name="wildcard treats punctuation as literal and regex validates syntax" time="0.002995" classname="test" file="/home/work/paseo-hook-actions/tests/conditions.test.ts"/>
+	<testcase name="not_equal checks all codes and a missing code never counts as inequality" time="0.000875" classname="test" file="/home/work/paseo-hook-actions/tests/conditions.test.ts"/>
+	<testcase name="legacy conversion preserves wrapped codes and token boundaries" time="0.015236" classname="test" file="/home/work/paseo-hook-actions/tests/conditions.test.ts"/>
+	<testcase name="the default turn-limit rule matches the wrapped proxy error for the codex provider" time="0.000784" classname="test" file="/home/work/paseo-hook-actions/tests/conditions.test.ts"/>
+	<testcase name="expression is one line with escaped literals and ordered action configuration" time="0.006700" classname="test" file="/home/work/paseo-hook-actions/tests/conditions.test.ts"/>
+	<testcase name="ruleProviderSummary preserves exact match semantics including counter-examples" time="0.000966" classname="test" file="/home/work/paseo-hook-actions/tests/conditions.test.ts"/>
+	<testcase name="every catalog combination has a valid parameterized representation; incompatible fields and actions fail" time="0.052088" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="permission options are submitted once, settlement follows the real result and late callbacks do not reopen the request" time="0.332978" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="request and resolution upsert the same timeline entry; timeout fires only for the still-pending request" time="0.311924" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="opening hooks return only configured launch contributions" time="0.101139" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="webhook receives configured text and a stable delivery key once" time="0.344712" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="tool counts and context crossings follow event predicates, and closing releases observation" time="0.333571" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="context threshold compact uses the discovered provider command and requires confirmation" time="0.062855" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="the same recovery incident triggers one takeover action" time="0.147776" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="permission binding selects the same winner for preview and dispatch, including shared lists" time="0.839664" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="uncertain permission submission survives reload and a later resolution without re-sending" time="0.255890" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="request control remains available during a long agent action and concurrent permission requests" time="0.575321" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="resolved request joins, nullable values and numeric thresholds use the same field reader" time="0.002547" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="startup chains are atomic, preserve original fields and reject duplicate keys, including shared lists" time="0.112090" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="uncertain recovery uses incident identity and only alerts for possibly submitted operations" time="0.147096" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="feedback records earlier steps and never resends an uncertain webhook after reload" time="0.194390" classname="test" file="/home/work/paseo-hook-actions/tests/event-catalog.test.ts"/>
+	<testcase name="action templates accept partial parameters and only match hooks with compatible fields" time="0.044599" classname="test" file="/home/work/paseo-hook-actions/tests/hook-design.test.ts"/>
+	<testcase name="template drafts have independent inline steps, samples and priorities" time="0.004310" classname="test" file="/home/work/paseo-hook-actions/tests/hook-design.test.ts"/>
+	<testcase name="bindings reject dangling and incompatible lists, and substitution is single-pass and opt-in" time="0.011664" classname="test" file="/home/work/paseo-hook-actions/tests/hook-design.test.ts"/>
+	<testcase name="creation instructions are scoped to interactive creation and never queue a startup message" time="0.187103" classname="test" file="/home/work/paseo-hook-actions/tests/hook-design.test.ts"/>
+	<testcase name="v4 actions gain stable editor IDs across reordering and preserve v4 shared bindings" time="0.013667" classname="test" file="/home/work/paseo-hook-actions/tests/hook-design.test.ts"/>
+	<testcase name="failed initialization can retry while concurrent calls share bootstrap" time="0.081349" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="strict errors and wrapped JSON" time="0.001267" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="generic rules match providers, structured error codes and message fragments" time="0.014213" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="version 1 settings migrate allowed providers into the default rule" time="0.008483" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="migration preserves all previously accepted provider values and global settings" time="0.001987" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="same agent compact then exactly one correlated continuation" time="0.726494" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="condition rule executes command, prompt, continue in order with distinct message IDs" time="0.607916" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="command-only condition rule finishes after confirmed compaction" time="0.390313" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="multiple commands each wait for their own compaction event" time="0.671740" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="completed compaction releases capacity while continuation waits: resume-unknown" time="1.556811" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="completed compaction releases capacity while continuation waits: permission" time="1.159527" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="every compact in a multi-step chain reacquires capacity and respects the limit" time="5.621236" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts" failure="next compact did not start">
+		<failure type="testCodeFailure" message="next compact did not start">
+[Error [ERR_TEST_FAILURE]: next compact did not start] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: next compact did not start
+      at waitFor (/home/work/paseo-hook-actions/tests/recovery.test.ts:104:12)
+      at async TestContext.&lt;anonymous> (/home/work/paseo-hook-actions/tests/recovery.test.ts:245:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+}
+		</failure>
+	</testcase>
+	<testcase name="waiting for compact capacity stops on cancel without leaking a slot" time="3.740312" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts" failure="first compact did not start">
+		<failure type="testCodeFailure" message="first compact did not start">
+[Error [ERR_TEST_FAILURE]: first compact did not start] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: first compact did not start
+      at waitFor (/home/work/paseo-hook-actions/tests/recovery.test.ts:104:12)
+      at async TestContext.&lt;anonymous> (/home/work/paseo-hook-actions/tests/recovery.test.ts:262:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+}
+		</failure>
+	</testcase>
+	<testcase name="waiting for compact capacity stops on foreign-input without leaking a slot" time="6.102823" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts" failure="first compact did not start">
+		<failure type="testCodeFailure" message="first compact did not start">
+[Error [ERR_TEST_FAILURE]: first compact did not start] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: first compact did not start
+      at waitFor (/home/work/paseo-hook-actions/tests/recovery.test.ts:104:12)
+      at async TestContext.&lt;anonymous> (/home/work/paseo-hook-actions/tests/recovery.test.ts:262:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+}
+		</failure>
+	</testcase>
+	<testcase name="compact capacity is released after send-unknown" time="20.706304" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="compact capacity is released after error-text" time="9.765514" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="compact capacity is released after timeout" time="0.974912" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="compact capacity is released after cancel" time="1.053235" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="a failed action prevents later actions in a chain" time="0.354494" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="inspecting existing status does not publish another timeline update" time="0.546022" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="custom provider rule continues without requiring compact" time="0.322152" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="continue-only delivery failure is uncertain and never automatically repeated" time="0.329273" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="custom error rule trips after one continuation without compact" time="0.389290" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="changing a rule during compact stops the pending continuation" time="0.366327" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="new input during compact_dispatching settings check prevents dispatch" time="0.279796" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="new input during resume_dispatching settings check prevents dispatch" time="0.217702" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="removing a rule during command discovery prevents compact dispatch" time="0.229970" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="rule changes during dispatch persistence stop sending: compact-disabled" time="0.209315" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="rule changes during dispatch persistence stop sending: resume-edited" time="0.535158" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="rule changes during dispatch persistence stop sending: continue-only-removed" time="0.344125" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="manual retry retains structured error codes after restart (agent message: false)" time="0.726455" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="manual retry retains structured error codes after restart (agent message: true)" time="0.902561" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="manual retry does not reuse stale structured error evidence: input" time="0.283412" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="manual retry does not reuse stale structured error evidence: message" time="0.509513" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="manual retry does not reuse stale structured error evidence: epoch" time="0.444958" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="manual retry does not reuse stale structured error evidence: legacy-journal" time="0.402513" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="rules reject duplicate IDs, empty triggers, command prompts and invalid action order" time="0.007866" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="compact synthetic-complete: no continuation" time="0.543430" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="compact timeout: no continuation" time="0.374893" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="compact foreign: no continuation" time="0.316481" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="compact foreign-agent: no continuation" time="0.380551" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="compact disconnect: no continuation" time="0.389995" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="compact error-text: no continuation" time="0.354211" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="compact config: no continuation" time="0.400122" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="compact send-unknown: no continuation" time="0.373277" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="repeat limit trips circuit, including future error events" time="0.491089" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="a distinct new turn can recover after an uncertain incident without retrying its continuation" time="1.183664" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="rule matching falls back to the snapshot error when the hook only has the outer proxy error" time="0.482373" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="no compact command means no send" time="0.194093" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="scope disabled: no send" time="0.020008" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="scope background: no send" time="0.013272" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="scope other-provider: no send" time="0.029592" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="scope other-error: no send" time="0.032822" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="null turn ids use error sequence to identify incident" time="0.470924" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="cancellation stops pending resume, leaves submitted compact alone" time="0.331360" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="permission wait is visible and never auto-approved" time="0.557523" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="persistent unknown send is not repeated by a fresh controller" time="0.270411" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="damaged journal blocks all dispatch" time="0.040941" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="store uses private atomic files and enforces process lock" time="0.738920" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="success notes preserve 0 consumed recovery attempts and the breaker" time="1.645366" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="success notes preserve 2 consumed recovery attempts and the breaker" time="2.160515" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="success notes preserve 3 consumed recovery attempts and the breaker" time="2.085180" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="only a completed turn tied to affirmative user input can write a success note" time="0.370940" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="success prompt ownership survives reload, honors workspace and has its own rolling limit" time="0.380664" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="a shared chain edited after compact pauses the next step" time="0.318212" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="missing substitution value stops before the first compact" time="0.113106" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="uncertain note appends are not retried and leave later notes and recovery available" time="0.399829" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="changing a success rule during preparation prevents submission" time="0.222204" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="feedback-only failures share first-match priority and keep the recovery breaker, journal and model budget isolated" time="0.797244" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="success notifications require affirmative user input and consume no model or recovery turns" time="0.699532" classname="test" file="/home/work/paseo-hook-actions/tests/recovery.test.ts"/>
+	<testcase name="moving a rule inserts it at its global priority and preserves all other rules" time="0.013659" classname="test" file="/home/work/paseo-hook-actions/tests/rule-order.test.ts"/>
+	<testcase name="stale rules, invalid positions and unchanged priorities leave the draft untouched" time="0.000515" classname="test" file="/home/work/paseo-hook-actions/tests/rule-order.test.ts"/>
+	<testcase name="a tall dragged card can reach either end of a variable-height list" time="0.000810" classname="test" file="/home/work/paseo-hook-actions/tests/rule-order.test.ts"/>
+	<testcase name="filtered drop targets select the visible neighbor while insertion retains hidden rules" time="0.000934" classname="test" file="/home/work/paseo-hook-actions/tests/rule-order.test.ts"/>
+	<!-- tests 101 -->
+	<!-- suites 0 -->
+	<!-- pass 98 -->
+	<!-- fail 3 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 0 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 81413.815928 -->
+</testsuites>

@@ -1,0 +1,138 @@
+[
+  {
+    "name": "permission-disabled-rule",
+    "changedBeforeSdkCall": true,
+    "enabledAtCall": false,
+    "responses": [
+      {
+        "requestId": "request-rule",
+        "response": {
+          "behavior": "allow"
+        }
+      }
+    ],
+    "record": {
+      "schemaVersion": 2,
+      "id": "23f6815f336b74e29f9b7e079a70d0caf0f2de88c7dc64a360934237f52b78bb",
+      "ruleId": "rule-permission",
+      "event": "permission",
+      "source": "event",
+      "turnId": null,
+      "configHash": "4800d9c7a7afbcdc0d560b9401b845f19aa7c16463be5650ab3cf0d138de4f06",
+      "permission": {
+        "requestId": "request-rule",
+        "decision": "allow",
+        "submission": "accepted",
+        "attempted": {
+          "behavior": "allow"
+        }
+      },
+      "state": "pending",
+      "reason": "权限应答已提交",
+      "updatedAt": 1795744321784,
+      "startedAt": 1795744321750,
+      "deliveryId": "hook-23f6815f336b74e29f9b7e079a70d0caf0f2de88c7dc64a360934237f52b78bb-step-1",
+      "steps": [
+        {
+          "stepId": "step-1",
+          "type": "permission",
+          "state": "权限应答已提交",
+          "deliveryId": "hook-23f6815f336b74e29f9b7e079a70d0caf0f2de88c7dc64a360934237f52b78bb-step-1"
+        }
+      ]
+    }
+  },
+  {
+    "name": "permission-disabled-global",
+    "changedBeforeSdkCall": true,
+    "enabledAtCall": false,
+    "responses": [
+      {
+        "requestId": "request-global",
+        "response": {
+          "behavior": "allow"
+        }
+      }
+    ],
+    "record": {
+      "schemaVersion": 2,
+      "id": "6bd203f46b569b2c59198b933ad7ea676a904de0afeec50f27af7c929123dc90",
+      "ruleId": "rule-permission",
+      "event": "permission",
+      "source": "event",
+      "turnId": null,
+      "configHash": "4800d9c7a7afbcdc0d560b9401b845f19aa7c16463be5650ab3cf0d138de4f06",
+      "permission": {
+        "requestId": "request-global",
+        "decision": "allow",
+        "submission": "accepted",
+        "attempted": {
+          "behavior": "allow"
+        }
+      },
+      "state": "pending",
+      "reason": "权限应答已提交",
+      "updatedAt": 1795744321919,
+      "startedAt": 1795744321894,
+      "deliveryId": "hook-6bd203f46b569b2c59198b933ad7ea676a904de0afeec50f27af7c929123dc90-step-1",
+      "steps": [
+        {
+          "stepId": "step-1",
+          "type": "permission",
+          "state": "权限应答已提交",
+          "deliveryId": "hook-6bd203f46b569b2c59198b933ad7ea676a904de0afeec50f27af7c929123dc90-step-1"
+        }
+      ]
+    }
+  },
+  {
+    "name": "compact-alias",
+    "schemaAccepted": true,
+    "compactCalls": 0,
+    "record": {
+      "schemaVersion": 2,
+      "id": "34572129d49aed6aba17d8913e81a0b5bec68b6c6ff103e8178511a04ff226a0",
+      "ruleId": "rule-contextHigh",
+      "event": "contextHigh",
+      "source": "event",
+      "turnId": null,
+      "configHash": "e8d8d51d5c3c15cb62cc027cc13e17c4f3c4609bd5dca780175b2bc8d9315b28",
+      "state": "failed",
+      "reason": "此事件不支持该动作",
+      "updatedAt": 1795744322004,
+      "startedAt": 1795744321993,
+      "deliveryId": "hook-34572129d49aed6aba17d8913e81a0b5bec68b6c6ff103e8178511a04ff226a0-step-1",
+      "steps": [
+        {
+          "stepId": "step-1",
+          "type": "compact",
+          "state": "此事件不支持该动作",
+          "deliveryId": "hook-34572129d49aed6aba17d8913e81a0b5bec68b6c6ff103e8178511a04ff226a0-step-1"
+        }
+      ]
+    }
+  },
+  {
+    "name": "workflow-submission-after-uncertain-prompt",
+    "prompt": {
+      "state": "pending",
+      "reason": "提交结果待确认",
+      "submission": "unknown"
+    },
+    "controllerBusy": false,
+    "sent": [
+      {
+        "text": "continue user task",
+        "messageId": "hook-3decf48cc9658f16e4156e03f5203f9ad6031af97ccb40fb27c4c14c36a0a214-step-1"
+      },
+      {
+        "text": "/compact",
+        "messageId": "hook-34572129d49aed6aba17d8913e81a0b5bec68b6c6ff103e8178511a04ff226a0-step-1"
+      }
+    ],
+    "compact": {
+      "state": "confirmed",
+      "reason": "上下文已压缩"
+    }
+  }
+]

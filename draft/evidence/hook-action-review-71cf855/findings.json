@@ -1,0 +1,126 @@
+{
+  "runtime": [
+    {
+      "severity": "high",
+      "title": "P1 · 成功事件的消息结果缺少超时、重载核对和人工解锁",
+      "file": "server/hook-runner.ts",
+      "line": 198,
+      "detail": "发送前写入 model.pending，之后仅依赖新的 turn.after 回调结算；没有对应观察超时或启动核对。复现：send 回执丢失，超过配置观察期并重建 HookRunner 后仍为 pending；下一次有效用户成功轮次被“已有执行或提交结果待确认”跳过。Controller.reconcile/inspect/cancel 只处理旧恢复 journal，不能管理这份通用记录。设计 §6.1、§11.5、§13.4。",
+      "fix": "补充按执行 ID/messageId/实际 turnId 关联的观察器与截止时间；重载时核对未完成记录，不确定时保守停止并提供检查、取消和基于证据解除占用的入口，禁止自动重发。",
+      "status": "confirmed",
+      "id": "R1"
+    },
+    {
+      "severity": "high",
+      "title": "P1 · 阈值 compact 会把自动压缩或伴随错误误判为完成",
+      "file": "server/controller.ts",
+      "line": 61,
+      "detail": "contextHigh 使用独立的 Controller.compact：看到任意 compaction completed 就立即返回，未排除 trigger=auto，也未处理同批 error/外部 agent 输入、结算窗口及末次会话核验。复现同时返回“自动压缩完成”和 error 时仍报告成功，配置的 1000ms 结算窗口没有执行。旧 runRecovery 已有较完整保护。设计 §6.2、§10.3；虽是新增扩展入口，其动作完成语义仍需一致。",
+      "fix": "抽出并复用同一 compact 执行器，统一命令能力、手动压缩关联、观察失效/外部输入/错误检测、结算窗口、最终核验与槽位释放。",
+      "status": "confirmed",
+      "id": "R2"
+    },
+    {
+      "severity": "high",
+      "title": "P1 · 关闭/归档和取消没有覆盖通用动作链",
+      "file": "server/event-runtime.ts",
+      "line": 250,
+      "detail": "closed 排在同 Agent 的事件队列后面，只清理观察器和提醒，没有中断正在执行的 HookRunner；executeSteps 只有插件级 AbortSignal。复现第一条备注执行中收到 closed 后，第二条备注仍被提交，整链为 confirmed。cancelRpc 也只取消 Controller.running，无法取消成功事件、通用反馈或阈值压缩。设计 §5.6、§10.3、§16 关闭归档验收。",
+      "fix": "建立按 Agent/执行 ID 管理的取消信号；关闭或归档先发停止信号再排收尾任务，每步提交前复查目标；把通用执行接入检查/取消入口。已提交操作保留实际已知状态。",
+      "status": "confirmed",
+      "id": "R3"
+    },
+    {
+      "severity": "high",
+      "title": "P1 · 权限规则在写提交标记期间停用，仍会提交批准",
+      "file": "server/event-runtime.ts",
+      "line": 173,
+      "status": "confirmed",
+      "detail": "当前先读取最新设置，再 await beforePermission 写入提交标记，之后仅检查插件级 signal。复现分别在该次持久化结束时停用当前规则、关闭全局开关，respondToPermission 仍被调用且 behavior=allow。这是缺失提交前失效检查；不表示每次停用都会触发。旧 runRecovery 已有“写标记后再核验”的相应用例。设计 §10.2–10.3、§12.4。",
+      "fix": "设置变化应使执行的规则版本令牌失效；标记写入结束后、SDK 调用前检查开关、规则版本、目标与请求状态。确认尚未调用 SDK 时记录 not_sent/skipped；已经调用且结果未知时保留 uncertain，不重发。",
+      "id": "R4"
+    },
+    {
+      "severity": "high",
+      "title": "P1 · 成功提示处于未知提交状态时，其他工作流仍可继续发命令",
+      "file": "server/controller.ts",
+      "line": 47,
+      "status": "confirmed",
+      "detail": "Controller.busy 只检查旧恢复 worker，不检查 HookRunner 的 model.pending。通过实际 contextHigh → HookRunner.dispatch → Controller.compact 路由复现：成功提示 send 回执丢失，记录为 pending/submission=unknown；随后同 Agent 仍发送 /compact 并记 confirmed。发送调用的串行锁已有保护，缺口在调用结束后的未决执行所有权，不是声称两个相同队列中的 SDK 调用可同时穿透。设计 §11.1、§11.5、§13.3。",
+      "fix": "为成功提示、失败恢复和阈值压缩共用 Agent 工作流所有权，覆盖提交、等待与 uncertain。需要强关联的后续模型/压缩动作在未决时停止，并提供基于证据的人工核对入口；权限响应继续走独立 requestId 通道，避免死锁。",
+      "id": "R5"
+    },
+    {
+      "severity": "medium",
+      "title": "P2 · compact 旧别名通过校验，但 contextHigh 执行器拒绝",
+      "file": "server/event-runtime.ts",
+      "line": 178,
+      "status": "confirmed",
+      "detail": "共享 schema 和 supportsAction 将 type=compact 视为 command/compact 的兼容表示，validateBindings 也接受它；但运行分支只处理 action.type === command。复现有效 contextHigh 规则配置 type=compact，保存校验成功，执行为 failed：“此事件不支持该动作”，compact 执行器调用次数为 0。共享旧动作链也可遇到同一不一致。设计 §7、§14.3。",
+      "fix": "在编译执行计划时统一转换兼容别名，校验、菜单、模板和路由共用 canonical Action ID。保留旧配置与执行记录的身份和等待语义，并为内联/共享链补充“校验通过后能路由到实际处理器”的测试。",
+      "id": "R6"
+    }
+  ],
+  "features": [
+    {
+      "severity": "medium",
+      "title": "P2 · 补齐首版 metadata.set 动作",
+      "file": "shared/event-catalog.ts",
+      "line": 41,
+      "detail": "当前 Action 目录与 schema 没有 metadata.set。现有 setMetadata 仅用于内部 STATUS_KEY 投影，不能供用户配置。于是 turn.before/permission.after 等场景无法执行设计中的状态标记。写时间线备注不能替代 metadata 状态。设计 §6.4、§7.1。",
+      "fix": "新增受控 patch 表单与服务端执行器，只允许插件 custom 命名空间，拒绝内部状态键，支持 JSON 值及 null 删除，核验 host 能力并记录提交结果。",
+      "status": "open",
+      "id": "F1"
+    },
+    {
+      "severity": "medium",
+      "title": "P2 · 路径方案只实现了逻辑字段读取，尚无规范路径段目录",
+      "file": "shared/event-catalog.ts",
+      "line": 54,
+      "detail": "readField 读取预先展开的 facts[key]，现有 tool.name 等点号字段可用，但它们不是通用嵌套路径。目录缺少 source/pathSegments/resolverId、用途与分支描述；未覆盖 agent.cwd、request.title/description、resolution.message/selectedActionId 等草案字段。含点号的 metadata 字面键与固定数组下标也没有登记/读取能力。已有 value/missing/unavailable/invalid 四态值得保留。设计 §4.2、§5、§8.4–8.9。",
+      "fix": "增加目录白名单驱动的原始路径段读取和派生 resolver，逐段限制自有属性，先登记通用字段和必要分支。条件、预览、参数绑定统一使用；旧 error.code 保留专用兼容解析器。是否引入 dot-prop 可再评估，不是验收前提。",
+      "status": "open",
+      "id": "F2"
+    },
+    {
+      "severity": "medium",
+      "title": "P2 · 参数绑定与条件类型能力尚未达到通用契约",
+      "file": "shared/hook-actions.ts",
+      "line": 63,
+      "detail": "现有字段替换只处理 text/prompt 并执行 String(value)，没有 literal/field/template 的类型化来源；predicate.value 固定为字符串。新事件还缺少草案中的 gt/lt、in、wildcard/regex 和明确 null 比较，旧失败规则保留的 regex 并不能用于其他 Hook。权限 schema 也接受 allow 携带 deny 专用 reason，执行时静默忽略。设计 §4.4、§8.1–8.2、§12.3。",
+      "fix": "补充有限 ValueSpec 与参数来源选择，按 schema 保留 string/number/boolean/JSON/null 类型，解析后再次校验。按登记字段补齐运算符和 null 语义，用分支 schema 拒绝不相容参数；不执行用户表达式。",
+      "status": "open",
+      "id": "F3"
+    },
+    {
+      "severity": "medium",
+      "title": "P2 · 兼容矩阵与动作链仍受专用分支限制",
+      "file": "shared/hook-actions.ts",
+      "line": 128,
+      "detail": "eventActions 对 completed 未开放 compact；保存校验拒绝非 failed/启动事件的多步模型或混合链。因此“成功后 compact → 发提示”和“成功后发提示 → 等待完成 → 再发提示”无法配置。message 的 accepted/turn_finished 策略也未显式建模。已有 prompt/continue、command 命名可以保留别名，问题在能力和完成语义。设计 §4.3–4.5、§6.1、§7、§10.3。",
+      "fix": "在实体目录中描述参数、事件限制、系统绑定、guard 和完成策略，再由同一描述驱动菜单与服务端校验；允许合法的有序链，权限响应和 accepted 消息保持终结步骤，先完成运行保护再放开组合。",
+      "status": "open",
+      "id": "F4"
+    },
+    {
+      "severity": "medium",
+      "title": "P2 · 缺少目录契约版本与完整的通用执行证据",
+      "file": "shared/hook-actions.ts",
+      "line": 175,
+      "detail": "设置 schema v6、共享链 revision、执行 schemaVersion 已存在，但不能代替规则依赖的 definitionVersion。规则不记录目录版本；通用执行记录主要保存 configHash，缺少可恢复的规则/契约快照、明确完成策略和已观察轮次/游标等证据。字段语义升级时无法可靠判断旧配置是否仍兼容。设计 §4.6、§13.1–13.2。",
+      "fix": "将目录版本、设置版本和执行版本分开管理。保留不兼容配置并显示不可执行原因；记录最小必要规则快照、完成模式、关联与终结证据，不保存完整权限 input 或聊天正文。",
+      "status": "open",
+      "id": "F5"
+    },
+    {
+      "severity": "medium",
+      "title": "P2 · 切换 Hook 会静默删条件或替换动作",
+      "file": "client/hook-settings.tsx",
+      "line": 83,
+      "detail": "switchEvent 直接过滤新 Hook 不支持的条件，并在动作不兼容时换成默认动作；没有显示失效项或阻止保存。HookEditor 的 Map 能在同一次编辑里切回来恢复，但保存新 Hook 后旧条件/动作即被丢弃，且原 enabled 状态仍保留。设计要求保留并标记失效草稿，避免规则范围静默变宽。设计 §12.4。",
+      "fix": "切换时保留原配置并标注字段/步骤级失效原因，阻止保存直至用户显式修正或移除；切回原 Hook 可恢复。保留现有 revision 冲突保护。",
+      "status": "open",
+      "id": "F6"
+    }
+  ]
+}

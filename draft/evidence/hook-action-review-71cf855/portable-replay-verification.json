@@ -1,0 +1,20 @@
+{
+  "archivedOn": "2026-11-27",
+  "codeCommit": "71cf855b196011bf07ac923fc0816cc684c77649",
+  "scripts": [
+    {
+      "script": "reproduce-first-pass.mts",
+      "portableReplayVerified": true,
+      "exitCode": 0,
+      "observationsMatch": true
+    },
+    {
+      "script": "reproduce-second-pass.test.mts",
+      "portableReplayVerified": true,
+      "exitCode": 1,
+      "expectedAcceptanceFailures": 4,
+      "failureMessagesMatch": true
+    }
+  ],
+  "reportPolicy": "Portable replays verified the same observations/failures. Original archived reports were retained byte-for-byte."
+}

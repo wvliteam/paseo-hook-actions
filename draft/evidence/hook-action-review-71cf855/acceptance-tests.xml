@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testcase name="permission must stop when rule is disabled during submission-marker persistence" time="0.199513" classname="test" file="/tmp/opencode/genui-storage/77d8f471-8d8a-4bc7-84d4-b9808a9b41c7/review-second-pass.mts" failure="Rule/global disabled before the SDK call, but permission was still submitted&#10;&#10;1 !== 0&#10;">
+		<failure type="testCodeFailure" message="Rule/global disabled before the SDK call, but permission was still submitted&#10;&#10;1 !== 0">
+[Error [ERR_TEST_FAILURE]: Rule/global disabled before the SDK call, but permission was still submitted
+
+1 !== 0
+] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: Rule/global disabled before the SDK call, but permission was still submitted
+  
+  1 !== 0
+  
+      at TestContext.&lt;anonymous> (/tmp/opencode/genui-storage/77d8f471-8d8a-4bc7-84d4-b9808a9b41c7/review-second-pass.mts:40:9)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+}
+		</failure>
+	</testcase>
+	<testcase name="permission must stop when global is disabled during submission-marker persistence" time="0.100338" classname="test" file="/tmp/opencode/genui-storage/77d8f471-8d8a-4bc7-84d4-b9808a9b41c7/review-second-pass.mts" failure="Rule/global disabled before the SDK call, but permission was still submitted&#10;&#10;1 !== 0&#10;">
+		<failure type="testCodeFailure" message="Rule/global disabled before the SDK call, but permission was still submitted&#10;&#10;1 !== 0">
+[Error [ERR_TEST_FAILURE]: Rule/global disabled before the SDK call, but permission was still submitted
+
+1 !== 0
+] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: Rule/global disabled before the SDK call, but permission was still submitted
+  
+  1 !== 0
+  
+      at TestContext.&lt;anonymous> (/tmp/opencode/genui-storage/77d8f471-8d8a-4bc7-84d4-b9808a9b41c7/review-second-pass.mts:40:9)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+}
+		</failure>
+	</testcase>
+	<testcase name="contextHigh must execute the compact alias that the schema accepts" time="0.107040" classname="test" file="/tmp/opencode/genui-storage/77d8f471-8d8a-4bc7-84d4-b9808a9b41c7/review-second-pass.mts" failure="compact alias passes validation but never reaches compact executor&#10;&#10;0 !== 1&#10;">
+		<failure type="testCodeFailure" message="compact alias passes validation but never reaches compact executor&#10;&#10;0 !== 1">
+[Error [ERR_TEST_FAILURE]: compact alias passes validation but never reaches compact executor
+
+0 !== 1
+] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: compact alias passes validation but never reaches compact executor
+  
+  0 !== 1
+  
+      at TestContext.&lt;anonymous> (/tmp/opencode/genui-storage/77d8f471-8d8a-4bc7-84d4-b9808a9b41c7/review-second-pass.mts:50:9)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 0,
+    expected: 1,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+}
+		</failure>
+	</testcase>
+	<testcase name="workflow ownership must block threshold compact while a success submission remains uncertain" time="0.373658" classname="test" file="/tmp/opencode/genui-storage/77d8f471-8d8a-4bc7-84d4-b9808a9b41c7/review-second-pass.mts" failure="real contextHigh route sent compact despite the same agent having an uncertain model submission&#10;&#10;1 !== 0&#10;">
+		<failure type="testCodeFailure" message="real contextHigh route sent compact despite the same agent having an uncertain model submission&#10;&#10;1 !== 0">
+[Error [ERR_TEST_FAILURE]: real contextHigh route sent compact despite the same agent having an uncertain model submission
+
+1 !== 0
+] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: real contextHigh route sent compact despite the same agent having an uncertain model submission
+  
+  1 !== 0
+  
+      at TestContext.&lt;anonymous> (/tmp/opencode/genui-storage/77d8f471-8d8a-4bc7-84d4-b9808a9b41c7/review-second-pass.mts:69:9)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+}
+		</failure>
+	</testcase>
+	<!-- tests 4 -->
+	<!-- suites 0 -->
+	<!-- pass 0 -->
+	<!-- fail 4 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 0 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 1958.643308 -->
+</testsuites>

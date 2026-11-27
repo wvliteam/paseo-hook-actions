@@ -1,0 +1,17 @@
+[
+  {
+    "name": "every compact in a multi-step chain reacquires capacity and respects the limit",
+    "message": "next compact did not start",
+    "detail": "\n[Error [ERR_TEST_FAILURE]: next compact did not start] {\n  code: 'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: next compact did not start\n      at waitFor (/home/work/paseo-hook-actions/tests/recovery.test.ts:104:12)\n      at async TestContext.<anonymous> (/home/work/paseo-hook-actions/tests/recovery.test.ts:245:5)\n      at async Test.run (node:internal/test_runner/test:1409:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: '==',\n    diff: 'simple'\n  }\n}\n\t\t"
+  },
+  {
+    "name": "waiting for compact capacity stops on cancel without leaking a slot",
+    "message": "first compact did not start",
+    "detail": "\n[Error [ERR_TEST_FAILURE]: first compact did not start] {\n  code: 'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: first compact did not start\n      at waitFor (/home/work/paseo-hook-actions/tests/recovery.test.ts:104:12)\n      at async TestContext.<anonymous> (/home/work/paseo-hook-actions/tests/recovery.test.ts:262:5)\n      at async Test.run (node:internal/test_runner/test:1409:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: '==',\n    diff: 'simple'\n  }\n}\n\t\t"
+  },
+  {
+    "name": "waiting for compact capacity stops on foreign-input without leaking a slot",
+    "message": "first compact did not start",
+    "detail": "\n[Error [ERR_TEST_FAILURE]: first compact did not start] {\n  code: 'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: first compact did not start\n      at waitFor (/home/work/paseo-hook-actions/tests/recovery.test.ts:104:12)\n      at async TestContext.<anonymous> (/home/work/paseo-hook-actions/tests/recovery.test.ts:262:5)\n      at async Test.run (node:internal/test_runner/test:1409:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: '==',\n    diff: 'simple'\n  }\n}\n\t\t"
+  }
+]

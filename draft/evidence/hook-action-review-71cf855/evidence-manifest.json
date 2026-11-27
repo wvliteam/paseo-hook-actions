@@ -1,0 +1,81 @@
+{
+  "algorithm": "SHA-256",
+  "codeCommit": "71cf855b196011bf07ac923fc0816cc684c77649",
+  "files": [
+    {
+      "path": "README.md",
+      "bytes": 2364,
+      "sha256": "dcae12c3f620d323da4da854782c1eef4d374a56c1735c3ebb0993b6dce11075"
+    },
+    {
+      "path": "acceptance-tests.xml",
+      "bytes": 5210,
+      "sha256": "cb7903a6deaa87b93e8ea532d3acf6ee0c992d320857496d6907ed8962908c07"
+    },
+    {
+      "path": "baseline.json",
+      "bytes": 1095,
+      "sha256": "def2c23a321c092110de952f21e861a752639bd4b7270a814c5968b4dfce73cf"
+    },
+    {
+      "path": "design-baseline.md",
+      "bytes": 67500,
+      "sha256": "7375ffc2c42f359765eb01017deab5557a1f1a17cbf26e3415fe3bf7334d7068"
+    },
+    {
+      "path": "findings.json",
+      "bytes": 10972,
+      "sha256": "0d51506ed05cef9ab2d4f9b396425f0e7112a2c3d96f64efcc11c7b7b6dbd457"
+    },
+    {
+      "path": "observations-first-pass.json",
+      "bytes": 964,
+      "sha256": "d5cfbc98880bc06906c44b9dc9d10f90b9060283a94860b9b5f811cf035e283b"
+    },
+    {
+      "path": "observations-second-pass.json",
+      "bytes": 4071,
+      "sha256": "88c67095ee0aca437d237f4c4f8aca49a5c398378ea4c651644c16646f141a8b"
+    },
+    {
+      "path": "portable-replay-verification.json",
+      "bytes": 590,
+      "sha256": "70bcaa1ef274220c4457cf1be833eacd1cd41684bfb5260bab1bdefcde408be6"
+    },
+    {
+      "path": "reproduce-first-pass.mts",
+      "bytes": 5964,
+      "sha256": "717ae69811924273e143f5a0d9076062e902058bc005120031f44a0f2db97f54"
+    },
+    {
+      "path": "reproduce-second-pass.test.mts",
+      "bytes": 6464,
+      "sha256": "59ff787f26e8f447305fb3bc35d6480887e9391d0601be40f3aeab02752ce4ae"
+    },
+    {
+      "path": "typecheck-result.json",
+      "bytes": 45,
+      "sha256": "12bddc469c083ca895a4141adb28f2a1a855f2c94e36ff7b47cd94b082e2e5aa"
+    },
+    {
+      "path": "typecheck.log",
+      "bytes": 304,
+      "sha256": "0b6f08da5f6b97242e4593a816a889359228baeeae8ec94d96a6fdf29157a706"
+    },
+    {
+      "path": "unit-test-failures.json",
+      "bytes": 2516,
+      "sha256": "38e8b5759c89e3558d9884e8fa87bebdd9287499c7e222cb73f245f3388bd3c8"
+    },
+    {
+      "path": "unit-tests-rerun.xml",
+      "bytes": 790,
+      "sha256": "e7bfdf7e43c48d81da99b4ab1252f6e50021805309f6c1e0f0cf572b73856926"
+    },
+    {
+      "path": "unit-tests.xml",
+      "bytes": 21022,
+      "sha256": "757821788802d2686fe2738dbc6a6f8b9781264c0d26ad624eecfe0e3990d56f"
+    }
+  ]
+}

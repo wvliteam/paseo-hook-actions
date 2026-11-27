@@ -1,0 +1,49 @@
+[
+  {
+    "name": "schema-matrix",
+    "metadataAction": false,
+    "completedCompact": false,
+    "completedTwoPrompts": false,
+    "allowWithDenyReason": true,
+    "permissionFields": [
+      "provider",
+      "workspace.id",
+      "agent.title",
+      "agent.id",
+      "request.kind",
+      "request.id",
+      "tool.name",
+      "request.hasOptions"
+    ]
+  },
+  {
+    "name": "completed-pending",
+    "before": {
+      "state": "pending",
+      "reason": "提交结果待确认"
+    },
+    "afterReload": {
+      "state": "pending",
+      "reason": "提交结果待确认"
+    },
+    "nextRule": {
+      "state": "skipped",
+      "reason": "已有执行或提交结果待确认"
+    },
+    "sent": 1
+  },
+  {
+    "name": "compact-auto-and-error",
+    "result": "confirmed",
+    "settleWindowMs": 1000,
+    "elapsedMs": 37
+  },
+  {
+    "name": "close-does-not-stop-next-step",
+    "notes": [
+      "first",
+      "second"
+    ],
+    "state": "confirmed"
+  }
+]

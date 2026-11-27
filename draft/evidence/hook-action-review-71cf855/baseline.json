@@ -1,0 +1,31 @@
+{
+  "archivedOn": "2026-11-27",
+  "codeCommit": "71cf855b196011bf07ac923fc0816cc684c77649",
+  "codeBranchAtReview": "main",
+  "designCommit": "f67d6dcf940f8afa7d1cfdf50781483d5d41b2ac",
+  "designPath": "draft/hook-action-rule-engine-design.md",
+  "sdkVersions": {
+    "@getpaseo/client": "0.17.4",
+    "@getpaseo/plugin": "0.17.4",
+    "@getpaseo/protocol": "0.17.4"
+  },
+  "scope": "Two-round review with static code/design comparison and mocked runtime probes. No live daemon/provider/browser acceptance.",
+  "archivedReports": "Original reports from the reviews; not regenerated during document archival.",
+  "portableHarnessChanges": [
+    "Use repository-relative imports",
+    "Use HOOK_ACTION_REVIEW_OUTPUT instead of thread temporary storage",
+    "Comment the first probe test-only shortened timeout"
+  ],
+  "counts": {
+    "runtimeFindings": 6,
+    "runtimeP1": 5,
+    "runtimeP2": 1,
+    "featureGroups": 6,
+    "unitTests": 101,
+    "unitPassed": 98,
+    "unitFailed": 3,
+    "unitFailedCasesRerunPassed": 3,
+    "targetedAcceptanceCases": 4,
+    "targetedAcceptanceFailed": 4
+  }
+}
