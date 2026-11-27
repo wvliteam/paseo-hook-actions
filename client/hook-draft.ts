@@ -1,0 +1,94 @@
+import { conditionSchema, type RuleCondition } from "../shared/conditions";
+import { initialConditions, type RecoveryAction, type RecoveryRule } from "../shared/rules";
+import { chainIssue } from "../shared/action-bindings";
+import { actionParameterIssue, type HookAction, type HookRule, type ActionList } from "../shared/hook-actions";
+import { canonicalPredicate, conditionValueIssue, defaultTests, eventActions, fieldKeys, operators, timings, type HookEvent, type Predicate } from "../shared/event-catalog";
+
+export function conditionIssue(event: HookEvent, test: Predicate) {
+  if (!fieldKeys(event).includes(test.field)) return `此时机不提供字段 ${test.field}，请选择其他字段或删除条件。`;
+  if (!operators(test.field).includes(test.op)) return `字段 ${test.field} 不支持运算符 ${test.op}，请选择其他运算符。`;
+}
+
+export function stepIssue(event: HookEvent | "failed", action: HookAction) {
+  const type = action.type === "compact" ? "command" : action.type;
+  if (!(eventActions[event] as readonly string[]).includes(type)) return `${timings[event].label} 不支持动作 ${type}，请更换或删除此步骤。`;
+  return actionParameterIssue(action, event);
+}
+
+export function draftActions(rule: HookRule, lists: ActionList[]) {
+  return (rule.actionListId ? lists.find(list => list.id === rule.actionListId)?.actions : rule.actions) ?? [];
+}
+
+export function missingThreshold(group: Predicate[], required: Predicate) {
+  return !group.some(t => t.field === required.field && t.op === required.op && Number(t.value) > 0);
+}
+
+export function hookDraftIssues(rule: HookRule, lists: ActionList[]) {
+  const conditions = (rule.tests ?? []).flatMap((group, i) => group.flatMap((test, j) => {
+    const issue = conditionIssue(rule.event, test) ?? conditionValueIssue(test);
+    return issue ? [`条件组 ${i + 1} 第 ${j + 1} 项：${issue}`] : [];
+  }));
+  const actions = draftActions(rule, lists);
+  const steps = actions.flatMap((action, i) => {
+    const issue = stepIssue(rule.event, action);
+    return issue ? [`步骤 ${i + 1}：${issue}`] : [];
+  });
+  const form: string[] = [];
+  const groups = rule.tests ?? [];
+  const threshold = defaultTests(rule.event)[0]?.[0];
+  if (threshold) {
+    if (!groups.length) form.push(`此时机需要 ${threshold.field} 阈值条件。`);
+    groups.forEach((group, i) => {
+      if (missingThreshold(group, threshold)) form.push(`条件组 ${i + 1} 需要正数阈值 ${threshold.field}。`);
+    });
+  }
+  if (!actions.length) form.push(rule.actionListId ? `找不到可用的共享动作链 ${rule.actionListId}。` : "请添加动作。");
+  else if (!steps.length) {
+    const order = chainIssue(rule.event, actions);
+    if (order) form.push(order);
+  }
+  return { all: [...conditions, ...steps, ...form], form };
+}
+
+// The failed-turn form has its own condition language. Keep anything it cannot
+// represent visible in the target draft until the user removes that item.
+export function eventFromRecovery(rule: RecoveryRule, event: HookEvent) {
+  return { id: rule.id, definitionVersion: rule.definitionVersion, enabled: rule.enabled, event, workspaceIds: rule.workspaceIds, providers: rule.conditions ? ["*"] : rule.providers,
+    tests: initialConditions(rule).map(group => group.map(test => canonicalPredicate(
+      test.op === "is_null" || test.op === "not_null" ? { ...test, value: null } : test))), actions: rule.actions, actionListId: rule.actionListId } satisfies HookRule;
+}
+
+function recoveryAction(action: HookAction): action is RecoveryAction {
+  return (eventActions.failed as readonly string[]).includes(action.type === "compact" ? "command" : action.type);
+}
+
+export function recoveryDraftActions(rule: RecoveryRule, lists: ActionList[]) {
+  return rule.actionListId ? (lists.find(list => list.id === rule.actionListId)?.actions.filter(recoveryAction) ?? []) : rule.actions;
+}
+
+export function recoveryFromEvent(rule: HookRule, lists: ActionList[]) {
+  const blocked: string[] = [];
+  const predicates = rule.tests?.length ? rule.tests : [[]];
+  const groups = predicates.map((group, i) => group.flatMap((test, j): RuleCondition[] => {
+    const parsed = conditionSchema.safeParse(test);
+    if (parsed.success) return [parsed.data];
+    blocked.push(`条件组 ${i + 1} 第 ${j + 1} 项 · ${test.field} ${test.op} ${JSON.stringify(test.value)}：失败恢复条件不支持此写法。`);
+    return [];
+  }));
+  const conditions = (rule.providers.includes("*") ? groups : rule.providers.flatMap(value =>
+    groups.map(group => [{ field: "provider" as const, op: "equal" as const, value }, ...group]))).filter(group => group.length);
+  const list = lists.find(item => item.id === rule.actionListId);
+  const source = draftActions(rule, lists);
+  const actions = source.filter((action, i): action is RecoveryAction => {
+    if (recoveryAction(action)) return true;
+    blocked.push(`步骤 ${i + 1} · ${action.type}：失败恢复规则不支持此动作。参数保留在原时机草稿中。`);
+    return false;
+  });
+  if (rule.actionListId && (!list || actions.length !== source.length)) {
+    blocked.push(`共享动作链 ${rule.actionListId}${list ? " · 修订 " + list.revision : ""} 无法原样用于失败恢复。移除此引用后，适用步骤将独立保存在当前规则中。`);
+  }
+  const retainList = !!list && actions.length === source.length;
+  return { rule: { id: rule.id, definitionVersion: rule.definitionVersion, enabled: rule.enabled, workspaceIds: rule.workspaceIds, providers: ["*"],
+    conditions, trigger: { errorCodes: [], messageContains: [] }, actionListId: retainList ? list.id : undefined,
+    actions: retainList ? [] : actions } satisfies RecoveryRule, blocked };
+}

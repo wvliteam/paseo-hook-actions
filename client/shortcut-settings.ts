@@ -1,0 +1,62 @@
+import { resolveShortcutSettings, shortcutIdFor, type ActionTemplate, type ShortcutIssue } from "../shared/action-templates";
+import { settingsSchema, type RecoverySettings } from "../shared/contracts";
+import type { HookConfig } from "../shared/hook-actions";
+
+type Resolution = ReturnType<typeof resolveShortcutSettings<RecoverySettings>>;
+
+function editableValues(config: RecoverySettings, { values, issues }: Resolution) {
+  if (!issues.length) return values;
+  const retainMissing = <T extends { id: string }>(original: T[], resolved: T[]) =>
+    original.map(item => resolved.find(row => row.id === item.id) ?? item);
+  // A shared list may resolve but be incompatible with one of its rules. Keep the
+  // stored list editable in that case, including step IDs needed to replace the reference.
+  const affectedLists = new Set(issues.map(issue => issue.actionListId));
+  return { ...config, rules: retainMissing(config.rules, values.rules), hookRules: retainMissing(config.hookRules, values.hookRules),
+    actionLists: retainMissing(config.actionLists, values.actionLists.filter(list => !affectedLists.has(list.id))) };
+}
+
+export function editableShortcutSettings(config: RecoverySettings, entries: ActionTemplate[]) {
+  return editableValues(config, resolveShortcutSettings(config, entries));
+}
+
+export function validateShortcutChange(previous: ActionTemplate, next: ActionTemplate | undefined, entries: ActionTemplate[], configs: HookConfig[]) {
+  const id = shortcutIdFor(previous);
+  const proposed = entries.flatMap(entry => shortcutIdFor(entry) !== id ? [entry] : next ? [next] : []);
+  for (const config of configs) {
+    const lists = config.actionLists.filter(list => list.actions.some(action => action.shortcutId === id));
+    const rules = [...config.rules, ...config.hookRules].filter(rule =>
+      rule.actions.some(action => action.shortcutId === id) || lists.some(list => list.id === rule.actionListId));
+    if (!rules.length && !lists.length) continue;
+    if (!next) {
+      const users = [...rules.map(rule => '规则「' + rule.id + '」'), ...lists.map(list => '动作链「' + list.name + '」')];
+      return '此动作正在被' + users.join('、') + '使用。请先替换引用并保存，再删除动作。';
+    }
+    const problem = resolveShortcutSettings(config, proposed).issues.find(issue =>
+      rules.some(rule => rule.id === issue.ruleId) || lists.some(list => list.id === issue.actionListId));
+    if (problem) return '修改后与「' + (problem.ruleId || problem.actionListId) + '」不兼容：' + problem.reason;
+  }
+}
+
+function affectedItems(config: RecoverySettings, issue: ShortcutIssue) {
+  const rule = [...config.rules, ...config.hookRules].find(rule => rule.id === issue.ruleId);
+  const list = config.actionLists.find(list => list.id === issue.actionListId);
+  return { rule, list };
+}
+
+export function validateRuleSettings(config: RecoverySettings, entries: ActionTemplate[], saved: RecoverySettings) {
+  const result = resolveShortcutSettings(config, entries);
+  if (result.issues.length) {
+    const existing = resolveShortcutSettings(saved, entries).issues;
+    const blocking = result.issues.filter(issue => {
+      if (!existing.some(old => old.ruleId === issue.ruleId && old.actionListId === issue.actionListId && old.shortcutId === issue.shortcutId)) return true;
+      const before = affectedItems(saved, issue), after = affectedItems(config, issue);
+      // Allow an untouched broken rule to be kept or disabled while another reference is repaired.
+      const original = before.rule && after.rule?.enabled === false ? { ...before, rule: { ...before.rule, enabled: false } } : before;
+      return JSON.stringify(original) !== JSON.stringify(after);
+    });
+    if (blocking.length) return { error: blocking.map(issue => (issue.ruleId || issue.actionListId) + " · " + issue.reason).join("\n") };
+  }
+  const checked = settingsSchema.safeParse(editableValues(config, result));
+  if (!checked.success) return { error: checked.error.issues.map(issue => issue.path.join(".") + " · " + issue.message).join("\n") };
+  return { values: checked.data };
+}

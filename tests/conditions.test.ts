@@ -78,3 +78,21 @@ test("ruleProviderSummary preserves exact match semantics including counter-exam
     { field: "provider", op: "equal", value: "claude" },
   ]] }), "按条件匹配");
 });
+
+test("new failure condition fields share typed operators and preserve old unversioned operands", () => {
+  const conditions = [[{ field: "agent.background", op: "equal", value: "false" },
+    { field: "outcome.kind", op: "in", value: ["failed", "canceled"] }, { field: "workspace.id", op: "is_null", value: null }]];
+  const [rule] = recoveryRulesSchema.parse([{ ...DEFAULT_RECOVERY_RULES[0], conditions }]);
+  const parsed = rule.conditions!;
+  assert.deepEqual(parsed[0].map(test => test.value), [false, ["failed", "canceled"], null]);
+  const facts = { "agent.background": false, "outcome.kind": "failed", "workspace.id": null };
+  assert.equal(matchConditions(parsed, "codex", "", [], facts), true);
+  assert.equal(matchConditions(parsed, "codex", "", [], { ...facts, "agent.background": "false" }), false);
+  assert.equal(matchConditions(parsed, "codex", "", [], { ...facts, "workspace.id": undefined }), false);
+  assert.equal(matchConditions(parsed, "codex", "", [], { ...facts, "outcome.kind": "completed" }), false);
+  const versioned = { ...rule, definitionVersion: 1 };
+  assert.deepEqual(recoveryRulesSchema.parse([JSON.parse(JSON.stringify(versioned))])[0].conditions, parsed);
+  assert.equal(recoveryRulesSchema.safeParse([{ ...versioned, conditions }]).success, false);
+  assert.equal(conditionGroupsSchema.safeParse([[{field: "error.code", op: "equal", value: false}]]).success, false);
+  assert.equal(conditionGroupsSchema.safeParse([[{field: "error.message", op: "regex", value: ""}]]).success, false);
+});

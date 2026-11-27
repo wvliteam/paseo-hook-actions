@@ -12,6 +12,7 @@ import { EventRuntime } from "../server/event-runtime";
 import { Store } from "../server/store";
 import { Controller } from "../server/controller";
 import { HookRunner } from "../server/hook-runner";
+import { CUSTOM_STATUS_KEY } from "../shared/plugin-id";
 import { settingsSchema } from "../shared/contracts";
 import { hookEvents, eventActions, defaultTests, readField, testPredicate, type HookEvent } from "../shared/event-catalog";
 import { newHookAction, hookMatches, hookSkipReason, renderActions, type HookRule, type HookAction } from "../shared/hook-actions";
@@ -27,6 +28,7 @@ test("every catalog combination has a valid parameterized representation; incomp
     for (const type of eventActions[event]) {
       const action = newHookAction(type, targets);
       if (action.type === "env") action.key = "REGION";
+      if (action.type === "metadata.set") action.patch[CUSTOM_STATUS_KEY] = { kind: "literal", value: "ready" };
       if (action.type === "prompt") action.prompt = "review";
       assert.ok(settingsSchema.safeParse({ targets, hookRules: [rule(event, action)] }).success, event + "/" + type);
     }
@@ -94,6 +96,18 @@ test("request and resolution upsert the same timeline entry; timeout fires only 
   await until(() => [...f.notes.values()].includes("waiting"));
   assert.equal((await f.runner.history("a")).filter(r=>r.event==="slowRequest").length,1);
 });
+test("permission callbacks join registered request fields and read final denial fields", async t => {
+  const f = await fixture(t, [rule("resolved", {
+    type: "note", text: "{{request.title}} / {{request.firstActionId}} / {{resolution.message}} / {{resolution.interrupt}}", substitute: true,
+  }, [[{ field: "request.description", op: "equal", value: "A registered description" },
+       { field: "resolution.selectedActionId", op: "equal", value: "decline" }]])]);
+  await f.runtime.permission({ agent, request: { ...f.request, title: "Review", description: "A registered description" } });
+  await f.runtime.resolved({ agent, requestId: f.request.id, resolution: {
+    behavior: "deny", selectedActionId: "decline", message: "Not today", interrupt: false,
+  } });
+  assert.deepEqual([...f.notes.values()], ["Review / once / Not today / false"], JSON.stringify(await f.runner.history(agent.id)));
+});
+
 test("opening hooks return only configured launch contributions", async t => {
   const f = await fixture(t, [rule("resume",{type:"env",key:"REGION",value:"local"}), rule("refresh",{type:"tool",name:"session_context"})]);
   const base: PluginSessionOpenRequest = { ...agent, agentId:"a", reason:"resume", purpose:"interactive", labels:{}, tools:[], mcpServers:{}, env:{ KEEP:"1" } };
@@ -132,9 +146,11 @@ test("context threshold compact uses the discovered provider command and require
   const sent: string[] = [];
   const session = { id:"a", snapshot:async()=>({...f.snapshot,pendingPermissions:[]}), commands:async()=>true,
     page:async()=>({epoch:"e",window:{maxSeq:2}} as Page),
-    after:async()=>({epoch:"e",entries:[{item:{type:"compaction",status:"completed"}}]} as Page),
+    after:async(_epoch:string, seq:number)=>({epoch:"e",entries:sent.length && seq < 3
+      ? [{seqEnd:3,item:{type:"compaction",trigger:"manual",status:"completed"}}] : []} as Page),
     send:async(text:string)=>{sent.push(text);},
     observe:()=>({ready:Promise.resolve(),close:()=>{}}), appendNote:async()=>{}, publish:async()=>{} } satisfies Session;
+  f.config.settleWindowMs = 1;
   await f.controller.compact(session, "compact-one", new AbortController().signal, async()=>true);
   await assert.rejects(f.controller.compact(session, "compact-two", new AbortController().signal, async()=>false), /条件已发生变化/);
   assert.deepEqual(sent,["/compact"]);

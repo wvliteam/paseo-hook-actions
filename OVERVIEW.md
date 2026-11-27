@@ -1,4 +1,4 @@
-Configure a rule by selecting a hook, field conditions, and an action with parameters. Events cover turns, permissions, tool failures, context usage, timers, and the session lifecycle. Actions include notes, notifications, permission responses, and launch configuration. Error recovery supports ordered action steps.
+Define named actions with fixed parameters in Action Management. For each rule, select a hook, set field conditions, and choose actions in execution order. Events cover turns, permissions, tool failures, context usage, timers, and the session lifecycle. Actions include notes, notifications, permission responses, and launch configuration. Error recovery supports ordered action steps.
 
 Supports configurable error recovery rules by provider, error code or message fragment. Actions support optional compact followed by one continuation. The following describes the default rule.
 

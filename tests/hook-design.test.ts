@@ -7,7 +7,7 @@ import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { settingsSchema, migratePreferences } from "../shared/contracts";
 import { editableActions, newStepId, explainRecoveryRules, matchRecoveryRule } from "../shared/rules";
 import { ruleFromTemplate } from "../shared/templates";
-import { templateLibrarySchema, copyTemplateAction } from "../shared/action-templates";
+import { templateLibrarySchema, shortcutIssue } from "../shared/action-templates";
 import { newHookAction, supportsAction, renderActions, resolveFailure } from "../shared/hook-actions";
 import { HookRunner } from "../server/hook-runner";
 import { Store } from "../server/store";
@@ -25,9 +25,9 @@ test("action templates accept partial parameters and only match hooks with compa
   for (const kind of ["command", "prompt", "continue", "note", "notify", "instruction", "mcp", "env", "tool", "permission"] as const) {
     assert.equal(templateLibrarySchema.safeParse({ templates: [{ name: kind, action: newHookAction(kind) }] }).success, true);
   }
-  const missingTarget = copyTemplateAction({ ...optional, action: { ...optional.action, target: "retired", stepId: "old" } }, []);
-  assert.deepEqual(missingTarget, optional.action);
-  assert.equal(settingsSchema.safeParse({ hookRules: [{ id: "event", event: "started", providers: ["*"], actions: [missingTarget] }] }).success, false);
+  const missingTarget = { ...optional, action: { ...optional.action, target: "retired" } };
+  assert.ok(shortcutIssue(missingTarget, []));
+
 });
 
 test("template drafts have independent inline steps, samples and priorities", () => {

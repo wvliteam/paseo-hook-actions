@@ -1,3 +1,4 @@
+import { contractSnapshotSchema } from "../shared/execution-contract";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -10,7 +11,7 @@ export const journalSchema = statusSchema.extend({
   schemaVersion: z.literal(1), provider: z.string(), failedTurnId: z.string().nullable(),
   epoch: z.string(), baselineSeq: z.number(), userSeq: z.number(), configHash: z.string(),
   compactMessageId: z.string(), resumeMessageId: z.string(),
-  rule: recoveryRuleSchema.optional(),
+  rule: recoveryRuleSchema.optional(), contract: contractSnapshotSchema.optional(),
   ruleConfigHash: z.string().optional(), actionListId: z.string().optional(), revision: z.number().optional(),
   steps: z.array(executionStepSchema).optional(),
   lastFailure: z.object({
@@ -22,11 +23,54 @@ export const journalSchema = statusSchema.extend({
 });
 export type Journal = z.infer<typeof journalSchema>;
 export const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-export const terminal = new Set(["recovered", "paused", "uncertain", "tripped"]);
+export const terminal = new Set(["recovered", "accepted", "paused", "uncertain", "tripped"]);
+
+const thresholdSchema = z.object({
+  messageId: z.string().min(1), epoch: z.string().min(1), baselineSeq: z.number().int(), startedAt: z.number(),
+});
+export type ThresholdSubmission = z.infer<typeof thresholdSchema>;
+const modelOwnerSchema = z.object({ pending: z.string().min(1).nullable() });
+type WorkflowKind = "prompt" | "compact" | "recovery" | "inspectThreshold";
+
+async function readOptional(path: string) {
+  try { return await readFile(path, "utf8"); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+}
 
 export class Store {
   constructor(readonly directory: string) {}
   private path(agentId: string) { return join(this.directory, `${hash(agentId)}.json`); }
+  async workflowBlock(agent: string, kind: WorkflowKind, continuing?: string): Promise<string | undefined> {
+    const model = await readOptional(join(this.directory, "hooks", hash(agent), "model.json"));
+    const pending = model === null ? null : modelOwnerSchema.parse(JSON.parse(model)).pending;
+    if (pending && pending !== continuing) return "此会话的自动提示结果待确认";
+    if (kind !== "inspectThreshold" && await this.thresholdSubmission(agent)) return "此会话的阈值压缩结果待确认";
+    // Recovery verifies whether newer user input supersedes its own journal under the incident lock.
+    if (kind !== "recovery") {
+      const incident = await this.read(agent);
+      if (incident && (incident.phase === "uncertain" || !terminal.has(incident.phase))) return "此会话已有未完成的恢复任务";
+    }
+  }
+  async claimWorkflow(agent: string, kind: WorkflowKind, continuing?: string): Promise<() => Promise<void>> {
+    const workflowLocks = new Store(join(this.directory, "workflow-locks"));
+    const release = await workflowLocks.acquire(agent);
+    try {
+      const blocked = await this.workflowBlock(agent, kind, continuing);
+      if (blocked) throw new Error(blocked);
+      return release;
+    } catch (error) {
+      await release();
+      throw error;
+    }
+  }
+  private thresholdPath(agent: string) { return join(this.directory, "hooks", hash(agent), "threshold.json"); }
+  async thresholdSubmission(agent: string): Promise<ThresholdSubmission | null> {
+    const value = await readOptional(this.thresholdPath(agent));
+    return value === null ? null : thresholdSchema.parse(JSON.parse(value));
+  }
+  async writeThreshold(agent: string, record: ThresholdSubmission) { await writeAtomic(this.thresholdPath(agent), record); }
+  async clearThreshold(agent: string) { await unlink(this.thresholdPath(agent)); }
+
   async acquire(agentId: string): Promise<() => Promise<void>> {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     const path = `${this.path(agentId)}.lock`;
@@ -58,6 +102,16 @@ export class Store {
       throw new Error("恢复日志不可读或版本不兼容，已停止自动恢复");
     }
   }
+  async isUserInput(agent: string, ids: string[], turnId: string): Promise<boolean> {
+    for (const id of ids) {
+      const receipt = await readOptional(join(this.directory, "hooks", hash(agent), "messages", hash(id) + ".json"));
+      if (receipt !== null) {
+        const value = JSON.parse(receipt);
+        if (value?.user === true && (!value.turn || value.turn === turnId)) return true;
+      }
+    }
+    return false;
+  }
   async rememberRecoveryMessage(agentId: string, messageId: string) {
     await writeAtomic(join(this.directory, "hooks", hash(agentId), "messages", hash(messageId) + ".json"), { recovery: true });
   }
@@ -71,9 +125,10 @@ export class Store {
   private async archive(record: Journal) {
     const path = join(this.directory, "history", hash(record.agentId), hash(record.incidentId) + ".json");
     const phase = record.phase;
-    const state: Execution["state"] = phase === "recovered" ? "confirmed" : phase === "uncertain" ? "pending"
+    const state: Execution["state"] = phase === "recovered" || phase === "accepted" ? "confirmed" : phase === "uncertain" ? "pending"
       : phase === "paused" || phase === "tripped" ? "failed" : "pending";
-    const entry: Execution = { schemaVersion: 2, id: record.incidentId, event: "failed", source: "unknown", turnId: record.failedTurnId,
+    const entry: Execution = { schemaVersion: record.contract ? 3 : 2, contract: record.contract,
+      cursor: { epoch: record.epoch, baselineSeq: record.baselineSeq, observedTurnId: record.resumeTurnId, inputSeq: record.resumeUserSeq }, id: record.incidentId, event: "failed", source: "unknown", turnId: record.failedTurnId,
       ruleId: record.rule?.id ?? "", configHash: record.ruleConfigHash ?? record.configHash, actionListId: record.actionListId,
       revision: record.revision, steps: record.steps ?? [], state, reason: record.reason || phase,
       startedAt: record.startedAt, updatedAt: record.updatedAt };
@@ -91,7 +146,7 @@ export class Store {
       const parsed = journalSchema.safeParse(value);
       if (!parsed.success) continue;
       const record = parsed.data;
-      if (["recovered", "paused"].includes(record.phase) && Date.now() - record.updatedAt > 30 * 86400000) {
+      if (["recovered", "accepted", "paused"].includes(record.phase) && Date.now() - record.updatedAt > 30 * 86400000) {
         await unlink(join(this.directory, name));
       } else result.push(record);
     }

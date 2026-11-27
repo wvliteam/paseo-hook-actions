@@ -1,0 +1,173 @@
+import { completionFor } from "../shared/action-bindings";
+import type { RecoverySettings } from "../shared/contracts";
+import { type Execution, type HookAction } from "../shared/hook-actions";
+import { isCompactAction, isFeedback } from "../shared/rules";
+import { deliverFeedback } from "./feedback";
+import { writeMetadata } from "./metadata";
+import { messageIds, type Model, PromptTracker } from "./prompt-tracker";
+import { assertIdle, assertUsable, bounded, configHash, latestInput } from "./recovery";
+import type { Store } from "./store";
+import { DeliveryUncertain, type Session } from "./types";
+
+export type OwnedCompact = (session: Session, delivery: string, signal: AbortSignal, eligible: () => Promise<boolean>) => Promise<void>;
+
+type SuccessContext = {
+  session: Session;
+  store: Store;
+  tracker: PromptTracker;
+  actions: HookAction[];
+  workspace: string | null;
+  sessionConfig: string;
+  origin: { epoch: string; seq: number };
+  current(): Promise<RecoverySettings | undefined>;
+  save(row: Execution): Promise<void>;
+  receipt(delivery: string): Promise<void>;
+  append(id: string, text: string): Promise<void>;
+  reserveNotify(limit: number): Promise<boolean>;
+  compact?: OwnedCompact;
+  runForAgent(run: (signal: AbortSignal) => Promise<void>): Promise<void>;
+  background(work: Promise<void>): void;
+  serial(run: () => Promise<void>): Promise<void>;
+};
+
+export async function runSuccessChain(c: SuccessContext, model: Model, row: Execution, index: number, signal: AbortSignal, owned?: () => Promise<void>) {
+  const { session, tracker, store } = c;
+  const agent = session.id;
+  const guard = async () => {
+    const current = await c.current();
+    if (signal.aborted || !current?.enabled) throw new Error("会话、预算或规则已变更");
+    const snapshot = await bounded(session.snapshot(), signal);
+    assertUsable(snapshot, current); assertIdle(snapshot);
+    if (snapshot.id !== agent || configHash(snapshot) !== c.sessionConfig || (snapshot.workspaceId ?? null) !== c.workspace) throw new Error("会话或工作区已变更");
+    const page = await bounded(session.page(), signal);
+    const prior = new Set(row.steps.slice(0, index).map(step => step.deliveryId));
+    if (page.error || page.reset || page.gap || page.staleCursor || page.hasNewer || page.epoch !== c.origin.epoch ||
+        !page.entries.some(entry => entry.seqEnd === c.origin.seq && latestInput([entry])) ||
+        page.entries.some(entry => entry.seqEnd > c.origin.seq && latestInput([entry]) && !messageIds(entry).some(id => prior.has(id)))) {
+      throw new Error("已出现新的外部输入或时间线变化");
+    }
+    const latest = await c.current();
+    if (!latest?.enabled || signal.aborted) throw new Error("会话、预算或规则已变更");
+    return { page, current: latest };
+  };
+
+  let release = owned;
+  let keepPending = false;
+  let step = row.steps[index];
+  const stop = async (error: unknown) => {
+    row.state = error instanceof DeliveryUncertain ? "uncertain" : signal.aborted ? "canceled" : "skipped";
+    row.reason = error instanceof Error ? error.message : "成功规则执行中止";
+    if (error instanceof DeliveryUncertain) step.submission = "unknown";
+    else delete step.submission;
+    step.state = error instanceof DeliveryUncertain ? row.reason : "未提交";
+    tracker.cancelNext(agent);
+    await c.save(row);
+  };
+  try {
+    if (!c.workspace) throw new Error("模型动作需要明确绑定工作区");
+    release ??= await store.claimWorkflow(agent, "prompt", index ? row.id : undefined);
+    // The previous model turn is settled. The workflow lock now fences the
+    // transition until the next message reserves its own durable pointer.
+    if (model.pending === row.id) { model.pending = null; await tracker.saveModel(agent, model); }
+    for (; index < c.actions.length; index++) {
+      const action = c.actions[index];
+      step = row.steps[index];
+      const delivery = "hook-" + row.id + "-" + step.stepId;
+      step.deliveryId = row.deliveryId = delivery;
+      delete row.prompt;
+      const { current, page } = await guard();
+      step.state = row.reason = "提交结果待确认"; row.state = "pending";
+      await c.save(row);
+      if (signal.aborted) throw new Error("已停止尚未提交的自动动作");
+
+      if (action.type === "prompt" || action.type === "continue") {
+        model.attempts = model.attempts.filter(a => Date.now() - a.at < 3600000);
+        if (model.attempts.filter(a => a.rule === row.ruleId).length >= current.maxHookTurnsPerHour) {
+          throw new Error("本规则已达到每小时模型轮次上限");
+        }
+        const acceptedOnly = completionFor(action) === "accepted";
+        if (acceptedOnly && index < c.actions.length - 1) throw new Error("按接收完成的消息只能作为最后一步");
+        step.observation = { epoch: page.epoch, baselineSeq: page.window.maxSeq };
+        row.prompt = { deadlineAt: Date.now() + current.resumeObservationTimeoutMs, epoch: page.epoch, baselineSeq: page.window.maxSeq };
+        await c.receipt(delivery);
+        const reservation = { at: Date.now(), rule: row.ruleId, execution: row.id, stepId: step.stepId };
+        model.attempts.push(reservation); model.pending = row.id;
+        await tracker.saveModel(agent, model);
+        try {
+          step.submission = "unknown"; await c.save(row);
+          await tracker.watch(session, row);
+          const latest = await guard();
+          if (latest.current.maxHookTurnsPerHour !== current.maxHookTurnsPerHour || signal.aborted) throw new Error("会话、预算或规则已变更");
+        } catch (error) {
+          model.attempts = model.attempts.filter(a => a !== reservation);
+          delete step.submission;
+          tracker.close(agent, row.id);
+          throw error;
+        }
+        if (index + 1 < c.actions.length) {
+          const next = index + 1;
+          tracker.continueAfter(agent, delivery, (m, r) => c.runForAgent(s => runSuccessChain(c, m, r, next, s)));
+        }
+        keepPending = true;
+        try { await bounded(session.send(action.prompt, delivery), signal, Math.min(15000, current.resumeObservationTimeoutMs)); }
+        catch { row.reason = step.state = "提交结果待确认"; await c.save(row); return; }
+        step.submission = "accepted";
+        if (!acceptedOnly) {
+          row.reason = step.state = "已提交，等待轮次结果";
+          await c.save(row); return;
+        }
+        keepPending = false; tracker.close(agent, row.id);
+        step.state = "SDK 已接收，未等待轮次结束";
+      } else if (isCompactAction(action)) {
+        const compact = c.compact;
+        if (!compact) throw new Error("当前运行环境无法执行压缩");
+        // Completion may be delivered by another daemon hook. Keep the workflow
+        // reservation, but release the triggering hook and the model journal queue.
+        let compactOwner: (() => Promise<void>) | undefined = release;
+        release = undefined;
+        c.background(c.runForAgent(async activeSignal => {
+          try {
+            await compact(session, delivery, activeSignal, async () => {
+              const { page } = await guard();
+              step.observation = { epoch: page.epoch, baselineSeq: page.window.maxSeq };
+              step.submission = "unknown"; await c.save(row);
+              return !activeSignal.aborted && !!await c.current();
+            });
+            step.submission = "accepted"; step.state = row.reason = "压缩已完成";
+            row.state = index + 1 === c.actions.length ? "confirmed" : "pending";
+            await c.save(row);
+            if (index + 1 < c.actions.length) {
+              await c.serial(async () => {
+                const nextModel = await tracker.model(agent);
+                const owner = compactOwner;
+                compactOwner = undefined;
+                await runSuccessChain(c, nextModel, row, index + 1, activeSignal, owner);
+              });
+            }
+          } catch (error) { await stop(error); }
+          finally { await compactOwner?.(); }
+        }));
+        return;
+      } else if (action.type === "metadata.set") {
+        step.state = await writeMetadata(session, action, signal, c.workspace);
+        step.submission = "accepted";
+      } else if (isFeedback(action)) {
+        if (action.type === "notify" && action.maxPerHour !== undefined && !await c.reserveNotify(action.maxPerHour)) {
+          throw new Error("通知已达到此规则每小时上限");
+        }
+        step.state = await deliverFeedback(action, delivery, current, signal, "completed", agent, c.append);
+        step.submission = "accepted";
+      } else throw new Error("成功事件的动作无效");
+
+      row.reason = step.state;
+      row.state = index === c.actions.length - 1 ? "confirmed" : "pending";
+      await c.save(row);
+    }
+  } catch (error) {
+    await stop(error);
+  } finally {
+    try {
+      if (!keepPending && model.pending === row.id) { model.pending = null; await tracker.saveModel(agent, model); }
+    } finally { await release?.(); }
+  }
+}

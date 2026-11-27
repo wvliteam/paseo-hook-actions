@@ -24,8 +24,8 @@ function useMenu() {
 const ignoreClose = () => {};
 export function useCloseRuleMenu() { return useContext(MenuContext)?.close ?? ignoreClose; }
 
-export function RuleSelect<Value extends string>({ label, value, displayValue, options, disabled = false, onSelect, theme }: {
-  label: string; value: Value; displayValue?: string; options: readonly SelectOption<Value>[]; disabled?: boolean;
+export function RuleSelect<Value extends string>({ label, value, displayValue, buttonText, options, disabled = false, onSelect, theme }: {
+  label: string; value: Value; displayValue?: string; buttonText?: string; options: readonly SelectOption<Value>[]; disabled?: boolean;
   onSelect(value: Value): void; theme: Theme;
 }) {
   const menu = useMenu();
@@ -41,7 +41,7 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, o
     return () => { if (node) menu.close(node); };
   }, [disabled, menu.close]);
   return <Pressable ref={anchor} collapsable={false} testID="rule-select-trigger" accessibilityRole="button"
-    accessibilityLabel={label + ": " + (selected?.label ?? displayValue ?? value)} accessibilityHint={selected?.description}
+    accessibilityLabel={buttonText ?? (label + ": " + (selected?.label ?? displayValue ?? value))} accessibilityHint={selected?.description}
     accessibilityState={{ disabled, expanded: open }} aria-expanded={open} disabled={disabled}
     onPress={() => {
       if (anchor.current) menu.toggle({ anchor: anchor.current, options, value, choose: id => {
@@ -51,9 +51,9 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, o
     }}
     style={({ pressed }) => ({ width: "100%", minWidth: 0, minHeight: 44, justifyContent: "center", gap: 2, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: open ? colors.accent : colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface0, opacity: disabled ? 0.45 : 1 })}>
     <View style={{ minWidth: 0, gap: 2 }}>
-      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 14 }}>{label}</Text>
+      {!buttonText && <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 14 }}>{label}</Text>}
       <View style={{ minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
-        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 13, lineHeight: 18 }}>{displayValue ?? selected?.label ?? (value || "请选择")}</Text>
+        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 13, lineHeight: 18 }}>{buttonText ?? displayValue ?? selected?.label ?? (value || "请选择")}</Text>
         <View style={{ transform: [{ rotate: open ? "180deg" : "0deg" }] }}>
           <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
         </View>

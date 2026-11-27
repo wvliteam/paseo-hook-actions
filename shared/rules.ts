@@ -1,5 +1,13 @@
+import { shortcutIdSchema } from "./shortcut-id";
+import { definitionVersion } from "./catalog-version";
 import { z } from "zod";
-import { conditionGroupsSchema, conditionsExpression, matchConditions, type RuleCondition } from "./conditions";
+import { errorCodes } from "./error";
+export { errorCodes } from "./error";
+import { metadataActionSchemaFor } from "./metadata";
+import { chainIssue } from "./action-bindings";
+import { canonicalPredicate, type Facts } from "./event-catalog";
+import { authoredParameterIssue, parameterBindings } from "./value-spec";
+import { storedConditionGroups, conditionsExpression, matchConditions, type RuleCondition } from "./conditions";
 
 export const DEFAULT_CONTINUATION_PROMPT =
   "会话轮次上限触发后已执行上下文压缩。请依据压缩摘要、现有工作区状态和最近的用户要求，接续尚未完成的任务。先核对当前进度和已有修改，避免重复已完成的操作；遵守已有约束与权限要求。若任务已经完成，直接报告结果。";
@@ -25,17 +33,26 @@ export function isFeedback<T extends { type: string }>(action: T): action is Ext
   return action.type === "note" || action.type === "notify";
 }
 
+export function isSessionUpdate<T extends { type: string }>(action: T): action is Extract<T, { type: "note" | "notify" | "metadata.set" }> {
+  return isFeedback(action) || action.type === "metadata.set";
+}
+
 export function recoveryActionSchemaFor(mode: "rule" | "template") {
-  const prompt = z.string().trim().min(mode === "rule" ? 1 : 0).max(4000);
+  const prompt = z.string().trim().max(4000).default("");
+  const completion = z.enum(["accepted", "turn_finished"]).optional();
   return z.discriminatedUnion("type", [
-    z.object({ stepId: stepIdSchema, type: z.literal("note"), text: prompt, substitute: z.boolean().optional() }),
-    z.object({ stepId: stepIdSchema, type: z.literal("notify"), text: prompt, substitute: z.boolean().optional(),
+    metadataActionSchemaFor(mode, stepIdSchema).extend({ shortcutId: shortcutIdSchema.optional() }),
+    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: parameterBindings, type: z.literal("note"), text: prompt, substitute: z.boolean().optional() }),
+    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: parameterBindings, type: z.literal("notify"), text: prompt, substitute: z.boolean().optional(),
       target: mode === "rule" ? configId : configId.or(z.literal("")), maxPerHour: z.number().int().positive().optional() }),
-    z.object({ stepId: stepIdSchema, type: z.literal("compact") }),
-    z.object({ stepId: stepIdSchema, type: z.literal("command"), command: z.literal(commandOptions[0].value) }),
-    z.object({ stepId: stepIdSchema, type: z.literal("prompt"), substitute: z.boolean().optional(), prompt: prompt.refine(text => !text.startsWith("/"), "提示不能是斜杠命令") }),
-    z.object({ stepId: stepIdSchema, type: z.literal("continue"), substitute: z.boolean().optional(), prompt: prompt.refine(text => !text.startsWith("/"), "续执行提示不能是斜杠命令") }),
-  ]);
+    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: z.never().optional(), type: z.literal("compact") }),
+    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: z.never().optional(), type: z.literal("command"), command: z.literal(commandOptions[0].value) }),
+    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: parameterBindings, type: z.literal("prompt"), completion, substitute: z.boolean().optional(), prompt: prompt.refine(text => !text.startsWith("/"), "提示不能是斜杠命令") }),
+    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: parameterBindings, type: z.literal("continue"), completion, substitute: z.boolean().optional(), prompt: prompt.refine(text => !text.startsWith("/"), "续执行提示不能是斜杠命令") }),
+  ]).superRefine((action, ctx) => {
+    const issue = authoredParameterIssue(action, mode);
+    if (issue) ctx.addIssue({ code: "custom", message: issue });
+  });
 }
 export const actionSchema = recoveryActionSchemaFor("rule");
 export type RecoveryAction = z.infer<typeof actionSchema>;
@@ -53,16 +70,27 @@ export function newAction(type: ActionType): Extract<RecoveryAction, { type: Act
 }
 
 export function editableActions(actions: RecoveryAction[]): RecoveryAction[] {
-  return actions.map((action, i) => ({ ...(action.type === "compact" ? newAction("command") : action), stepId: stepIdentity(action, i) }));
+  return actions.map((action, i) => ({ ...(action.type === "compact" ? { ...action, ...newAction("command") } : action), stepId: stepIdentity(action, i) }));
+}
+
+export function legacyActionOrderIssue(actions: readonly { type: string }[]) {
+  if (actions.every(isSessionUpdate)) return;
+  const compactCount = actions.filter(action => action.type === "compact").length;
+  const continueIndex = actions.findIndex(action => action.type === "continue");
+  if (compactCount > 1 || continueIndex !== actions.length - 1 || continueIndex < 0 ||
+      actions.some((action, index) => action.type === "compact" && index > continueIndex)) {
+    return "动作必须是可选的 compact，随后一个 continue";
+  }
 }
 
 export const recoveryRuleSchema = z.object({
+  definitionVersion,
   id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/),
   enabled: z.boolean().default(true),
   // Keep the provider values accepted by v1, including their exact spelling.
   providers: z.array(z.string().min(1)).min(1),
   workspaceIds: z.array(z.string().min(1)).min(1).optional(),
-  conditions: conditionGroupsSchema.optional(),
+  conditions: storedConditionGroups.optional(),
   trigger: z.object({
     errorCodes: z.array(z.string().trim().min(1).max(128)).max(16).default([]),
     messageContains: z.array(z.string().trim().min(1).max(256)).max(16).default([]),
@@ -71,22 +99,26 @@ export const recoveryRuleSchema = z.object({
   actions: z.array(actionSchema).max(8).default([]),
 }).superRefine((rule, context) => {
   validateStepIds(rule.actions, context);
-  if (rule.actions.some(isFeedback) && !rule.actions.every(isFeedback)) {
-    context.addIssue({ code: "custom", path: ["actions"], message: "失败反馈可组合备注和通知，恢复动作请单独配置" });
-  }
+  const issue = rule.actions.length ? chainIssue("failed", rule.actions) : undefined;
+  if (issue) context.addIssue({ code: "custom", path: ["actions"], message: issue });
   if (!rule.conditions && !rule.trigger.errorCodes.length && !rule.trigger.messageContains.length) {
     context.addIssue({ code: "custom", path: ["trigger"], message: "至少填写一个错误码或错误文本片段" });
   }
   if (rule.actionListId && rule.actions.length) context.addIssue({ code: "custom", path: ["actions"], message: "引用共享链时请移除内联动作" });
   if (!rule.actionListId && !rule.actions.length) context.addIssue({ code: "custom", path: ["actions"], message: "至少需要一个动作" });
-  if (!rule.conditions && !rule.actionListId && !rule.actions.every(isFeedback)) {
-    const compactCount = rule.actions.filter(action => action.type === "compact").length;
-    const continueIndex = rule.actions.findIndex(action => action.type === "continue");
-    if (compactCount > 1 || continueIndex !== rule.actions.length - 1 || continueIndex < 0 ||
-        rule.actions.some((action, index) => action.type === "compact" && index > continueIndex)) {
-      context.addIssue({ code: "custom", path: ["actions"], message: "动作必须是可选的 compact，随后一个 continue" });
-    }
+  if (!rule.conditions && !rule.actionListId) {
+    const order = legacyActionOrderIssue(rule.actions);
+    if (order) context.addIssue({ code: "custom", path: ["actions"], message: order });
   }
+}).transform((rule, ctx) => {
+  if (!rule.conditions) return rule;
+  const conditions = rule.conditions.map((group, i) => group.map((test, j) => {
+    const normalized = canonicalPredicate(test);
+    if (rule.definitionVersion !== undefined && normalized.value !== test.value)
+      ctx.addIssue({ code: "custom", path: ["conditions", i, j, "value"], message: "比较值必须使用字段对应的数值或布尔类型" });
+    return normalized;
+  }));
+  return { ...rule, conditions };
 });
 export type RecoveryRule = z.infer<typeof recoveryRuleSchema>;
 
@@ -110,33 +142,13 @@ export const DEFAULT_RECOVERY_RULES: RecoveryRule[] = [{
   ],
 }];
 
-export function errorCodes(error: { code?: string; message: string }): Set<string> {
-  const codes = new Set<string>();
-  if (error.code) codes.add(error.code);
-  const message = error.message.slice(0, 65536);
-  try {
-    const parsed: unknown = JSON.parse(message);
-    const visit = (value: unknown, depth: number) => {
-      if (depth > 12 || !value || typeof value !== "object") return;
-      if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return; }
-      for (const [key, child] of Object.entries(value)) {
-        if (key === "code" && typeof child === "string") codes.add(child);
-        else visit(child, depth + 1);
-      }
-    };
-    visit(parsed, 0);
-  } catch { /* Wrapped provider errors are matched against their raw text below. */ }
-  for (const match of message.matchAll(/"code"\s*:\s*"([^"]{1,128})"/g)) codes.add(match[1]);
-  return codes;
-}
-
 function containsCode(message: string, code: string) {
   const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(^|[^a-zA-Z0-9_])${escaped}($|[^a-zA-Z0-9_])`).test(message);
 }
 
-export function matchesRuleError(rule: RecoveryRule, error: { code?: string; message: string }, provider = ""): boolean {
-  if (rule.conditions) return matchConditions(rule.conditions, provider, error.message, [...errorCodes(error)]);
+export function matchesRuleError(rule: RecoveryRule, error: { code?: string; message: string }, provider = "", facts: Facts = {}): boolean {
+  if (rule.conditions) return matchConditions(rule.conditions, provider, error.message, [...errorCodes(error)], facts);
   error = { ...error, message: error.message.slice(0, 65536) };
   const codes = errorCodes(error);
   const codeMatched = rule.trigger.errorCodes.length === 0 || rule.trigger.errorCodes.some(code =>
@@ -149,13 +161,13 @@ export function matchesRuleError(rule: RecoveryRule, error: { code?: string; mes
 export type RuleError = { code?: string; message: string };
 export type RuleSample = { provider: string; workspaceId?: string | null; title?: string | null; error: RuleError };
 
-function evaluateRule(rule: RecoveryRule, provider: string, errors: readonly RuleError[], workspaceId?: string | null) {
+function evaluateRule(rule: RecoveryRule, provider: string, errors: readonly RuleError[], workspaceId?: string | null, facts: Facts = {}) {
   if (!rule.enabled) return { matches: false, reason: "已停用" };
   if (rule.workspaceIds && !rule.workspaceIds.includes(workspaceId ?? "")) return { matches: false, reason: "工作区不匹配" };
   if (rule.conditions) {
     for (const error of errors) {
       const codes = [...errorCodes(error)];
-      const index = rule.conditions.findIndex(group => matchConditions([group], provider, error.message, codes));
+      const index = rule.conditions.findIndex(group => matchConditions([group], provider, error.message, codes, facts));
       if (index >= 0) return { matches: true, reason: `条件组 ${index + 1} 通过` };
     }
     return { matches: false, reason: "没有条件组通过" };
@@ -165,10 +177,10 @@ function evaluateRule(rule: RecoveryRule, provider: string, errors: readonly Rul
   return { matches, reason: matches ? "Provider 和旧版错误条件通过" : "错误码或文本条件不匹配" };
 }
 
-export function explainRecoveryRules(rules: RecoveryRule[], sample: RuleSample) {
+export function explainRecoveryRules(rules: RecoveryRule[], sample: RuleSample, facts: Facts = { "workspace.id": sample.workspaceId, "agent.title": sample.title, "outcome.kind": "failed", "outcome.error.code": sample.error.code }) {
   let winner: RecoveryRule | undefined;
   const rows = rules.map(rule => {
-    const result = evaluateRule(rule, sample.provider, [sample.error], sample.workspaceId);
+    const result = evaluateRule(rule, sample.provider, [sample.error], sample.workspaceId, facts);
     const outcome = !result.matches ? "跳过" : winner ? "匹配，优先级较低" : "首条命中";
     if (result.matches && !winner) winner = rule;
     return { id: rule.id, outcome, reason: result.reason };
@@ -177,19 +189,19 @@ export function explainRecoveryRules(rules: RecoveryRule[], sample: RuleSample) 
 }
 
 export function matchRecoveryRule(
-  rules: RecoveryRule[], provider: string, error: RuleError | readonly RuleError[], workspaceId?: string | null,
+  rules: RecoveryRule[], provider: string, error: RuleError | readonly RuleError[], workspaceId?: string | null, facts?: Facts,
 ): RecoveryRule | undefined {
   const errors = "message" in error ? [error] : error;
-  return rules.find(rule => evaluateRule(rule, provider, errors, workspaceId).matches);
+  return rules.find(rule => evaluateRule(rule, provider, errors, workspaceId, facts ?? { "workspace.id": workspaceId, "outcome.kind": "failed", "outcome.error.code": errors[0]?.code }).matches);
 }
 
-export function isCompactAction(action: RecoveryAction): boolean {
+export function isCompactAction(action: { type: string; command?: string }): boolean {
   return action.type === "compact" || (action.type === "command" && action.command === "compact");
 }
 
 export function ruleExpression(rule: RecoveryRule): string {
   const condition = conditionsExpression(initialConditions(rule));
-  const actions = rule.actions.map(action => isFeedback(action) ? action.type + "(" + JSON.stringify(action.text) + ")" : isCompactAction(action) ? 'command("/compact")' :
+  const actions = rule.actions.map(action => isFeedback(action) ? action.type + "(" + JSON.stringify(action.text) + ")" : action.type === "metadata.set" ? "metadata.set(" + Object.keys(action.patch).join(", ") + ")" : isCompactAction(action) ? 'command("/compact")' :
     action.type === "prompt" || action.type === "continue" ? action.type + "(r" + JSON.stringify(action.prompt) + ")" : "").join(" -> ");
   return "[" + condition + "] -> (" + actions + ")";
 }
@@ -209,6 +221,7 @@ export function ruleProviderSummary(rule: RecoveryRule): string {
     const uniqueInGroup = new Set(providerConditions.map(condition => condition.value));
     if (uniqueInGroup.size !== 1) return "按条件匹配";
     const [value] = uniqueInGroup;
+    if (typeof value !== "string") return "按条件匹配";
     if (!providers.includes(value)) providers.push(value);
   }
   return providers.length ? providers.join(", ") : "按条件匹配";

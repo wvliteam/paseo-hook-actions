@@ -2,7 +2,7 @@
 
 <img src="assets/icon.png" alt="Paseo Hook Actions" width="96" height="96" />
 
-Configure ordered error recovery, add a timeline note or follow-up after a confirmed user turn, and supply workspace-specific instructions when an interactive agent first opens. New success and startup rules are opt-in.
+Configure ordered error recovery, chain compaction, follow-up prompts and feedback after a confirmed user turn, and supply workspace-specific instructions when an interactive agent first opens. New success and startup rules are opt-in.
 
 Paseo plugin with configurable error recovery rules. The default rule reacts to Codex's session_turn_limit_exceeded error. It sends /compact in the original agent session, observes the resulting timeline, then submits one continuation prompt. It stops instead of looping if the same limit recurs.
 
@@ -28,8 +28,8 @@ See [the browser preview guide](preview/README.md) for the standalone settings p
 
 - **Settings → Plugins → Paseo Hook Actions → 规则配置**: enable or disable automatic rules under **插件设置**, then configure matching conditions, action chains, and rule priority.
 - Agent panel **规则执行状态**: inspect the current incident, manually retry a confirmed limit error, or cancel pending automatic work.
-- Use `/hook-input <task>` to submit a task with a verifiable user-input ID. Its successful completion can trigger feedback steps or a workspace-scoped follow-up prompt. Unattributed turns are skipped.
-- In **动作管理**, save a named template with prefilled action parameters. Applying a template copies its parameters into the current rule step.
+- Use `/hook-input <task>` to submit a task with a verifiable user-input ID. Its successful completion can trigger an ordered chain of feedback, compaction and workspace-scoped follow-up prompts. Unattributed turns are skipped.
+- In **动作管理**, create a named action and set its parameters. Each rule step selects a compatible action. Editing a named action updates its linked rules for future runs.
 - In **自定义规则管理 → 新增规则**, choose a hook, match fields using typed operators, and select an eligible action. The catalog includes lifecycle events, permission requests, timers, tool failures and context usage. Use **规则试跑** to preview a draft and **事件规则** to edit saved event rules and manage webhook or HTTP MCP destinations. Use **保存更改** to save the rules and their parameters. The agent panel shows the latest 20 executions. The recovery commands are `/turn-limit-status`, `/turn-limit-retry` and `/turn-limit-cancel`.
 
 The default rule handles provider ID codex; custom rules support other provider IDs and error conditions. The plugin skips background agents. An enabled permission rule can respond to a matching pending tool request. It stores a minimal journal with mode-0600 files in the daemon's plugin-data/paseo-turn-limit-recovery/ directory; it stores the matched rule snapshot, including its configured prompt, but no chat contents or credentials. If delivery is uncertain, it stops and asks you to inspect the original session rather than risk duplicate work.
@@ -40,7 +40,7 @@ In edit mode, drag the grip at the end of a row to change its priority. On phone
 
 Recovery timeouts and recovery frequency limits are internal safeguards. Success prompts have a separate configurable hourly limit per rule and agent. Notes use zero model turns. Their defaults remain a two-minute compact wait, a ten-minute prompt/continuation observation window, and three recovery attempts per session per hour. Previously saved values remain effective and are preserved when saving rules or toggling automatic rules.
 
-Conditions match provider, error code, or error text using equality, inequality, case-insensitive contains, wildcard, or JavaScript regex. Conditions within a group use AND; groups use OR. Each rule can contain up to eight ordered actions: `command` currently supports only `/compact`, while `prompt` and `continue` send configurable plain text and wait for the corresponding turn to finish. `continue` starts with a suggested continuation prompt. Each compact step acquires its own concurrency slot and releases it after compaction and the settling window; later prompts do not hold that slot. Existing v1 settings and legacy rule formats remain supported. See [rule configuration and examples](RULES.md).
+Conditions match provider, error code, or error text using equality, inequality, case-insensitive contains, wildcard, or JavaScript regex. Conditions within a group use AND; groups use OR. Each rule can contain up to eight ordered actions. The `command` action supports `/compact`. Both `prompt` and `continue` wait for the corresponding turn by default. A final message can finish on SDK acceptance. `continue` starts with a suggested continuation prompt. Each compact step acquires its own concurrency slot and releases it after compaction and the settling window; later prompts do not hold that slot. Existing v1 settings and legacy rule formats remain supported. The `metadata.set` action writes named JSON values under the plugin’s custom namespace. Later hooks can read the registered `metadata.customStatus` field. See [rule configuration and examples](RULES.md).
 
 ## Documents
 

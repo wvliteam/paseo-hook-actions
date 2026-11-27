@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { RecoveryPanel } from "../../../client/status";
 
 const requests = [];
-const callRpc = () => new Promise((resolve, reject) => requests.push({ resolve, reject }));
+const callRpc = input => new Promise((resolve, reject) => requests.push({ input, resolve, reject }));
 const readHistory = async () => host.history;
 export const useRpc = contract => contract.name === "hooks.history" ? readHistory : callRpc;
 export const useWorkspaces = () => [];

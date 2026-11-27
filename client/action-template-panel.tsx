@@ -1,52 +1,57 @@
 import { useRef, useState } from "react";
 import type { PluginSurfaceProps, SettingsState } from "@getpaseo/plugin/client";
-import { Icon, Modal, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, SettingsCard, SettingsSection, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
-import { templateLibrarySchema, type ActionTemplate } from "../shared/action-templates";
+import { newShortcutId, shortcutIdFor, shortcutIssue, templateLibrarySchema, type ActionTemplate } from "../shared/action-templates";
 import { extraActionNames, type ActionKind } from "../shared/event-catalog";
 import { newHookAction, type Target } from "../shared/hook-actions";
 import { actionTypes } from "../shared/rules";
 import { ActionParameters, Field } from "./action-parameters";
 import { RuleButton, RuleFooter } from "./rule-form";
 import { RuleEditorScroll, RuleSelect } from "./rule-select";
+import { settingsTableStyles } from "./settings-table";
+import { shortcutSummary } from "./shortcut-summary";
+import { SkeletonLines, useDelayedFlag } from "./ui-primitives";
 
-type Edit = { mode: "save" | "delete"; revision: string; original?: string; draft: ActionTemplate };
+type Edit = { mode: "save" | "delete"; revision: string; originalId?: string; draft: ActionTemplate };
 const types = [
   ...actionTypes,
   ...Object.entries(extraActionNames).map(([value, label]) => ({ value: value as ActionKind, label: value + " · " + label })),
 ];
+const columns = {
+  name: { flex: 1.3, minWidth: 0 },
+  type: { flex: 1, minWidth: 0 },
+  parameters: { flex: 1.8, minWidth: 0 },
+  actions: { width: 92 },
+};
 
-function parameterSummary({ action }: ActionTemplate) {
-  if ("prompt" in action) return action.prompt || "提示文本待填写";
-  if ("text" in action) return action.text || "文本待填写";
-  switch (action.type) {
-    case "env": return action.key || "变量名待填写";
-    case "permission": return action.decision === "option" ? action.option || "选项 ID 待填写" : action.decision === "allow" ? "允许" : "拒绝";
-    case "tool": return action.name;
-    case "mcp": return action.target || "服务待选择";
-    case "command": case "compact": return "/compact";
-  }
-}
-
-export function ActionTemplatePanel({ state, theme, compact, targets }: {
-  state: SettingsState<typeof templateLibrarySchema>; theme: PluginSurfaceProps["theme"]; compact: boolean; targets: Target[];
+export function ActionTemplatePanel({ state, theme, compact, compactTable, targets, onManageTargets, targetsDisabled, validateChange }: {
+  state: SettingsState<typeof templateLibrarySchema>; theme: PluginSurfaceProps["theme"]; compact: boolean; compactTable: boolean; targets: Target[];
+  onManageTargets(): void; targetsDisabled?: boolean; validateChange?(previous: ActionTemplate, next?: ActionTemplate): string | undefined;
 }) {
   const [edit, setEdit] = useState<Edit | null>(null);
   const [error, setError] = useState("");
+  const toast = useToast();
+  const [expanded, setExpanded] = useState<string | null>(null);
   const saving = useRef(false);
+  const showSkeleton = useDelayedFlag(state.status === "loading", 300, 500);
   const colors = theme.colors;
-  if (state.status !== "ready") return <SettingsSection title="动作管理"><SettingsCard><View style={{ padding: 16, gap: 8 }}>
-    <Text style={{ color: colors.foregroundMuted }}>{state.status === "loading" ? "正在读取动作模板…" : state.error}</Text>
-    {state.status !== "loading" && <RuleButton theme={theme} label="重新读取模板" onPress={() => void state.reload()} />}
+  if (state.status !== "ready") return <SettingsSection title="动作管理"><SettingsCard><View style={{ padding: 16, gap: 10 }}>
+    {state.status === "loading" ? (showSkeleton ? <SkeletonLines theme={theme} rows={2} /> : <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>正在读取快捷动作…</Text>) : <>
+      <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 13 }}>{state.error}</Text>
+      <View style={{ flexDirection: "row" }}><RuleButton theme={theme} label="重新读取动作" onPress={() => void state.reload()} /></View>
+    </>}
   </View></SettingsCard></SettingsSection>;
 
   const { templates } = state.values;
-  const open = (template?: ActionTemplate, mode: Edit["mode"] = "save") => {
+  const table = settingsTableStyles(theme, state.saving);
+  const open = (entry?: ActionTemplate, mode: Edit["mode"] = "save") => {
     setError("");
-    setEdit({ mode, revision: state.revision, original: template?.name,
-      draft: template ? structuredClone(template) : { name: "", action: newHookAction("prompt") } });
+    const id = entry ? shortcutIdFor(entry) : newShortcutId();
+    const draft = entry ? { ...structuredClone(entry), id } : { id, name: "", action: newHookAction("prompt") };
+    setEdit({ mode, revision: state.revision, originalId: entry && id, draft });
   };
-  const update = (patch: Partial<ActionTemplate>) => {
+  const update = (patch: Pick<Partial<ActionTemplate>, "name" | "action">) => {
     if (saving.current) return;
     setError("");
     setEdit(current => current && { ...current, draft: { ...current.draft, ...patch } });
@@ -55,61 +60,116 @@ export function ActionTemplatePanel({ state, theme, compact, targets }: {
   const submit = async () => {
     if (!edit || saving.current) return;
     if (edit.revision !== state.revision) {
-      setError("模板列表已更新，请重新打开模板后再保存。");
+      setError("动作列表已更新，请重新打开此动作后再保存。");
       return;
     }
-    const next = edit.mode === "delete" ? templates.filter(t => t.name !== edit.original) :
-      edit.original ? templates.map(t => t.name === edit.original ? edit.draft : t) : [...templates, edit.draft];
-    const parsed = templateLibrarySchema.safeParse({ templates: next });
-    if (!parsed.success) { setError(parsed.error.issues.map(issue => issue.message).join("\n")); return; }
+    const previous = templates.find(entry => shortcutIdFor(entry) === edit.originalId);
+    if (edit.originalId && !previous) { setError("此动作已被移除，请重新打开动作列表。"); return; }
+    const deleting = edit.mode === "delete";
+    const draft = { ...edit.draft, name: edit.draft.name.trim(), action: { ...edit.draft.action } };
+    // An action in the library owns its parameters. Rule-step identities belong to consumers.
+    delete draft.action.stepId;
+    delete draft.action.shortcutId;
+    const issue = deleting ? undefined : !draft.name ? "请填写动作名称" : shortcutIssue(draft, targets);
+    if (issue) { setError(issue); return; }
+    const next = deleting ? templates.filter(entry => shortcutIdFor(entry) !== edit.originalId) :
+      previous ? templates.map(entry => shortcutIdFor(entry) === edit.originalId ? draft : entry) : [...templates, draft];
+    const parsed = templateLibrarySchema.safeParse({ ...state.values, templates: next });
+    if (!parsed.success) { setError(parsed.error.issues.map(item => item.message).join("\n")); return; }
+    if (previous && validateChange) {
+      const conflict = validateChange(previous, deleting ? undefined : parsed.data.templates.find(entry => shortcutIdFor(entry) === edit.originalId));
+      if (conflict) { setError(conflict); return; }
+    }
     saving.current = true;
     try {
-      if (await state.save(parsed.data, edit.revision)) setEdit(null);
-      else setError("模板保存失败，请查看保存提示后重试。");
-    } finally { saving.current = false; }
+      if (await state.save(parsed.data, edit.revision)) {
+        setEdit(null);
+        toast.show(deleting ? "动作已删除" : "动作已保存", { variant: "success" });
+      }
+      else setError("动作保存失败，请查看提示后重试。");
+    } catch (error) { setError(error instanceof Error ? error.message : "动作保存失败"); }
+    finally { saving.current = false; }
   };
 
   return <>
-    <SettingsSection title="动作管理" trailing={<Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{templates.length} 个动作模板</Text>}>
+    <SettingsSection title="动作管理" trailing={<Text style={{ color: colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{templates.length} 个快捷动作</Text>}>
       <SettingsCard>
-        <View style={{ padding: compact ? 16 : 20, gap: 12 }}>
+        <View style={{ padding: compactTable ? 16 : 20, gap: 16, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-            <Text style={{ flex: 1, minWidth: 150, color: colors.foregroundMuted, fontSize: 13 }}>
-              {templates.length ? "在规则步骤中套用模板，再按需调整参数。" : "将常用动作和参数存为模板，在规则中重复使用。"}
-            </Text>
-            <Pressable accessibilityRole="button" accessibilityLabel="新建动作模板" disabled={state.saving} onPress={() => open()}
-              style={{ minHeight: 40, justifyContent: "center", paddingHorizontal: 12, borderRadius: 6, backgroundColor: colors.accent }}>
-              <Text style={{ color: colors.accentForeground, fontWeight: "500" }}>＋ 新建模板</Text>
+            <Text style={{ flex: 1, minWidth: 150, color: colors.foregroundMuted, fontSize: 13 }}>在此配置完整参数。引用同一快捷动作的规则会使用其最新配置。</Text>
+            <RuleButton theme={theme} label="管理通知目标和 MCP 服务" disabled={targetsDisabled || state.saving} onPress={onManageTargets} />
+            <Pressable accessibilityRole="button" accessibilityLabel="新建动作" disabled={state.saving} onPress={() => open()}
+              style={({ pressed }) => ({ minHeight: 36, justifyContent: "center", paddingHorizontal: 12, borderRadius: 6, backgroundColor: colors.accent, opacity: state.saving ? 0.5 : pressed ? 0.85 : 1 })}>
+              <Text style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "500" }}>＋ 新建动作</Text>
             </Pressable>
           </View>
-          {templates.map(template => <View key={template.name} style={{ flexDirection: "row", alignItems: "center", gap: 4,
-            borderTopWidth: 1, borderColor: colors.border, paddingTop: 8 }}>
-            <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-              <Text numberOfLines={2} style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{template.name}</Text>
-              <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12 }}>{template.action.type} · {parameterSummary(template)}</Text>
+          <View role="table" accessibilityLabel="快捷动作列表" style={table.frame}>
+            <View role="row" style={table.header}>
+              <Text role="columnheader" style={[table.heading, columns.name]}>动作名称</Text>
+              {!compactTable && <>
+                <Text role="columnheader" style={[table.heading, columns.type]}>动作类型</Text>
+                <Text role="columnheader" style={[table.heading, columns.parameters]}>动作参数</Text>
+              </>}
+              <Text role="columnheader" style={[table.heading, columns.actions, { textAlign: "right" }]}>操作</Text>
             </View>
-            <Pressable accessibilityRole="button" accessibilityLabel={"编辑模板 " + template.name} disabled={state.saving} onPress={() => open(template)}
-              style={{ padding: 12 }}><Icon name="Pencil" size={16} color={colors.accent} /></Pressable>
-            <Pressable accessibilityRole="button" accessibilityLabel={"删除模板 " + template.name} disabled={state.saving} onPress={() => open(template, "delete")}
-              style={{ padding: 12 }}><Icon name="Trash2" size={16} color={colors.statusDanger} /></Pressable>
-          </View>)}
+            {templates.map((entry, index) => {
+              const id = shortcutIdFor(entry);
+              const kind = entry.action.type === "compact" ? "command" : entry.action.type;
+              const typeLabel = types.find(t => t.value === kind)?.label ?? kind;
+              const issue = shortcutIssue(entry, targets);
+              const summary = shortcutSummary(entry.action);
+              const expandable = summary.length > 80 || summary.split("\n").length > 2;
+              const parameters = <View role={compactTable ? undefined : "cell"} style={compactTable ? undefined : columns.parameters}>
+                <Text selectable numberOfLines={expandable && expanded !== id ? 2 : undefined}
+                  style={{ color: colors.foregroundMuted, fontSize: compactTable ? 12 : 13 }}>{summary}</Text>
+                {expandable && <Pressable accessibilityRole="button" accessibilityLabel={(expanded === id ? "收起参数 " : "展开参数 ") + entry.name}
+                  accessibilityState={{ expanded: expanded === id }} onPress={() => setExpanded(expanded === id ? null : id)}
+                  style={{ minHeight: 36, alignSelf: "flex-start", justifyContent: "center" }}>
+                  <Text style={{ color: colors.accent, fontSize: 12 }}>{expanded === id ? "收起参数" : "展开参数"}</Text>
+                </Pressable>}
+              </View>;
+              return <View key={id} role="row" style={[table.row, { paddingVertical: 8,
+                borderTopWidth: index ? 1 : 0, borderColor: colors.border }]}>
+                <View role="cell" style={[columns.name, { gap: 4 }]}>
+                  <Text numberOfLines={2} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{entry.name}</Text>
+                  {!!issue && <Text style={{ color: colors.statusWarning, fontSize: 12 }}>待补全 · {issue}</Text>}
+                  {compactTable && <><Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12 }}>{typeLabel}</Text>{parameters}</>}
+                </View>
+                {!compactTable && <><Text role="cell" numberOfLines={2} style={[columns.type, { color: colors.foreground, fontSize: 13 }]}>{typeLabel}</Text>{parameters}</>}
+                <View role="cell" style={[columns.actions, { flexDirection: "row", alignItems: "center", gap: 4 }]}>
+                  <Pressable accessibilityRole="button" accessibilityLabel={"编辑动作 " + entry.name} disabled={state.saving} onPress={() => open(entry)} style={table.action}>
+                    <Icon name="Pencil" size={16} color={colors.accent} />
+                  </Pressable>
+                  <Pressable accessibilityRole="button" accessibilityLabel={"删除动作 " + entry.name} disabled={state.saving} onPress={() => open(entry, "delete")} style={table.action}>
+                    <Icon name="Trash2" size={16} color={colors.statusDanger} />
+                  </Pressable>
+                </View>
+              </View>;
+            })}
+            {!templates.length && <View role="row" style={[table.row, { justifyContent: "center" }]}>
+              <Text role="cell" style={{ color: colors.foregroundMuted, fontSize: 13 }}>暂无快捷动作</Text>
+            </View>}
+          </View>
         </View>
       </SettingsCard>
     </SettingsSection>
-    <Modal title={edit?.mode === "delete" ? "删除动作模板" : edit?.original ? "编辑动作模板" : "新建动作模板"} open={!!edit} onOpenChange={v => { if (!v) close(); }}>
-      <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
+    <Modal title={edit?.mode === "delete" ? "删除动作" : edit?.originalId ? "编辑动作" : "新建动作"} open={!!edit} onOpenChange={v => { if (!v) close(); }}>
+      {edit?.mode === "delete" ? <Modal.Content>
+        <View style={{ gap: 16 }}>
+          <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 20 }}>删除快捷动作「{edit.draft.name}」？</Text>
+          <RuleFooter label="确认删除" theme={theme} disabled={state.saving}
+            error={[error, error && state.saveError].filter(Boolean).join("\n")} onCancel={close} onConfirm={() => void submit()} />
+        </View>
+      </Modal.Content> : <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         {edit && <RuleEditorScroll theme={theme} compact={compact}>
-          {edit.mode === "delete" ? <Text style={{ color: colors.foreground }}>删除「{edit.original}」？已套用的规则保留各自的参数。</Text> : <>
-            <Field label="模板名称" value={edit.draft.name} onChange={name => update({ name })} theme={theme} />
-            <RuleSelect label="内置动作类型" value={edit.draft.action.type === "compact" ? "command" : edit.draft.action.type} options={types}
-              theme={theme} onSelect={type => { if (type !== edit.draft.action.type) update({ action: newHookAction(type) }); }} />
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>参数可以留空，套用到规则时再补全。</Text>
-            <ActionParameters action={edit.draft.action} targets={targets} theme={theme} change={action => update({ action })} />
-          </>}
-          <RuleFooter label={edit.mode === "delete" ? "确认删除" : "保存模板"} theme={theme} disabled={state.saving}
+          <Field label="动作名称" value={edit.draft.name} onChange={name => update({ name })} theme={theme} />
+          <RuleSelect label="内置动作类型" value={edit.draft.action.type === "compact" ? "command" : edit.draft.action.type} options={types}
+            theme={theme} onSelect={type => { if (type !== edit.draft.action.type) update({ action: newHookAction(type, targets) }); }} />
+          <ActionParameters action={edit.draft.action} targets={targets} theme={theme} change={action => update({ action })} />
+          <RuleFooter label="保存动作" theme={theme} disabled={state.saving}
             error={[error, error && state.saveError].filter(Boolean).join("\n")} onCancel={close} onConfirm={() => void submit()} />
         </RuleEditorScroll>}
-      </Modal.Content>
+      </Modal.Content>}
     </Modal>
   </>;
 }

@@ -1,7 +1,13 @@
-import { ActionButton, DryRun, HookEditor, TimingPicker, eventDraft, switchEvent, EventForm, TargetEditor } from "./hook-settings";
-import { RuleFooter } from "./rule-form";
+import { ActionButton, DryRun, HookEditor, TimingPicker, eventDraft, EventForm, TargetEditor } from "./hook-settings";
+import { eventFromRecovery, hookDraftIssues, recoveryDraftActions, recoveryFromEvent, stepIssue } from "./hook-draft";
+import { chainIssue } from "../shared/action-bindings";
+import { RuleFooter, RuleInput } from "./rule-form";
+import { AlertBanner, SegmentedControl, SkeletonLines, useDelayedFlag } from "./ui-primitives";
 import { ActionTemplatePanel } from "./action-template-panel";
-import { actionTemplates } from "../shared/action-templates";
+import { editableShortcutSettings, validateRuleSettings, validateShortcutChange } from "./shortcut-settings";
+import { settingsTableStyles } from "./settings-table";
+import { catalogState } from "./catalog-state";
+import { actionTemplates, resolveShortcutSettings, shortcutIdFor, templateLibrarySchema, viewTemplates } from "../shared/action-templates";
 import { RuleEditorScroll } from "./rule-select";
 import { type HookEvent, hookEvents } from "../shared/event-catalog";
 import { resolveFailure, type Target, type HookRule, type HookConfig } from "../shared/hook-actions";
@@ -13,14 +19,10 @@ import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, SettingsCard, SettingsSection, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
-import { preferences, settingsSchema, type RecoverySettings } from "../shared/contracts";
+import { preferences, settingsSchema, viewRecovery, type RecoverySettings } from "../shared/contracts";
 import { editableActions, newAction, newStepId, MAX_RECOVERY_RULES, recoveryRuleSchema, ruleExpression, ruleProviderSummary, type RecoveryRule } from "../shared/rules";
 
 type EventSettings = Pick<RecoverySettings, "hookRules" | "actionLists" | "targets" | "maxHookTurnsPerHour">;
-
-function validationErrors(issues: { path: PropertyKey[]; message: string }[]) {
-  return issues.map(issue => `${issue.path.join(".")} · ${issue.message}`).join("\n");
-}
 
 const ruleStatusOptions = [
   { value: "all", label: "全部状态" },
@@ -34,18 +36,7 @@ function RuleStatusFilter({ value, disabled, theme, onValueChange }: {
   theme: PluginSurfaceProps["theme"];
   onValueChange(value: string): void;
 }) {
-  return <View accessibilityRole="radiogroup" accessibilityLabel="筛选规则状态"
-    style={{ flexDirection: "row", alignItems: "stretch", minHeight: 44, padding: 4, gap: 4, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.surface1, opacity: disabled ? 0.5 : 1 }}>
-    {ruleStatusOptions.map(option => {
-      const selected = option.value === value;
-      return <Pressable key={option.value} accessibilityRole="radio" accessibilityLabel={option.label}
-        accessibilityState={{ checked: selected, disabled }} aria-checked={selected} disabled={disabled}
-        onPress={() => onValueChange(option.value)}
-        style={({ pressed }) => ({ minHeight: 36, justifyContent: "center", alignItems: "center", paddingHorizontal: 10, borderRadius: 4, backgroundColor: selected ? theme.colors.surface0 : pressed ? theme.colors.surface2 : "transparent", borderWidth: selected ? 1 : 0, borderColor: selected ? theme.colors.border : "transparent" })}>
-        <Text numberOfLines={1} style={{ color: selected ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 13, fontWeight: selected ? "600" : "400" }}>{option.label}</Text>
-      </Pressable>;
-    })}
-  </View>;
+  return <SegmentedControl label="筛选规则状态" value={value} options={ruleStatusOptions} disabled={disabled} theme={theme} onValueChange={onValueChange} />;
 }
 
 function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle }: {
@@ -73,27 +64,30 @@ function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle }: {
 }
 
 export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
-  const settings = useSettings(preferences);
-  const library = useSettings(actionTemplates);
+  const settings = catalogState<typeof settingsSchema>(useSettings(preferences), viewRecovery);
+  const library = catalogState<typeof templateLibrarySchema>(useSettings(actionTemplates), viewTemplates);
   const templates = library.status === "ready" ? library.values.templates : [];
   const toast = useToast();
   const [rulesDraft, setRulesDraft] = useState<RecoveryRule[]>([]);
   const [hookDraft, setHookDraft] = useState<EventSettings>({ hookRules: [], actionLists: [], targets: [], maxHookTurnsPerHour: 3 });
   const [editingEvents, setEditingEvents] = useState<EventSettings | null>(null);
   const [eventError, setEventError] = useState("");
-  const [newTargets, setNewTargets] = useState<Target[]>([]);
+  const [targetEdit, setTargetEdit] = useState<{ targets: Target[]; revision: string } | null>(null);
+  const [targetError, setTargetError] = useState("");
   const [dryOpen, setDryOpen] = useState(false);
   const [sample, setSample] = useState<RuleSample>({ provider: "codex", error: { code: "session_turn_limit_exceeded", message: "" } });
   const [rulesError, setRulesError] = useState("");
   const [dirty, setDirty] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
-  const [editingRule, setEditingRule] = useState<{ index: number; rule: RecoveryRule } | null>(null);
+  const [editingRule, setEditingRule] = useState<{ index: number; rule: RecoveryRule; sourceListId?: string } | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [draftBase, setDraftBase] = useState<{ values: RecoverySettings; revision: string } | null>(null);
   const [newRuleDraft, setNewRuleDraft] = useState<RecoveryRule | null>(null);
   const [newHook, setNewHook] = useState<HookRule | null>(null);
-  const newEventDrafts = useRef(new Map<HookEvent, HookRule>());
+  const newEventDrafts = useRef(new Map<HookEvent, { rule: HookRule; initial?: HookRule; blocked: string[] }>());
+  const failedDraft = useRef({ edited: false, enabledEdited: false, blocked: [] as string[] });
+  const [blockedItems, setBlockedItems] = useState<string[]>([]);
   const [newRuleError, setNewRuleError] = useState("");
   const [editRuleError, setEditRuleError] = useState("");
   const [orderingRuleId, setOrderingRuleId] = useState<string | null>(null);
@@ -107,12 +101,13 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   useEffect(() => {
     if (settings.status === "ready" && !isEditing) {
-      setDraftBase({ values: settings.values, revision: settings.revision });
-      setRulesDraft(settings.values.rules);
-      setHookDraft({ hookRules: settings.values.hookRules, actionLists: settings.values.actionLists, targets: settings.values.targets ?? [], maxHookTurnsPerHour: settings.values.maxHookTurnsPerHour });
+      const values = editableShortcutSettings(settings.values, templates);
+      setDraftBase({ values, revision: settings.revision });
+      setRulesDraft(values.rules);
+      setHookDraft({ hookRules: values.hookRules, actionLists: values.actionLists, targets: values.targets, maxHookTurnsPerHour: values.maxHookTurnsPerHour });
       setRulesError("");
     }
-  }, [settings.status === "ready" ? settings.revision : "loading", isEditing]);
+  }, [settings.status === "ready" ? settings.revision : settings.status, library.status === "ready" ? library.revision : library.status, isEditing]);
 
   const moveRule = (id: string, target: number) => {
     if (!isEditing || settings.status !== "ready" || settings.saving || moveRuleToIndex(rulesDraft, id, target) === rulesDraft) return;
@@ -141,18 +136,20 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     opacity: settings.saving ? 0.5 : 1,
   });
 
+  const showSettingsSkeleton = useDelayedFlag(settings.status === "loading", 300, 500);
+
   if (settings.status !== "ready") {
     const isError = settings.status === "error" || settings.status === "invalid";
     return <View style={{ gap: 20 }}>
       <SettingsSection title="规则配置"><SettingsCard>
         <View style={{ padding: layout.compact ? 16 : 20, gap: 12 }}>
-          <Text accessibilityRole={isError ? "alert" : undefined} style={{ color: isError ? theme.colors.statusDanger : theme.colors.foregroundMuted, lineHeight: 20 }}>
+          {settings.status === "loading" && showSettingsSkeleton ? <SkeletonLines theme={theme} rows={3} /> : <Text accessibilityRole={isError ? "alert" : undefined} style={{ color: isError ? theme.colors.statusDanger : theme.colors.foregroundMuted, lineHeight: 20 }}>
             {settings.status === "loading"
               ? "正在读取设置…"
               : settings.status === "invalid"
                 ? `已保存的规则配置无效：${settings.error}`
                 : `无法读取规则设置：${settings.error || "请检查插件连接和日志。"}`}
-          </Text>
+          </Text>}
           {isError && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
             <Pressable accessibilityRole="button" onPress={() => void settings.reload()} style={buttonStyle(true)}>
               <Text style={{ color: theme.colors.accentForeground, fontSize: 13 }}>重试读取</Text>
@@ -167,15 +164,15 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const saveRules = async () => {
     if (savingRules.current || settings.saving || !draftBase) return;
-    const parsed = settingsSchema.safeParse({ ...draftBase.values, ...hookDraft, rules: rulesDraft });
-    if (!parsed.success) {
-      setRulesError(parsed.error.issues.map(issue => `${issue.path.join(".") || "rules"}: ${issue.message}`).join("\n"));
+    const parsed = validateRuleSettings({ ...draftBase.values, ...hookDraft, rules: rulesDraft }, templates, settings.values);
+    if (!parsed.values) {
+      setRulesError(parsed.error);
       return;
     }
     setRulesError("");
     savingRules.current = true;
     try {
-      if (await settings.save(parsed.data, draftBase.revision)) {
+      if (await settings.save(parsed.values, draftBase.revision)) {
         setDirty(false);
         setIsEditing(false);
         setDeletedRules([]);
@@ -187,9 +184,10 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   };
 
   const startEditing = () => {
-    setDraftBase({ values: structuredClone(settings.values), revision: settings.revision });
-    setRulesDraft(structuredClone(settings.values.rules));
-    setHookDraft({ hookRules: settings.values.hookRules, actionLists: settings.values.actionLists, targets: settings.values.targets ?? [], maxHookTurnsPerHour: settings.values.maxHookTurnsPerHour });
+    const values = editableShortcutSettings(settings.values, templates);
+    setDraftBase({ values, revision: settings.revision });
+    setRulesDraft(values.rules);
+    setHookDraft({ hookRules: values.hookRules, actionLists: values.actionLists, targets: values.targets, maxHookTurnsPerHour: values.maxHookTurnsPerHour });
     setRulesError("");
     setDeletedRules([]);
     setDirty(false);
@@ -197,9 +195,10 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   };
 
   const discardEditing = () => {
-    setRulesDraft(settings.values.rules);
-    setHookDraft({ hookRules: settings.values.hookRules, actionLists: settings.values.actionLists, targets: settings.values.targets ?? [], maxHookTurnsPerHour: settings.values.maxHookTurnsPerHour });
-    setDraftBase({ values: settings.values, revision: settings.revision });
+    const values = editableShortcutSettings(settings.values, templates);
+    setRulesDraft(values.rules);
+    setHookDraft({ hookRules: values.hookRules, actionLists: values.actionLists, targets: values.targets, maxHookTurnsPerHour: values.maxHookTurnsPerHour });
+    setDraftBase({ values, revision: settings.revision });
     setDirty(false);
     setRulesError("");
     setEditingRule(null);
@@ -221,7 +220,8 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const startNewRule = () => {
     if (settings.saving) return;
     newEventDrafts.current.clear();
-    setNewTargets(hookDraft.targets);
+    setBlockedItems([]);
+    failedDraft.current = { edited: false, enabledEdited: false, blocked: [] };
     setNewHook(null);
     if (!isEditing) startEditing();
     setNewRuleError("");
@@ -234,34 +234,63 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   };
 
   const config: HookConfig = { ...hookDraft, rules: rulesDraft };
-  const newConfig: HookConfig = { ...config, targets: newTargets };
   const updateExtras = (patch: Partial<EventSettings>) => { setHookDraft(prev => ({ ...prev, ...patch })); setDirty(true); setRulesError(""); };
   const timingPicker = <TimingPicker value={newHook?.event ?? "failed"} choices={["failed", ...hookEvents]} theme={theme} change={value => {
-    if (value === (newHook?.event ?? "failed")) return;
+    if (!newRuleDraft || value === (newHook?.event ?? "failed")) return;
     setNewRuleError("");
-    if (newHook) newEventDrafts.current.set(newHook.event, newHook);
-    if (value === "failed") setNewHook(null);
-    else setNewHook(newEventDrafts.current.get(value) ?? (newHook ? switchEvent(newHook, value, newConfig) :
-      eventDraft(value, newRuleDraft?.id ?? "rule-" + Date.now(), newTargets)));
+    const defaultDraft = newHook && newEventDrafts.current.get(newHook.event)?.initial;
+    if (newHook) newEventDrafts.current.set(newHook.event, { rule: newHook, initial: defaultDraft ?? undefined, blocked: blockedItems });
+    else failedDraft.current.blocked = blockedItems;
+    const editedEventContent = !!newHook && (!defaultDraft || blockedItems.length > 0 ||
+      JSON.stringify([newHook.tests, newHook.actions]) !== JSON.stringify([defaultDraft.tests, defaultDraft.actions]));
+    if (value === "failed") {
+      if (newHook && !failedDraft.current.edited && editedEventContent) {
+        const converted = recoveryFromEvent(newHook, config.actionLists);
+        setNewRuleDraft(converted.rule); setBlockedItems([...blockedItems, ...converted.blocked]);
+        failedDraft.current.edited = true;
+      } else setBlockedItems(failedDraft.current.blocked);
+      setNewHook(null);
+    } else {
+      const saved = newEventDrafts.current.get(value);
+      if (saved) {
+        setNewHook(saved.rule); setBlockedItems(saved.blocked);
+      } else if (newHook && editedEventContent) {
+        setNewHook({ ...newHook, event: value });
+      } else if (!newHook && newRuleDraft && failedDraft.current.edited) {
+        setNewHook(eventFromRecovery(newRuleDraft, value));
+      } else {
+        const blank = eventDraft(value, newHook?.id ?? newRuleDraft.id, hookDraft.targets);
+        blank.workspaceIds = newHook?.workspaceIds ?? newRuleDraft.workspaceIds;
+        if (!newHook && failedDraft.current.enabledEdited) blank.enabled = newRuleDraft.enabled;
+        if (newHook) Object.assign(blank, { enabled: newHook.enabled, workspaceIds: newHook.workspaceIds, providers: newHook.providers });
+        newEventDrafts.current.set(value, { rule: blank, initial: blank, blocked: [] });
+        setNewHook(blank);
+        setBlockedItems([]);
+      }
+    }
   }} />;
+  const newFailureActions = newRuleDraft ? recoveryDraftActions(newRuleDraft, config.actionLists) : [];
+  const failureOrderIssue = newRuleDraft && !newHook ? chainIssue("failed", newFailureActions) : undefined;
+  const newRuleBlocked = blockedItems.length > 0 || (newHook
+    ? hookDraftIssues(newHook, config.actionLists).all.length > 0
+    : !!failureOrderIssue || newFailureActions.some(action => !!stepIssue("failed", action)));
   const addEventRule = () => {
-    if (!newHook || !draftBase) return;
+    if (!newHook || !draftBase || blockedItems.length) return;
     const hookRules = [...hookDraft.hookRules, newHook];
-    const parsed = settingsSchema.safeParse({ ...draftBase.values, ...hookDraft, rules: rulesDraft, hookRules, targets: newTargets });
-    if (!parsed.success) { setNewRuleError(validationErrors(parsed.error.issues)); return; }
-    updateExtras({ hookRules, targets: newTargets }); setNewHook(null); setNewRuleDraft(null); setNewRuleError("");
+    const parsed = validateRuleSettings({ ...draftBase.values, ...hookDraft, rules: rulesDraft, hookRules }, templates, settings.values);
+    if (!parsed.values) { setNewRuleError(parsed.error); return; }
+    updateExtras({ hookRules: parsed.values.hookRules }); setNewHook(null); setNewRuleDraft(null); setNewRuleError("");
   };
   const startEditRule = (index: number) => {
     const rule = rulesDraft[index];
     if (!rule) return;
     setEditRuleError("");
-    setNewTargets(hookDraft.targets);
     const resolved = resolveFailure(rule, hookDraft.actionLists);
-    setEditingRule({ index, rule: { ...resolved, actions: editableActions(resolved.actions) } });
+    setEditingRule({ index, sourceListId: rule.actionListId, rule: { ...resolved, actions: editableActions(resolved.actions) } });
   };
 
   const addNewRule = () => {
-    if (!newRuleDraft) return;
+    if (!newRuleDraft || blockedItems.length) return;
     if (atRuleLimit) { setNewRuleError("恢复规则数量已达上限"); return; }
     const parsed = recoveryRuleSchema.safeParse(newRuleDraft);
     if (!parsed.success) {
@@ -272,10 +301,9 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       setNewRuleError("规则 ID 必须唯一");
       return;
     }
-    const checked = settingsSchema.safeParse({ ...draftBase?.values, ...hookDraft, targets: newTargets, rules: [...rulesDraft, parsed.data] });
-    if (!checked.success) { setNewRuleError(validationErrors(checked.error.issues)); return; }
-    updateExtras({ targets: newTargets });
-    setRulesDraft(current => [...current, parsed.data]);
+    const checked = validateRuleSettings({ ...settings.values, ...hookDraft, rules: [...rulesDraft, parsed.data] }, templates, settings.values);
+    if (!checked.values) { setNewRuleError(checked.error); return; }
+    setRulesDraft(checked.values.rules);
     setDirty(true);
     setRulesError("");
     setSearchQuery("");
@@ -286,7 +314,9 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const saveEditedRule = () => {
     if (!editingRule) return;
-    const parsed = recoveryRuleSchema.safeParse(editingRule.rule);
+    const candidate = editingRule.sourceListId
+      ? { ...editingRule.rule, actions: [], actionListId: editingRule.sourceListId } : editingRule.rule;
+    const parsed = recoveryRuleSchema.safeParse(candidate);
     if (!parsed.success) {
       setEditRuleError(parsed.error.issues.map(issue => `${issue.path.join(".") || "rule"}: ${issue.message}`).join("\n"));
       return;
@@ -296,9 +326,9 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       return;
     }
     const next = rulesDraft.map((rule, i) => i === editingRule.index ? parsed.data : rule);
-    const checked = settingsSchema.safeParse({ ...draftBase?.values, ...hookDraft, targets: newTargets, rules: next });
-    if (!checked.success) { setEditRuleError(validationErrors(checked.error.issues)); return; }
-    updateExtras({ targets: newTargets }); setRulesDraft(next);
+    const checked = validateRuleSettings({ ...settings.values, ...hookDraft, rules: next }, templates, settings.values);
+    if (!checked.values) { setEditRuleError(checked.error); return; }
+    setRulesDraft(checked.values.rules);
     setDirty(true);
     setRulesError("");
     setEditingRule(null);
@@ -346,21 +376,18 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   };
 
   const dropMarker = (id: string) => ruleDrag.drag?.targetId === id && ruleDrag.drag.id !== id ? <View pointerEvents="none"
-    style={{ position: "absolute", left: 0, right: 0, height: 3, backgroundColor: theme.colors.accent, ...(ruleDrag.drag.after ? { bottom: 0 } : { top: 0 }) }} /> : null;
+    style={{ position: "absolute", left: 0, right: 0, height: 2, opacity: 0.75, backgroundColor: theme.colors.accent, ...(ruleDrag.drag.after ? { bottom: 0 } : { top: 0 }) }} /> : null;
 
-  const iconActionStyle = (pressed: boolean) => ({
-    width: 44, height: 44, alignItems: "center" as const, justifyContent: "center" as const,
-    borderRadius: 6, backgroundColor: pressed ? theme.colors.surface2 : "transparent", opacity: settings.saving ? 0.5 : 1,
-  });
+  const table = settingsTableStyles(theme, settings.saving);
 
   const rowActions = (rule: RecoveryRule, index: number) => isEditing && (
     <View style={{ width: compactRules ? undefined : 164, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 4 }}>
       <Pressable accessibilityRole="button" accessibilityLabel={"编辑规则 " + rule.id} accessibilityHint="打开规则编辑器"
-        disabled={settings.saving} onPress={() => startEditRule(index)} style={({ pressed }) => iconActionStyle(pressed)}>
+        disabled={settings.saving} onPress={() => startEditRule(index)} style={table.action}>
         <Icon name="Pencil" size={16} color={theme.colors.accent} />
       </Pressable>
       <Pressable accessibilityRole="button" accessibilityLabel={"删除规则 " + rule.id} accessibilityHint="从待保存的规则列表中删除"
-        disabled={settings.saving} onPress={() => deleteRuleAt(index)} style={({ pressed }) => iconActionStyle(pressed)}>
+        disabled={settings.saving} onPress={() => deleteRuleAt(index)} style={table.action}>
         <Icon name="Trash2" size={16} color={theme.colors.statusDanger} />
       </Pressable>
       <RuleOrderHandle id={rule.id} index={index} total={rulesDraft.length} theme={theme}
@@ -383,7 +410,27 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     </View>
   );
 
-  const countStyle = { color: theme.colors.foregroundMuted, fontSize: 12 };
+  const execution = resolveShortcutSettings(config, templates);
+  const actionNames = (rule: RecoveryRule) => recoveryDraftActions(rule, hookDraft.actionLists).map(action => {
+    if (action.shortcutId) return templates.find(entry => shortcutIdFor(entry) === action.shortcutId)?.name ?? "失效的快捷动作";
+    return action.type === "compact" || action.type === "command" ? "/compact" : action.type;
+  }).join(" → ");
+
+  const saveTargets = async () => {
+    if (!targetEdit || settings.saving) return;
+    const removedTarget = templates.find(({ action }) => {
+      if (!("target" in action) || !action.target) return false;
+      const matches = (target: Target) => target.id === action.target && target.kind === (action.type === "notify" ? "webhook" : "mcp");
+      return settings.values.targets.some(matches) && !targetEdit.targets.some(matches);
+    });
+    if (removedTarget) { setTargetError("快捷动作「" + removedTarget.name + "」正在使用此目标，请先更换该动作的目标。"); return; }
+    const result = validateRuleSettings({ ...settings.values, targets: targetEdit.targets }, templates, settings.values);
+    if (!result.values) { setTargetError(result.error); return; }
+    if (await settings.save(result.values, targetEdit.revision)) setTargetEdit(null);
+    else setTargetError("目标保存失败，请重新打开并核对当前配置。");
+  };
+
+  const countStyle = { color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums" as const] };
   return <View style={{ gap: 20 }}>
     <SettingsSection title="插件设置"><SettingsCard>
       <SettingsSwitch label="启用自动规则" value={settings.values.enabled}
@@ -391,7 +438,11 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         hint="按事件和优先级匹配启用的规则。" />
     </SettingsCard></SettingsSection>
 
-    <ActionTemplatePanel state={library} theme={theme} compact={layout.compact} targets={settings.values.targets} />
+    {[settings.notice, library.notice].filter(Boolean).map(message => <AlertBanner key={message} tone="warning" theme={theme}>{message}</AlertBanner>)}
+    <ActionTemplatePanel state={library} theme={theme} compact={layout.compact} compactTable={compactRules} targets={settings.values.targets}
+      targetsDisabled={isEditing || settings.saving} onManageTargets={() => {
+        setTargetError(""); setTargetEdit({ targets: settings.values.targets, revision: settings.revision });
+      }} validateChange={(previous, next) => validateShortcutChange(previous, next, templates, [settings.values, ...(isEditing ? [config] : [])])} />
 
     <SettingsSection title="自定义规则管理" trailing={<Text style={countStyle}>{rulesDraft.length + hookDraft.hookRules.length} 条规则</Text>}><SettingsCard>
       <View testID="rules-content" onLayout={event => setRuleWidth(event.nativeEvent.layout.width)} style={{ padding: compactRules ? 16 : 20, gap: 16, minWidth: 0 }}>
@@ -437,7 +488,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         {compactRules ? <View style={{ gap: 12 }}>
           {visibleRules.map(({ rule, index }) => {
             const condition = rule.conditions ? ruleExpression(rule).split("] ->")[0] + "]" : rule.trigger.errorCodes.length ? rule.trigger.errorCodes.join(", ") : "任意错误码";
-            const actions = resolveFailure(rule, hookDraft.actionLists).actions.map(action => action.type === "compact" || action.type === "command" ? "/compact" : action.type).join(" → ");
+            const actions = actionNames(rule);
             return <View key={rule.id} ref={node => ruleDrag.register(rule.id, node)} collapsable={false}
               style={[{ borderWidth: 1, borderColor: ruleDrag.drag?.id === rule.id ? theme.colors.accent : theme.colors.border, borderRadius: 8, overflow: "hidden", backgroundColor: theme.colors.surface0 }, ruleDrag.rowStyle(rule.id)]}>
               <View style={{ padding: 16, gap: 12 }}>
@@ -459,22 +510,23 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             </View>;
           })}
           {emptyState}
-        </View> : <View style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, overflow: "hidden" }}>
-          <View style={{ minHeight: 40, flexDirection: "row", alignItems: "center", paddingHorizontal: 12, gap: 12, backgroundColor: theme.colors.surface1, borderBottomWidth: 1, borderColor: theme.colors.border }}>
-            <Text style={{ flex: 1.4, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>规则名称</Text>
-            <Text style={{ flex: 0.9, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>Provider</Text>
-            <Text style={{ flex: 1.5, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>匹配条件</Text>
-            <Text style={{ flex: 0.9, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>执行操作</Text>
-            <Text style={{ width: 88, color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>状态</Text>
-            {isEditing && <Text style={{ width: 164, textAlign: "right", color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>操作</Text>}
+        </View> : <View style={table.frame}>
+          <View style={table.header}>
+            <Text style={[table.heading, { flex: 1.4 }]}>规则名称</Text>
+            <Text style={[table.heading, { flex: 0.9 }]}>Provider</Text>
+            <Text style={[table.heading, { flex: 1.5 }]}>匹配条件</Text>
+            <Text style={[table.heading, { flex: 0.9 }]}>执行操作</Text>
+            <Text style={[table.heading, { width: 88 }]}>状态</Text>
+            {isEditing && <Text style={[table.heading, { width: 164, textAlign: "right" }]}>操作</Text>}
           </View>
           {visibleRules.map(({ rule, index }) => {
             const codes = rule.conditions ? ruleExpression(rule).split("] ->")[0] + "]" : rule.trigger.errorCodes.length ? rule.trigger.errorCodes.join(", ") : "任意错误码";
             const phrases = rule.trigger.messageContains.length ? rule.trigger.messageContains.join(", ") : "任意错误文本";
-            const actions = resolveFailure(rule, hookDraft.actionLists).actions.map(action => action.type === "compact" || action.type === "command" ? "/compact" : action.type).join(" → ");
+            const actions = actionNames(rule);
+            const dragging = ruleDrag.drag?.id === rule.id;
             return <View key={rule.id} ref={node => ruleDrag.register(rule.id, node)} collapsable={false}
-              style={[{ borderBottomWidth: 1, borderColor: ruleDrag.drag?.id === rule.id ? theme.colors.accent : theme.colors.border }, ruleDrag.rowStyle(rule.id)]}>
-              <View style={{ minHeight: 64, flexDirection: "row", alignItems: "center", paddingHorizontal: 12, gap: 12, backgroundColor: theme.colors.surface0 }}>
+              style={[{ borderTopWidth: index || dragging ? 1 : 0, borderBottomWidth: dragging ? 1 : 0, borderColor: dragging ? theme.colors.accent : theme.colors.border }, ruleDrag.rowStyle(rule.id)]}>
+              <View style={table.row}>
                 <View style={{ flex: 1.4, minWidth: 0, gap: 4 }}>
                   <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontWeight: "600", fontSize: 13 }}>{rule.id || "规则 " + (index + 1)}</Text>
                   <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>匹配优先级 {index + 1}</Text>
@@ -495,6 +547,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       </View>
     </SettingsCard></SettingsSection>
 
+    {library.status === "ready" && execution.issues.map(issue => <AlertBanner key={JSON.stringify([issue.ruleId, issue.actionListId, issue.shortcutId])} tone="danger" theme={theme}>配置「{issue.ruleId || issue.actionListId}」无法执行 · {issue.reason}</AlertBanner>)}
     {!!activeError && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 13 }}>{activeError}</Text>}
     {isEditing && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
       <Text style={{ color: dirty ? theme.colors.accent : theme.colors.foregroundMuted, fontSize: 12 }}>{dirty ? "有未保存的规则或动作更改" : "编辑中"}</Text>
@@ -504,10 +557,19 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       </View>
     </View>}
 
+    <Modal title="通知目标和 MCP 服务" open={!!targetEdit} onOpenChange={open => { if (!open && !settings.saving) setTargetEdit(null); }}>
+      <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
+        {targetEdit && <RuleEditorScroll theme={theme} compact={layout.compact}>
+          <TargetEditor expanded targets={targetEdit.targets} theme={theme} change={targets => { setTargetError(""); setTargetEdit({ ...targetEdit, targets }); }} />
+          <RuleFooter theme={theme} label="保存目标" error={targetError} disabled={settings.saving}
+            onCancel={() => setTargetEdit(null)} onConfirm={() => void saveTargets()} />
+        </RuleEditorScroll>}
+      </Modal.Content>
+    </Modal>
     <Modal title="草稿规则试跑" open={dryOpen} onOpenChange={setDryOpen}>
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         <RuleEditorScroll theme={theme} compact={layout.compact}>
-          <DryRun config={config} sample={sample} change={setSample} theme={theme} />
+          <DryRun config={execution.values} sample={sample} change={setSample} theme={theme} />
         </RuleEditorScroll>
       </Modal.Content>
     </Modal>
@@ -517,14 +579,16 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           <HookEditor templates={templates} compact={layout.compact} config={{ ...editingEvents, rules: rulesDraft }} theme={theme} change={patch => {
             setEventError(""); setEditingEvents({ ...editingEvents, ...patch });
           }} />
-          <Text style={{ color: theme.colors.foreground }}>成功后提示 · 每条规则每个会话每小时上限</Text>
-          <TextInput accessibilityLabel="成功后提示次数上限" value={String(editingEvents.maxHookTurnsPerHour || "")} keyboardType="numeric"
-            style={{ color: theme.colors.foreground, padding: 8 }} onChangeText={v => { setEventError(""); setEditingEvents({ ...editingEvents, maxHookTurnsPerHour: Number(v) }); }} />
-          <RuleFooter theme={theme} label="返回规则草稿" error={eventError} disabled={settings.saving}
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>成功后提示 · 每条规则每个会话每小时上限</Text>
+            <RuleInput label="成功后提示次数上限" value={String(editingEvents.maxHookTurnsPerHour || "")} theme={theme}
+              onChange={v => { setEventError(""); setEditingEvents({ ...editingEvents, maxHookTurnsPerHour: Number(v) }); }} />
+          </View>
+          <RuleFooter theme={theme} label="返回规则草稿" error={eventError} disabled={settings.saving || editingEvents.hookRules.some(rule => hookDraftIssues(rule, editingEvents.actionLists).all.length > 0)}
             onCancel={() => setEditingEvents(null)} onConfirm={() => {
-              const parsed = settingsSchema.safeParse({ ...draftBase?.values, ...editingEvents, rules: rulesDraft });
-              if (!parsed.success) { setEventError(validationErrors(parsed.error.issues)); return; }
-              updateExtras(editingEvents); setEditingEvents(null);
+              const parsed = validateRuleSettings({ ...settings.values, ...editingEvents, rules: rulesDraft }, templates, settings.values);
+              if (!parsed.values) { setEventError(parsed.error); return; }
+              updateExtras({ ...editingEvents, hookRules: parsed.values.hookRules }); setEditingEvents(null);
             }} />
         </RuleEditorScroll>}
       </Modal.Content>
@@ -533,7 +597,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     <Modal title="放弃未保存的更改" open={confirmCancelOpen} onOpenChange={setConfirmCancelOpen}>
       <Modal.Content>
         <View style={{ gap: 16 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>放弃后，规则及其动作参数将恢复到上次保存的状态。</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>放弃后，规则条件和执行步骤将恢复到上次保存的状态。</Text>
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
             <Pressable accessibilityRole="button" onPress={() => setConfirmCancelOpen(false)} style={buttonStyle()}><Text style={{ color: theme.colors.foreground, fontSize: 13 }}>继续编辑</Text></Pressable>
             <Pressable accessibilityRole="button" onPress={discardEditing} style={{ minHeight: 36, justifyContent: "center", paddingHorizontal: 12, borderRadius: 6, backgroundColor: theme.colors.statusDanger }}><Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "500" }}>放弃更改</Text></Pressable>
@@ -565,9 +629,12 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <RuleEditorScroll theme={theme} compact={layout.compact}>
           {editingRule && <>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>修改条件和命中后的动作，确认后需点击“保存更改”生效。</Text>
-            <RuleBuilder targets={newTargets} templates={templates} rule={editingRule.rule} theme={theme} disabled={settings.saving} compact={layout.compact}
-              onChange={update => { setEditRuleError(""); setEditingRule(current => current ? { ...current, rule: { ...current.rule, ...update } } : current); }} />
-            {editingRule.rule.actions.some(a => a.type === "notify") && <TargetEditor targets={newTargets} theme={theme} change={setNewTargets} />}
+            <RuleBuilder targets={hookDraft.targets} templates={templates} rule={editingRule.rule} theme={theme} disabled={settings.saving} compact={layout.compact}
+              onChange={update => {
+                setEditRuleError("");
+                setEditingRule(current => current ? { ...current, sourceListId: update.actions ? undefined : current.sourceListId,
+                  rule: { ...current.rule, ...update } } : current);
+              }} />
             <RuleFooter theme={theme} label="确认修改" error={editRuleError} disabled={settings.saving}
               onCancel={() => { setEditingRule(null); setEditRuleError(""); }} onConfirm={saveEditedRule} />
           </>}
@@ -581,13 +648,19 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           {newRuleDraft && <>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>填写条件和命中后的动作，添加后需点击“保存更改”生效。</Text>
             {timingPicker}
+            {blockedItems.map((issue, i) => <AlertBanner key={i} tone="danger" theme={theme}
+              action={<ActionButton theme={theme} label={`移除失效项 ${i + 1}`} onPress={() => setBlockedItems(items => items.filter((_, n) => n !== i))} />}>
+              {issue}
+            </AlertBanner>)}
             {newHook
-              ? <EventForm templates={templates} rule={newHook} theme={theme} compact={layout.compact} config={newConfig} change={setNewHook} />
-              : <RuleBuilder targets={newTargets} templates={templates} rule={newRuleDraft} theme={theme} disabled={settings.saving} compact={layout.compact}
-                  onChange={update => { setNewRuleError(""); setNewRuleDraft(current => current ? { ...current, ...update } : current); }} />}
-            {(newHook ?? newRuleDraft).actions.some(a => a.type === "notify" || a.type === "mcp") &&
-              <TargetEditor targets={newTargets} theme={theme} change={setNewTargets} />}
-            <RuleFooter theme={theme} label="添加规则" error={newRuleError} disabled={settings.saving} onConfirm={newHook ? addEventRule : addNewRule}
+              ? <EventForm templates={templates} rule={newHook} theme={theme} compact={layout.compact} config={config} change={next => { setNewRuleError(""); setNewHook(next); }} />
+              : <RuleBuilder targets={hookDraft.targets} templates={templates} rule={newRuleDraft.actionListId ? { ...newRuleDraft, actions: newFailureActions } : newRuleDraft} theme={theme} disabled={settings.saving} compact={layout.compact}
+                  onChange={update => {
+                    if (update.actions || update.conditions) failedDraft.current.edited = true;
+                    if (update.enabled !== undefined) failedDraft.current.enabledEdited = true;
+                    setNewRuleError(""); setNewRuleDraft(current => current ? { ...current, ...update, ...(update.actions && { actionListId: undefined }) } : current);
+                  }} />}
+            <RuleFooter theme={theme} label="添加规则" error={newRuleError || failureOrderIssue || ""} disabled={settings.saving || newRuleBlocked} onConfirm={newHook ? addEventRule : addNewRule}
               onCancel={() => { setNewHook(null); setNewRuleDraft(null); setNewRuleError(""); }} />
           </>}
         </RuleEditorScroll>

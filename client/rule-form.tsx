@@ -2,8 +2,7 @@ import { useWorkspace, useWorkspaces, type PluginSurfaceProps } from "@getpaseo/
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import { RuleSelect, useCloseRuleMenu } from "./rule-select";
-import { fields } from "../shared/event-catalog";
+import { useCloseRuleMenu } from "./rule-select";
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -73,17 +72,6 @@ export function RuleButton({ label, onPress, theme, disabled = false }: {
 
 export function RuleCard({ theme, children }: { theme: Theme; children: ReactNode }) {
   return <View style={{ padding: 12, gap: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, backgroundColor: theme.colors.surface1 }}>{children}</View>;
-}
-
-export function TemplateFields({ theme, keys, substitute, disabled = false, onToggle, onInsert }: {
-  theme: Theme; keys: string[]; substitute?: boolean; disabled?: boolean; onToggle(): void; onInsert(token: string): void;
-}) {
-  return <>
-    <RuleButton label={(substitute ? "✓ " : "") + "替换事件字段"} theme={theme} disabled={disabled} onPress={onToggle} />
-    {substitute && <RuleSelect label="插入事件字段" theme={theme} disabled={disabled} value=""
-      options={keys.map(value => ({ value, label: fields[value].label }))}
-      onSelect={key => onInsert("{{" + key + "}}")} />}
-  </>;
 }
 
 type ConditionControls = { field: ReactNode; operator: ReactNode; target?: ReactNode; validationMessage?: string };

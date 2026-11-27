@@ -1,5 +1,6 @@
 // Run on the settings preview with playwright-cli run-code --filename=tests/browser/hook-rules.js
 async page => {
+  page.setDefaultTimeout(6500);
   const button = name => page.getByRole("button", { name, exact: true });
   const actionsPanel = page.locator("section").filter({ has: page.getByRole("heading", { name: "动作管理", level: 2, exact: true }) });
   const storageKey = "paseo-recovery-h5-preview-v1";
@@ -21,11 +22,21 @@ async page => {
   await button("重置演示").click();
   try {
     await checkLayout(1280);
-    await actionsPanel.getByRole("button", { name: "新建动作模板" }).waitFor();
+    await actionsPanel.getByRole("button", { name: "新建动作" }).waitFor();
 
     // Two recovery rules and an event rule still depend on the same v3 list.
     await page.evaluate(key => {
       const values = JSON.parse(localStorage.getItem(key));
+      const templates = [
+        ["独立复盘", { type: "prompt", prompt: "修改后的独立参数" }],
+        ["逐项复盘", { type: "prompt", prompt: "", params: { prompt: { kind: "template", parts: [{kind:"text",value:"复盘 "}, {kind:"field",fieldId:"provider"}] } } }],
+        ["继续验证", { type: "continue", prompt: "继续验证" }],
+        ["成功复盘", { type: "prompt", prompt: "成功后复盘" }],
+        ["完成备注", { type: "note", text: "任务完成" }],
+        ["工作区说明", { type: "instruction", text: "先阅读工作区说明" }],
+        ["拒绝并人工复查", { type: "permission", decision: "deny", reason: "请人工复查" }],
+      ].map(([name, action]) => ({ name, action }));
+      localStorage.setItem("paseo-action-templates-h5-preview-v1", JSON.stringify({ templates }));
       const list = { id: "shared", name: "旧链", revision: 5, actions: [{ type: "prompt", prompt: "旧参数" }] };
       values.actionLists = [list];
       for (const rule of values.rules.slice(1)) Object.assign(rule, { actionListId: list.id, actions: [] });
@@ -34,14 +45,27 @@ async page => {
     }, storageKey);
     await page.reload();
     await button("编辑规则列表").click();
+    await button("编辑规则 context-window-recovery").click();
+    const conditionsOnly = page.getByRole("dialog", { name: "编辑规则" });
+    await conditionsOnly.getByRole("textbox", { name: "目标值", exact: true }).last().fill("*review-context*");
+    await button("确认修改").click();
     await button("编辑规则 transient-error-prompt").click();
-    const prompt = page.getByRole("textbox", { name: "Prompt 文本", exact: true });
-    if (await prompt.inputValue() !== "旧参数") throw new Error("旧链参数未展开");
-    await prompt.fill("取消的更改");
-    await page.getByRole("dialog").getByRole("button", { name: "取消", exact: true }).click();
+    const edit = page.getByRole("dialog", { name: "编辑规则" });
+    const selectAction = async (where, index, name) => {
+      await where.getByRole("button", { name: /^执行动作:/ }).nth(index).click();
+      await where.getByTestId("rule-select-options").getByRole("button", { name, exact: true }).click();
+    };
+    const choose = async (label, value) => {
+      await page.getByRole("button", { name: new RegExp("^" + label + ":") }).click();
+      await page.getByTestId("rule-select-options").getByRole("button", { name: value, exact: true }).click();
+    };
+    await edit.getByText(/^提示内容 · 旧参数/).waitFor();
+    if (await edit.getByRole("textbox", { name: "Prompt 文本" }).count()) throw new Error("规则允许修改固定动作的参数");
+    await selectAction(edit, 0, "逐项复盘");
+    await edit.getByRole("button", { name: "取消", exact: true }).click();
     await button("编辑规则 transient-error-prompt").click();
-    if (await prompt.inputValue() !== "旧参数") throw new Error("取消规则编辑丢失旧参数");
-    await prompt.fill("修改后的独立参数");
+    await edit.getByText(/^提示内容 · 旧参数/).waitFor();
+    await selectAction(edit, 0, "独立复盘");
     await button("确认修改").click();
 
     await button("新增规则").click();
@@ -50,26 +74,16 @@ async page => {
     await dialog.getByRole("textbox", { name: "规则 ID" }).fill("temporary-upstream");
     await dialog.getByRole("textbox", { name: "目标值" }).fill("upstream_busy");
     if (await dialog.getByRole("button", { name: /共享|引用|内联/ }).count()) throw new Error("新增规则仍暴露共享链入口");
-    const selectType = async (index, label) => {
-      await dialog.getByRole("button", { name: /^操作类型:/ }).nth(index).click();
-      await dialog.getByTestId("rule-select-options").getByRole("button", { name: label, exact: true }).click();
+    await selectAction(dialog, 0, "系统 · 压缩上下文 /compact");
+    const appendAction = async name => {
+      await button("＋ 添加动作").click();
+      await dialog.getByTestId("rule-select-options").getByRole("button", { name, exact: true }).click();
     };
-    await selectType(0, "command · 执行命令");
-    await dialog.getByRole("button", { name: "命令参数: /compact · 压缩上下文" }).click();
-    await dialog.getByTestId("rule-select-options").getByRole("button", { name: "/compact · 压缩上下文" }).click();
-    await button("＋ 添加动作").click();
-    await selectType(1, "prompt · 发送提示");
-    await prompt.fill("/compact");
-    await button("添加规则").click();
-    await dialog.getByRole("alert").filter({ hasText: "斜杠命令" }).waitFor();
-    await prompt.fill("复盘 ");
-    await button("替换事件字段").click();
-    await dialog.getByRole("button", { name: /^插入事件字段:/ }).click();
-    await dialog.getByTestId("rule-select-options").getByRole("button", { name: "Provider", exact: true }).click();
+    await appendAction("逐项复盘");
     await checkLayout(375);
-    if (await prompt.inputValue() !== "复盘 {{provider}}") throw new Error("更改布局丢失参数");
-    await button("＋ 添加动作").click();
-    await dialog.getByRole("textbox", { name: "Continue 提示" }).fill("继续验证");
+    if (!((await dialog.getByRole("button", { name: /^执行动作:/ }).nth(1).getAttribute("aria-label")) ?? "").includes("逐项复盘"))
+      throw new Error("更改布局丢失选定动作");
+    await appendAction("继续验证");
     await button("添加规则").click();
     await button("规则试跑").click();
     await page.getByRole("textbox", { name: "错误码", exact: true }).fill("upstream_busy");
@@ -78,10 +92,7 @@ async page => {
 
     await button("事件规则（1）").click();
     await button("old-success · 用户轮次成功").click();
-    const choose = async (label, value) => {
-      await page.getByRole("button", { name: new RegExp("^" + label + ":") }).click();
-      await page.getByTestId("rule-select-options").getByRole("button", { name: value, exact: true }).click();
-    };
+    const eventDialog = page.getByRole("dialog", { name: "事件规则" });
     const scope = button("工作区范围");
     if (await scope.getAttribute("aria-expanded") !== "false" || !((await scope.textContent()) ?? "").includes("预览工作区")) {
       throw new Error("已有作用域应在收起时显示已绑定工作区");
@@ -90,10 +101,10 @@ async page => {
     await page.getByRole("dialog", { name: "事件规则" }).getByRole("button", { name: "取消", exact: true }).click();
     await button("事件规则（1）").click();
     await button("old-success · 用户轮次成功").click();
-    if (await prompt.inputValue() !== "旧参数") throw new Error("取消事件编辑改变了外层草稿");
+    await eventDialog.getByText(/^提示内容 · 旧参数/).waitFor();
     await choose("Hook 时机", "agent.turn.before");
     await choose("Hook 时机", "agent.turn.after · completed");
-    if (await prompt.inputValue() !== "旧参数") throw new Error("切回原时机未恢复共享动作参数");
+    await eventDialog.getByText(/^提示内容 · 旧参数/).waitFor();
     await button("返回规则草稿").click();
     await button("保存更改").click();
     await button("编辑规则列表").waitFor();
@@ -101,36 +112,33 @@ async page => {
     await button("编辑规则列表").click();
     await button("事件规则（1）").click();
     await button("old-success · 用户轮次成功").click();
-    await choose("操作类型", "continue · 继续任务");
-    if (await page.getByRole("textbox", { name: "Continue 提示" }).inputValue() !== "旧参数") throw new Error("切换文本动作类型丢失参数");
-    await choose("操作类型", "写入时间线备注");
-    await choose("操作类型", "prompt · 发送提示");
-    await prompt.fill("成功后复盘");
+    await selectAction(eventDialog, 0, "成功复盘");
     await button("返回规则草稿").click();
 
     await button("新增规则").click();
     await choose("Hook 时机", "agent.turn.after · completed");
-    await page.getByRole("textbox", { name: "备注文本" }).fill("任务完成");
+    await selectAction(dialog, 0, "完成备注");
+    await button("工作区范围").click();
+    await page.getByRole("checkbox", { name: "预览工作区" }).click();
+    await page.getByRole("checkbox", { name: "所有工作区" }).click();
     await button("添加规则").click();
     await button("新增规则").click();
     await choose("Hook 时机", "agent.open.before · create");
     await button("工作区范围").click();
     await page.getByRole("checkbox", { name: "预览工作区" }).click();
-    await page.getByRole("textbox", { name: "启动说明" }).fill("先阅读工作区说明");
+    await selectAction(dialog, 0, "工作区说明");
     await button("添加规则").click();
     await button("新增规则").click();
     await choose("Hook 时机", "agent.permission.before");
     await button("添加匹配条件").click();
     await choose("字段", "请求种类");
     await choose("条件值", "tool");
-    await choose("操作类型", "回应权限");
-    await choose("回应方式", "拒绝");
-    await page.getByRole("textbox", { name: "拒绝理由（可选）" }).fill("请人工复查");
-    await page.getByText(/仅回应工具请求（request.kind = tool）/).waitFor();
+    await selectAction(dialog, 0, "拒绝并人工复查");
+    await dialog.getByText(/agent\.permission\.before AND \$request\.kind equal "tool" AND/).waitFor();
     await choose("Hook 时机", "agent.turn.after · failed");
     await choose("Hook 时机", "agent.turn.before");
     await choose("Hook 时机", "agent.permission.before");
-    if (await page.getByRole("textbox", { name: "拒绝理由（可选）" }).inputValue() !== "请人工复查") throw new Error("切换时机丢失应答参数");
+    await dialog.getByRole("button", { name: "执行动作: 拒绝并人工复查", exact: true }).waitFor();
     await button("条件值: tool").waitFor();
     await button("添加规则").click();
     await button("保存更改").click();
@@ -138,15 +146,20 @@ async page => {
     await page.reload();
     const values = await saved();
     const steps = values.rules.find(r => r.id === "temporary-upstream").actions;
-    if (new Set(steps.map(s => s.stepId)).size !== 3 || steps.some(s => !s.stepId)) throw new Error("恢复步骤缺少独立标识");
+    if (new Set(steps.map(s => s.stepId)).size !== 3 || steps.some(s => !s.stepId) || steps.slice(1).some(s => !s.shortcutId)) throw new Error("恢复步骤缺少独立标识");
     if (steps.length !== 3 || steps[0].type !== "command" || steps[0].command !== "compact" ||
-      steps[1].type !== "prompt" || steps[1].prompt !== "复盘 {{provider}}" || !steps[1].substitute ||
+      steps[1].type !== "prompt" || steps[1].params?.prompt?.kind !== "template" ||
+      JSON.stringify(steps[1].params.prompt.parts) !== JSON.stringify([{kind:"text",value:"复盘 "},{kind:"field",fieldId:"provider"}]) ||
       steps[2].type !== "continue" || steps[2].prompt !== "继续验证") throw new Error("步骤顺序、类型或参数未正确保存");
+    const unchangedList = values.rules.find(r => r.id === "context-window-recovery");
+    if (unchangedList.actionListId !== "shared" || unchangedList.actions.length || unchangedList.conditions[0].at(-1).value !== "*review-context*")
+      throw new Error("仅修改匹配条件时丢失了共享链引用或条件输入");
     const changed = values.rules.find(r => r.id === "transient-error-prompt");
     if (changed.actionListId || changed.actions[0].prompt !== "修改后的独立参数" ||
       values.rules.find(r => r.id === "context-window-recovery").actionListId !== "shared" ||
       values.actionLists[0].actions[0].prompt !== "旧参数" || values.actionLists[0].revision !== 5) throw new Error("修改规则影响了旧共享链");
     const [followUp, note, creation, permission] = values.hookRules;
+    if (Object.hasOwn(note, "workspaceIds")) throw new Error("切回所有工作区后仍持久化了工作区限制");
     if (permission.event !== "permission" || permission.tests[0][0].value !== "tool" || permission.actions[0].reason !== "请人工复查") throw new Error("事件条件或回应参数未保存");
     if (JSON.stringify(creation.workspaceIds) !== '["preview-workspace"]' || JSON.stringify(followUp.workspaceIds) !== '["preview-workspace"]') throw new Error("工作区绑定保存后丢失");
     if (followUp.actionListId || followUp.actions[0].prompt !== "成功后复盘" || note.actions[0].type !== "note" ||
@@ -169,7 +182,7 @@ async page => {
     await choose("请求种类", "tool");
     await page.getByText("tool-reply · 首条命中", { exact: true }).waitFor();
     await button("关闭").click();
-    return [{ name: "纵向动作目录与参数编辑", status: "passed" }, { name: "三种动作的校验、试跑、保存与重载", status: "passed" }, { name: "切换与取消后保留草稿及共享链", status: "passed" }, { name: "工具请求与提问在试跑中命中不同规则", status: "passed" }];
+    return [{ name: "固定动作列表和只读参数", status: "passed" }, { name: "固定动作有序组合、试跑、保存与重载", status: "passed" }, { name: "切换与取消后保留草稿及共享链", status: "passed" }, { name: "工具请求与提问在试跑中命中不同规则", status: "passed" }];
   } finally {
     if (viewport) await page.setViewportSize(viewport);
     await page.reload();

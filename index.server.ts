@@ -6,19 +6,29 @@ import type { PaseoApi } from "@getpaseo/client";
 import { Controller } from "./server/controller";
 import { sessionFor } from "./server/paseo-session";
 import { Store } from "./server/store";
-import { cancelRpc, historyRpc, userInputRpc, inspectRpc, PLUGIN_ID, preferences, retryRpc } from "./shared/contracts";
+import { cancelRpc, historyRpc, userInputRpc, inspectRpc, PLUGIN_ID, preferences, releaseRpc, retryRpc } from "./shared/contracts";
 
-import { actionTemplates } from "./shared/action-templates";
+import { viewRecovery, type RecoverySettings } from "./shared/contracts";
+import { actionTemplates, resolveShortcutSettings, viewTemplates, type ActionTemplate } from "./shared/action-templates";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(preferences);
-  server.registerSettings(actionTemplates);
+  const library = server.registerSettings(actionTemplates);
   const home = resolve(process.env.PASEO_HOME ?? join(homedir(), ".paseo"));
   const store = new Store(join(home, "plugin-data", PLUGIN_ID));
+  let recovery: RecoverySettings | null = null;
+  let actions: ActionTemplate[] = [];
+  let recoveryChanges = 0, actionChanges = 0;
+  const effectiveSettings = () => recovery && resolveShortcutSettings(recovery, actions).values;
   const readSettings = async () => {
-    const state = await settings.read();
-    if (state.status !== "ready") throw new Error("插件设置无效，自动恢复已暂停");
-    return state.values;
+    const previousRecovery = recoveryChanges, previousActions = actionChanges;
+    const [stored, catalog] = await Promise.all([settings.read(), library.read().catch(() => null)]);
+    // A subscription may already have delivered a newer revision while the other read was pending.
+    if (previousRecovery === recoveryChanges) recovery = stored.status === "ready" ? viewRecovery(stored.values).values : null;
+    if (previousActions === actionChanges) actions = catalog?.status === "ready" ? viewTemplates(catalog.values).values.templates : [];
+    const current = effectiveSettings();
+    if (!current) throw new Error("插件设置无效，自动恢复已暂停");
+    return current;
   };
   const controller = new Controller(store, readSettings);
   const hooks = controller.hooks;
@@ -33,19 +43,32 @@ export default function contribute(server: PluginServerContext) {
     };
     return session;
   };
+  const changed = () => {
+    const current = effectiveSettings();
+    if (!current?.enabled) controller.disable();
+    runtime.settingsChanged(current);
+  };
   const stopSettings = settings.subscribe(state => {
-    if (state.status !== "ready" || !state.values.enabled) controller.disable();
-    if (state.status === "ready") runtime.settingsChanged();
+    recoveryChanges++;
+    recovery = state.status === "ready" ? viewRecovery(state.values).values : null;
+    changed();
   });
-  const remove = server.addHook("agent.turn.after", async (event, { paseo }) => {
+  const stopLibrary = library.subscribe(state => {
+    actionChanges++;
+    actions = state.status === "ready" ? viewTemplates(state.values).values.templates : [];
+    changed();
+  });
+  const remove = server.addHook("agent.turn.after", (event, { paseo }) => hooks.runForAgent(event.agent.id, async signal => {
     await controller.connect(paseo, id => sessionWithEvents(paseo, id));
     const session = sessionWithEvents(paseo, event.agent.id);
     // A waiting recovery worker needs its terminal callback before doing any hook I/O.
     const active = controller.observeTurn(event);
+    if (signal.aborted) return;
     const consumed = await hooks.turn(event, session, session.appendNote);
+    if (signal.aborted) return;
     void runtime.ended(event).catch(() => {});
     if (!active && !consumed && event.outcome.kind === "failed") controller.turn(event, session);
-  });
+  }));
   const removeOpen = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     runtime.connect(paseo);
     if (request.purpose === "interactive") runtime.opened(request.agentId);
@@ -59,20 +82,28 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.close.after", async ({ agent }, { paseo }) => { runtime.connect(paseo); await runtime.closed(agent); }),
     server.addHook("agent.archive.after", async ({ agent, archivedAt }, { paseo }) => { runtime.connect(paseo); await runtime.closed(agent, archivedAt); }),
   ];
-  server.handle(historyRpc, ({ agentId }, { paseo }) => { runtime.connect(paseo); return hooks.history(agentId); });
+  server.handle(historyRpc, async ({ agentId }, { paseo }) => {
+    const session = sessionWithEvents(paseo, agentId);
+    if (!hooks.hasAgentWork(agentId)) await hooks.prompts.inspect(session);
+    return hooks.history(agentId);
+  });
   server.handle(userInputRpc, ({ agentId }, { paseo }) => { runtime.connect(paseo); return hooks.userInput(agentId); });
   server.handle(inspectRpc, async ({ agentId }, { paseo }) => {
     await controller.connect(paseo, id => sessionWithEvents(paseo, id));
-    return controller.inspect(agentId);
+    return controller.inspect(agentId, sessionWithEvents(paseo, agentId));
   });
   server.handle(retryRpc, async ({ agentId }, { paseo }) => {
     await controller.connect(paseo, id => sessionWithEvents(paseo, id));
     return controller.retry(sessionWithEvents(paseo, agentId));
   });
-  server.handle(cancelRpc, async ({ agentId }, { paseo }) => {
+  server.handle(releaseRpc, async ({ agentId, executionId }, { paseo }) => {
     await controller.connect(paseo, id => sessionWithEvents(paseo, id));
-    return controller.cancel(agentId, sessionWithEvents(paseo, agentId));
+    return controller.releaseWorkflow(sessionWithEvents(paseo, agentId), executionId);
+  });
+  server.handle(cancelRpc, ({ agentId }, { paseo }) => {
+    const ready = controller.connect(paseo, id => sessionWithEvents(paseo, id));
+    return controller.cancel(agentId, sessionWithEvents(paseo, agentId), ready);
   });
   console.info("Turn limit recovery initialized", { home });
-  return async () => { remove(); removeOpen(); subscriptions.forEach(remove => remove()); stopSettings(); await Promise.all([runtime.stop(), controller.dispose()]); };
+  return async () => { remove(); removeOpen(); subscriptions.forEach(remove => remove()); stopSettings(); stopLibrary(); await Promise.all([runtime.stop(), controller.dispose()]); };
 }

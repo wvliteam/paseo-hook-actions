@@ -12,6 +12,7 @@ export interface Session {
   after(epoch: string, seq: number): Promise<Page>;
   observe(listener: (event: Live) => void): { ready: Promise<unknown>; close(): void };
   send(text: string, messageId: string): Promise<void>;
+  setMetadata?: PaseoAgentHandle["setMetadata"];
   appendNote(id: string, text: string): Promise<void>;
   publish(status: import("./store").Journal): Promise<void>;
 }

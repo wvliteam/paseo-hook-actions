@@ -1,4 +1,5 @@
-import { boundList } from "../shared/hook-actions";
+import { chainIssue } from "../shared/action-bindings";
+import { boundList, failureFields } from "../shared/hook-actions";
 import { isCompactAction } from "../shared/rules";
 import type { PaseoAgent } from "@getpaseo/client";
 import type { Phase, RecoverySettings } from "../shared/contracts";
@@ -61,11 +62,22 @@ export class Inbox {
   armed = false;
   lost = false;
   compactEndedAt: number | null = null;
+  private latestSeq = -1;
+  private compactAfterSeq = Infinity;
+  private compactInputSeq: number | null = null;
+  beginCompact() {
+    this.compactEndedAt = null;
+    this.compactInputSeq = null;
+    this.compactAfterSeq = Math.max(this.record.baselineSeq, this.latestSeq);
+  }
   compactError = false;
   foreignInput = false;
   readonly outcomes: Array<{ turnId: string | null; outcome: TurnEvent["outcome"] }> = [];
   private waiters = new Set<() => void>();
-  constructor(readonly record: Journal, readonly rule: RecoveryRule) {}
+  constructor(
+    readonly record: Pick<Journal, "epoch" | "baselineSeq" | "failedTurnId" | "compactMessageId" | "resumeMessageId" | "resumeSentAt" | "resumeTurnId" | "resumeUserSeq">,
+    readonly rule: Pick<RecoveryRule, "actions">,
+  ) {}
   private changed() { for (const wake of this.waiters) wake(); this.waiters.clear(); }
   waitForChange(timeoutMs: number, signal: AbortSignal): Promise<void> {
     if (signal.aborted) return Promise.reject(new Stop("paused", "自动续执行已取消"));
@@ -79,7 +91,7 @@ export class Inbox {
     });
   }
   turn(event: TurnEvent) {
-    if (!this.armed || event.turnId === this.record.failedTurnId) return;
+    if (!this.armed || (event.turnId && event.turnId === this.record.failedTurnId)) return;
     this.outcomes.push({ turnId: event.turnId, outcome: event.outcome });
     if (this.outcomes.length > 64) this.lost = true;
     if (this.rule.actions.some(isCompactAction) && !this.record.resumeSentAt && event.outcome.kind !== "completed") this.compactError = true;
@@ -88,7 +100,7 @@ export class Inbox {
   live(event: Live) {
     if (!this.armed) return;
     const e = event.event;
-    if (e.type === "replacement" || e.type === "subscription_restored" || e.type === "error") { this.lost = true; return; }
+    if (e.type === "replacement" || e.type === "subscription_restored" || e.type === "error") { this.lost = true; this.changed(); return; }
     if (e.type === "turn_failed" || e.type === "turn_canceled" || e.type === "turn_completed") {
       const outcome: TurnEvent["outcome"] = e.type === "turn_failed"
         ? { kind: "failed", error: { message: e.error, code: e.code } }
@@ -105,13 +117,15 @@ export class Inbox {
       this.changed();
     }
     if (e.type === "timeline" && "seq" in event && typeof event.seq === "number") {
-      if (event.epoch && event.epoch !== this.record.epoch) { this.lost = true; return; }
+      if (event.epoch && event.epoch !== this.record.epoch) { this.lost = true; this.changed(); return; }
       this.item(e.item, event.seq, e.turnId);
     }
   }
   item(item: Entry["item"], seq: number, turnId?: string) {
     if (!this.armed || seq <= this.record.baselineSeq) return;
+    this.latestSeq = Math.max(this.latestSeq, seq);
     if (item.type === "user_message") {
+      if (item.clientMessageId === this.record.compactMessageId || item.messageId === this.record.compactMessageId) this.compactInputSeq = seq;
       const own = [this.record.compactMessageId, this.record.resumeMessageId].some(id => item.clientMessageId === id || item.messageId === id);
       if (!own) this.foreignInput = true;
       else if (item.clientMessageId === this.record.resumeMessageId || item.messageId === this.record.resumeMessageId) {
@@ -122,6 +136,7 @@ export class Inbox {
     if (item.type === "tool_call" && item.agentMessage?.event === "message") {
       const ownCompact = item.callId === `paseo-agent-message:${this.record.compactMessageId}`;
       const ownResume = item.callId === `paseo-agent-message:${this.record.resumeMessageId}`;
+      if (ownCompact) this.compactInputSeq = seq;
       if (!ownCompact && !ownResume) this.foreignInput = true;
       if (ownResume) {
         this.record.resumeUserSeq = seq;
@@ -130,7 +145,9 @@ export class Inbox {
     }
     if (this.record.resumeSentAt) return;
     if (!this.rule.actions.some(isCompactAction)) return;
-    if (item.type === "compaction" && item.trigger !== "auto" && item.status === "completed") this.compactEndedAt ??= Date.now();
+    if (item.type === "compaction" && item.status === "completed" && seq > this.compactAfterSeq &&
+        (item.trigger === "manual" || (item.trigger === undefined && this.compactInputSeq !== null &&
+          this.compactInputSeq > this.compactAfterSeq && seq > this.compactInputSeq))) this.compactEndedAt ??= Date.now();
     if (item.type === "error" || (item.type === "notification" && item.level === "error")) this.compactError = true;
     if (item.type === "assistant_message" && /^(?:\[Error\]\s*)?Failed to compact context:|^\[Error\]/i.test(item.text.trim())) this.compactError = true;
     this.changed();
@@ -142,13 +159,76 @@ export class Inbox {
   }
 }
 
+export function timelineScanner(session: Session, inbox: Inbox, signal: AbortSignal) {
+  const { epoch, baselineSeq } = inbox.record;
+  let cursor = baselineSeq;
+  return async () => {
+    for (let pages = 0; pages < 20; pages++) {
+      const page = await bounded(session.after(epoch, cursor), signal);
+      if (page.error || page.epoch !== epoch || page.reset || page.staleCursor || page.gap ||
+          (page.endCursor && (page.endCursor.epoch !== epoch || !Number.isSafeInteger(page.endCursor.seq)))) {
+        throw new Stop("uncertain", "时间线窗口已失效，未继续发送消息");
+      }
+      let next = cursor;
+      for (const entry of page.entries) {
+        if (!Number.isSafeInteger(entry.seqEnd)) throw new Stop("uncertain", "时间线缺少有效序号");
+        inbox.item(entry.item, entry.seqEnd, entry.turnId);
+        next = Math.max(next, entry.seqEnd);
+      }
+      next = Math.max(next, page.endCursor?.seq ?? cursor);
+      if (page.hasNewer && next <= cursor) break;
+      cursor = next;
+      if (!page.hasNewer) return;
+    }
+    throw new Stop("uncertain", "时间线变化过多，无法可靠核对恢复结果");
+  };
+}
+
+export async function executeCompact(session: Session, messageId: string, settings: RecoverySettings, signal: AbortSignal,
+  inbox: Inbox, pollMs: number, fence: () => Promise<PaseoAgent>, steps: {
+    prepare: () => Promise<void>;
+    submitting?: () => void;
+    accepted?: () => Promise<void>;
+    settling?: () => Promise<void>;
+  },
+) {
+  if (!await bounded(session.commands(), signal)) throw new Stop("paused", "当前会话未提供 compact 命令");
+  assertIdle(await fence());
+  await steps.prepare();
+  assertIdle(await fence());
+  inbox.guard();
+  if (signal.aborted) throw new Stop("paused", "自动压缩已取消");
+  inbox.beginCompact();
+  steps.submitting?.();
+  await bounded(session.send("/compact", messageId), signal);
+  await steps.accepted?.();
+  const deadline = Date.now() + settings.compactTimeoutMs;
+  let settling = false;
+  while (true) {
+    await fence();
+    const ended = inbox.compactEndedAt;
+    if (ended !== null) {
+      if (!settling) { settling = true; await steps.settling?.(); }
+      if (Date.now() - ended >= settings.settleWindowMs) {
+        assertIdle(await fence());
+        inbox.guard();
+        return;
+      }
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Stop("uncertain", "未在限定时间内确认压缩结束，已暂停自动续执行");
+    const untilSettled = ended === null ? remaining : Math.max(1, ended + settings.settleWindowMs - Date.now());
+    await inbox.waitForChange(Math.min(pollMs, remaining, untilSettled), signal);
+  }
+}
+
 export async function runRecovery(
   session: Session, store: Store, record: Journal, inbox: Inbox,
   rule: RecoveryRule, readSettings: () => Promise<RecoverySettings>, signal: AbortSignal,
   options: { pollMs?: number; tryAcquireCompact?: (limit: number) => (() => void) | undefined } = {},
 ) {
   const pollMs = options.pollMs ?? 500;
-  let cursor = record.baselineSeq;
+  const scan = timelineScanner(session, inbox, signal);
   let unsubscribe: (() => void) | undefined;
   const step = async (phase: Phase, reason = "") => {
     record.phase = phase; record.reason = reason; record.updatedAt = Date.now();
@@ -157,18 +237,6 @@ export async function runRecovery(
     void session.publish(record).catch(() => {});
   };
   const read = <T>(promise: Promise<T>) => bounded(promise, signal);
-  const scan = async () => {
-    for (let pages = 0; pages < 20; pages++) {
-      const page = await read(session.after(record.epoch, cursor));
-      if (page.error || page.epoch !== record.epoch || page.reset || page.staleCursor || page.gap) throw new Stop("uncertain", "时间线窗口已失效，未继续发送消息");
-      for (const entry of page.entries) inbox.item(entry.item, entry.seqEnd, entry.turnId);
-      const next = page.endCursor?.seq ?? cursor;
-      if (!page.hasNewer) { cursor = Math.max(cursor, next); return; }
-      if (next <= cursor) break;
-      cursor = next;
-    }
-    throw new Stop("uncertain", "时间线变化过多，无法可靠核对恢复结果");
-  };
   const checkSettings = async () => {
     if (signal.aborted) throw new Stop("paused", "自动恢复已取消");
     const settings = await readSettings();
@@ -218,6 +286,8 @@ export async function runRecovery(
     return () => {};
   };
   try {
+    const invalidChain = chainIssue("failed", rule.actions);
+    if (invalidChain) throw new Stop("paused", invalidChain);
     await step("checking");
     const observation = session.observe(event => inbox.live(event));
     unsubscribe = observation.close;
@@ -240,30 +310,20 @@ export async function runRecovery(
         record.resumeMessageId = "tlr-resume-" + record.incidentId + "-" + (stepRecord?.stepId ?? actionIndex);
       }
       if (needsCompact) {
-        if (!(await read(session.commands()))) throw new Stop("paused", "当前会话未提供 compact 命令");
         const releaseCompact = await acquireCompact();
         try {
-          assertIdle(await fence());
-          record.compactSentAt = Date.now();
-          await step("compact_dispatching");
-          inbox.guard();
-          await checkSettings();
-          inbox.guard();
-          await prepareSend(actionIndex, record.compactMessageId);
-          await read(session.send("/compact", record.compactMessageId));
-          if (stepRecord) stepRecord.submission = "accepted";
-          await step("compact_waiting");
-          const compactDeadline = Date.now() + settings.compactTimeoutMs;
-          while (true) {
-            await fence();
-            if (inbox.compactEndedAt !== null) {
-              if (record.phase !== "settling") await step("settling");
-              if (Date.now() - inbox.compactEndedAt >= settings.settleWindowMs) break;
-            }
-            if (Date.now() >= compactDeadline) throw new Stop("uncertain", "未在限定时间内确认压缩结束，已暂停自动续执行");
-            await inbox.waitForChange(pollMs, signal);
-          }
-          assertIdle(await fence());
+          await executeCompact(session, record.compactMessageId, settings, signal, inbox, pollMs, fence, {
+            prepare: async () => {
+              record.compactSentAt = Date.now();
+              await step("compact_dispatching");
+              await prepareSend(actionIndex, record.compactMessageId);
+            },
+            accepted: async () => {
+              if (stepRecord) stepRecord.submission = "accepted";
+              await step("compact_waiting");
+            },
+            settling: () => step("settling"),
+          });
         } finally { releaseCompact(); }
       }
       if (needsCompact) { if (record.steps) record.steps[actionIndex].state = "已完成"; continue; }
@@ -278,6 +338,11 @@ export async function runRecovery(
       await prepareSend(actionIndex, record.resumeMessageId);
       await read(session.send(continuation.prompt, record.resumeMessageId));
       if (stepRecord) stepRecord.submission = "accepted";
+      if (continuation.completion === "accepted") {
+        if (stepRecord) stepRecord.state = "SDK 已接收，未等待轮次结束";
+        await step("accepted", "已达到此步骤的接收条件，轮次结果尚未确认");
+        return;
+      }
       await step("resume_waiting");
       const resumeDeadline = Date.now() + settings.resumeObservationTimeoutMs;
       while (Date.now() < resumeDeadline) {
@@ -286,6 +351,8 @@ export async function runRecovery(
         if (record.resumeTurnId) {
           const outcome = inbox.outcomes.find(value => value.turnId === record.resumeTurnId)?.outcome;
           if (outcome) {
+            if (stepRecord) stepRecord.observation = { epoch: record.epoch, baselineSeq: record.baselineSeq,
+              inputSeq: record.resumeUserSeq ?? undefined, turnId: record.resumeTurnId, outcome: outcome.kind };
             if (outcome.kind === "completed") { completed = true; break; }
             if (record.steps) record.steps[actionIndex].state = outcome.kind === "failed" ? "失败" : "已取消";
             if (outcome.kind === "failed" && record.resumeUserSeq !== null) {
@@ -294,7 +361,7 @@ export async function runRecovery(
                 messageHash: hash(outcome.error.message), code: outcome.error.code,
               };
             }
-            if (outcome.kind === "failed" && matchesRuleError(rule, outcome.error, record.provider)) throw new Stop("tripped", "续执行仍命中此恢复规则，已停止自动循环");
+            if (outcome.kind === "failed" && matchesRuleError(rule, outcome.error, record.provider, failureFields({ ...agent, turnId: record.resumeTurnId, error: outcome.error }))) throw new Stop("tripped", "续执行仍命中此恢复规则，已停止自动循环");
             throw new Stop("paused", outcome.kind === "canceled" ? "续执行已被取消" : "续执行出现其他错误，未自动重试");
           }
         }

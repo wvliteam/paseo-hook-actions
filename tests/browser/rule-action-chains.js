@@ -11,6 +11,27 @@ async page => {
   const viewport = page.viewportSize();
   try {
     await button(page, "重置演示").click();
+    await page.evaluate(() => {
+      const key = "paseo-recovery-h5-preview-v1";
+      const settings = JSON.parse(localStorage.getItem(key));
+      settings.targets = [{ id: "alerts", kind: "webhook", url: "https://example.test/alerts" }];
+      localStorage.setItem(key, JSON.stringify(settings));
+      localStorage.setItem("paseo-action-templates-h5-preview-v1", JSON.stringify({ templates: [
+        { id: "instructions", name: "项目约定", action: { type: "instruction", text: "遵循项目约定" } },
+        { id: "region", name: "本地区域", action: { type: "env", key: "REGION", value: "local" } },
+        { id: "note", name: "记录失败", action: { type: "note", text: "请核查失败原因" } },
+        { id: "alerts", name: "通知团队", action: { type: "notify", target: "alerts", text: "请核对会话" } },
+      ] }));
+    });
+    await page.reload();
+    const step = async (index, name) => {
+      if (await button(dialog, /^执行动作:/).count() > index) {
+        await choose(dialog, "执行动作", name, index);
+      } else {
+        await button(dialog, "＋ 添加动作").click();
+        await button(dialog.getByTestId("rule-select-options"), name).click();
+      }
+    };
     await page.setViewportSize({ width: 1024, height: 850 });
     await add();
     await box(dialog, "规则 ID").fill("startup-combo");
@@ -18,14 +39,9 @@ async page => {
     await button(dialog, "工作区范围").click();
     await dialog.getByRole("checkbox", { name: "预览工作区" }).click();
     await button(dialog, "工作区范围").click();
-    await box(dialog, "启动说明").fill("遵循项目约定");
-    await button(dialog, "＋ 添加动作").click();
-    await choose(dialog, "操作类型", "设置启动环境变量", 1);
-    await box(dialog, "变量名").fill("REGION");
-    await box(dialog, "变量值").fill("local");
-    await button(dialog, "＋ 添加动作").click();
-    await choose(dialog, "操作类型", "设置启动环境变量", 2);
-    await box(dialog, "变量名").last().fill("REGION");
+    await step(0, "项目约定");
+    await step(1, "本地区域");
+    await step(2, "本地区域");
     await button(dialog, "添加规则").click();
     await dialog.getByRole("alert").filter({ hasText: "env.REGION" }).waitFor();
     await button(dialog, "删除").last().click();
@@ -36,34 +52,28 @@ async page => {
     await add();
     await box(dialog, "规则 ID").fill("error-alerts");
     await box(dialog, "目标值").fill("network");
-    await choose(dialog, "操作类型", "写入时间线备注");
-    await box(dialog, "备注文本").fill("网络失败");
-    await button(dialog, "＋ 添加动作").click();
-    await box(dialog, "通知正文").fill("请核对会话");
-    await button(dialog, "管理通知目标和 MCP 服务").click();
-    await button(dialog, "登记目标").click();
-    await box(dialog, "目标标识").fill("alerts");
-    await box(dialog, "HTTP 地址").fill("https://example.test/alerts");
-    await choose(dialog, "通知目标", "alerts");
+    await step(0, "记录失败");
+    await step(1, "通知团队");
+    if (await box(dialog, "通知正文").count() || await button(dialog, "管理通知目标和 MCP 服务").count()) throw new Error("规则步骤中仍能修改动作或目标");
     await button(dialog, "添加规则").click();
     await dialog.waitFor({state:"hidden"});
     await add();
     await box(dialog, "规则 ID").fill("uncertain-note");
     await choose(dialog, "Hook 时机", "uncertain · 插件派生");
-    await box(dialog, "备注文本").fill("恢复待确认");
+    await step(0, "记录失败");
     await button(dialog, "添加规则").click();
     await button(page, "保存更改").click();
     await button(page, "编辑规则列表").waitFor();
     await page.reload();
     const config = await page.evaluate(() => JSON.parse(localStorage.getItem("paseo-recovery-h5-preview-v1")));
     const startup = config.hookRules.find(r => r.id === "startup-combo");
-    if (startup.actions.map(a => a.type).join() !== "env,instruction" || startup.actions[0].key !== "REGION") throw new Error("启动动作保存顺序不正确");
+    if (startup.actions.map(a => a.shortcutId).join() !== "region,instructions") throw new Error("启动动作保存顺序不正确");
     if (new Set(startup.actions.map(a => a.stepId)).size !== 2) throw new Error("启动步骤身份不唯一");
     const feedback = config.rules.find(r => r.id === "error-alerts");
-    if (feedback.actions[0].type !== "note" || feedback.actions[1].target !== "alerts" ||
+    if (feedback.actions.map(a => a.shortcutId).join() !== "note,alerts" ||
       !config.hookRules.some(r => r.event === "uncertain")) throw new Error("反馈链或待确认规则丢失");
-    return [{ name: "组合启动配置、重名校验及步骤排序", status: "passed" },
-      { name: "移动端创建失败反馈链、登记目标和恢复待确认规则", status: "passed" }];
+    return [{ name: "绑定启动配置并调整步骤排序", status: "passed" },
+      { name: "移动端绑定失败反馈链和恢复待确认规则", status: "passed" }];
   } finally {
     if (viewport) await page.setViewportSize(viewport);
     await page.reload();

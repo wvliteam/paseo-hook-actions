@@ -1,8 +1,8 @@
 import { createContext, useContext, useRef, useState, type ReactNode } from "react";
-import type { z } from "zod";
-import { actionTemplates, templateLibrarySchema } from "../shared/action-templates";
+import { z } from "zod";
+import { actionTemplates, templateCatalog } from "../shared/action-templates";
 import type { SettingsState } from "@getpaseo/plugin/client";
-import { settingsSchema, type RecoverySettings } from "../shared/contracts";
+import { recoveryCatalog, settingsSchema, type RecoverySettings } from "../shared/contracts";
 import { DEFAULT_RECOVERY_RULES, initialConditions } from "../shared/rules";
 
 // This store is only bundled by preview/vite.config.ts. It never contacts Paseo.
@@ -57,6 +57,8 @@ function usePreviewDocument<S extends z.ZodType>(key: string, schema: S, default
       }
       const parsed = schema.safeParse(next);
       if (!parsed.success) { setSaveError(parsed.error.message); return false; }
+      const json = z.json().safeParse(parsed.data);
+      if (!json.success) { setSaveError(json.error.issues.map(issue => issue.message).join("\n")); return false; }
       commit(parsed.data);
       setSaved(true);
       return true;
@@ -68,13 +70,13 @@ function usePreviewDocument<S extends z.ZodType>(key: string, schema: S, default
 }
 
 type PreviewSettings = {
-  recovery: SettingsState<typeof settingsSchema>; library: SettingsState<typeof templateLibrarySchema>;
+  recovery: SettingsState<typeof recoveryCatalog.schema>; library: SettingsState<typeof templateCatalog.schema>;
   resetDemo(): void; saved: boolean;
 };
 const PreviewContext = createContext<PreviewSettings | null>(null);
 export function PreviewSettingsProvider({ children }: { children: ReactNode }) {
-  const recovery = usePreviewDocument(storageKey, settingsSchema, demoValues);
-  const library = usePreviewDocument("paseo-action-templates-h5-preview-v1", templateLibrarySchema, () => ({ templates: [] }));
+  const recovery = usePreviewDocument(storageKey, recoveryCatalog.schema, () => recoveryCatalog.schema.parse(demoValues()));
+  const library = usePreviewDocument("paseo-action-templates-h5-preview-v1", templateCatalog.schema, () => templateCatalog.schema.parse({}));
   return <PreviewContext.Provider value={{ recovery: recovery.state, library: library.state, saved: recovery.saved || library.saved,
     resetDemo() { recovery.resetDemo(); library.resetDemo(); } }}>{children}</PreviewContext.Provider>;
 }

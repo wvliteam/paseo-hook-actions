@@ -1,15 +1,17 @@
+import { snapshotContract } from "../shared/execution-contract";
+import { completionFor } from "../shared/action-bindings";
 import { HookRunner } from "./hook-runner";
+import { messageIds } from "./prompt-tracker";
 import { boundList, failureFields, renderActions, resolveFailure } from "../shared/hook-actions";
-import { DeliveryUncertain } from "./types";
-import { setTimeout as delay } from "node:timers/promises";
+import { runThresholdCompact } from "./compact";
 import { randomUUID } from "node:crypto";
 import type { PaseoApi } from "@getpaseo/client";
 import type { RecoverySettings, RecoveryStatus } from "../shared/contracts";
-import { isCompactAction, isFeedback, matchRecoveryRule, matchesRuleError, stepIdentity } from "../shared/rules";
+import { isCompactAction, isSessionUpdate, matchRecoveryRule, matchesRuleError, stepIdentity } from "../shared/rules";
 import { assertIdle, assertUsable, bounded, configHash, Inbox, inputTurnId, latestInput, runRecovery, stable, Stop, userSeq } from "./recovery";
 import { hash, Store, terminal, type Journal } from "./store";
 import { sessionFor } from "./paseo-session";
-import type { Session, TurnEvent } from "./types";
+import { DeliveryUncertain, type Session, type TurnEvent } from "./types";
 
 type Running = {
   abort: AbortController;
@@ -21,11 +23,12 @@ type Running = {
 export class Controller {
   private running = new Map<string, Running>();
   private compactCount = 0;
+  private thresholdInboxes = new Map<string, Inbox>();
   private stopped = false;
   private bootstrap: Promise<void> | undefined;
   readonly hooks: HookRunner;
   constructor(readonly store: Store, readonly settings: () => Promise<RecoverySettings>, readonly pollMs = 2000) {
-    this.hooks = new HookRunner(store, settings, agent => this.busy(agent));
+    this.hooks = new HookRunner(store, settings, agent => this.busy(agent), this.compactOwned.bind(this));
   }
 
   private tryAcquireCompact(limit: number): (() => void) | undefined {
@@ -38,45 +41,81 @@ export class Controller {
   }
 
   async compact(session: Session, messageId: string, signal: AbortSignal, eligible: () => Promise<boolean>) {
+    const releaseWorkflow = await this.store.claimWorkflow(session.id, "compact");
+    try { return await this.compactOwned(session, messageId, signal, eligible); }
+    finally { await releaseWorkflow(); }
+  }
+
+  private async compactOwned(session: Session, messageId: string, signal: AbortSignal, eligible: () => Promise<boolean>) {
     const settings = await this.settings();
-    const release = this.tryAcquireCompact(settings.maxConcurrentCompactions);
-    if (!release) throw new Error("压缩并发数已达上限");
+    let releaseCapacity: (() => void) | undefined;
+    let clearOnExit = false;
     try {
-      const snapshot = await session.snapshot();
-      assertUsable(snapshot, settings); assertIdle(snapshot);
-      if (this.busy(session.id) || !await session.commands()) throw new Error("会话忙碌或不支持压缩");
-      const baseline = await session.page();
-      if (baseline.error || baseline.reset || baseline.gap || baseline.staleCursor || baseline.hasNewer) throw new Error("无法核对压缩前的时间线");
-      if (!await eligible() || signal.aborted || this.busy(session.id)) throw new Error("压缩条件已发生变化");
-      assertIdle(await session.snapshot());
-      await this.store.rememberRecoveryMessage(session.id, messageId);
-      try {
-        await bounded(session.send("/compact", messageId), signal);
-        const until = Date.now() + settings.compactTimeoutMs;
-        let cursor = baseline.window.maxSeq;
-        while (Date.now() < until) {
-          const page = await bounded(session.after(baseline.epoch, cursor), signal);
-          if (page.error || page.reset || page.gap || page.staleCursor || page.epoch !== baseline.epoch) break;
-          if (page.entries.some(e => e.item.type === "user_message" && e.item.clientMessageId !== messageId && e.item.messageId !== messageId)) break;
-          if (page.entries.some(e => e.item.type === "compaction" && e.item.status === "completed")) return;
-          cursor = page.endCursor?.seq ?? cursor;
-          if (!page.hasNewer) await delay(this.pollMs, undefined, { signal });
-        }
-        throw new Error("压缩完成状态不可核对");
-      } catch {
-        throw new DeliveryUncertain("压缩已提交，结果待确认");
-      }
-    } finally { release(); }
+      releaseCapacity = this.tryAcquireCompact(settings.maxConcurrentCompactions);
+      if (!releaseCapacity) throw new Error("压缩并发数已达上限");
+      await runThresholdCompact(session, messageId, settings, signal, this.pollMs, async () => {
+        if (!await eligible()) throw new Error("压缩条件已发生变化");
+        const baseline = this.thresholdInboxes.get(session.id)!.record;
+        await this.store.rememberRecoveryMessage(session.id, messageId);
+        await this.store.writeThreshold(session.id, { messageId, epoch: baseline.epoch, baselineSeq: baseline.baselineSeq, startedAt: Date.now() });
+        clearOnExit = true;
+      }, inbox => this.thresholdInboxes.set(session.id, inbox));
+    } catch (error) {
+      // An ambiguous SDK submission keeps ownership after the in-process worker exits.
+      if (error instanceof DeliveryUncertain) clearOnExit = false;
+      throw error;
+    } finally {
+      this.thresholdInboxes.delete(session.id);
+      releaseCapacity?.();
+      if (clearOnExit) await this.store.clearThreshold(session.id);
+    }
+  }
+
+  async thresholdStatus(agentId: string): Promise<RecoveryStatus | null> {
+    const record = await this.store.thresholdSubmission(agentId);
+    if (!record || this.thresholdInboxes.has(agentId)) return null;
+    return { agentId, incidentId: record.messageId, updatedAt: record.startedAt, phase: "uncertain", reason: "阈值压缩结果待确认，请核对原会话" };
+  }
+
+  async releaseThreshold(session: Session, expectedId: string): Promise<boolean> {
+    const previous = await this.store.thresholdSubmission(session.id);
+    if (!previous || previous.messageId !== expectedId) return false;
+    const release = await this.store.claimWorkflow(session.id, "inspectThreshold");
+    try {
+      const record = await this.store.thresholdSubmission(session.id);
+      if (!record || record.messageId !== expectedId) return false;
+      const signal = new AbortController().signal;
+      let page = await bounded(session.after(record.epoch, record.baselineSeq), signal);
+      if (page.hasNewer) page = await bounded(session.page(), signal);
+      if (page.error || page.reset || page.gap || page.staleCursor || page.hasNewer || page.epoch !== record.epoch) throw new Error("时间线不完整，仍无法核对阈值压缩");
+      const entries = page.entries.filter(e => e.seqEnd > record.baselineSeq);
+      const ownInput = entries.find(e => messageIds(e).includes(expectedId));
+      const afterOwn = ownInput ? entries.filter(e => e.seqEnd > ownInput.seqEnd) : [];
+      const nextInput = afterOwn.find(e => latestInput([e]));
+      const manualEnd = afterOwn.some(e => (!nextInput || e.seqEnd < nextInput.seqStart) &&
+        e.item.type === "compaction" && e.item.trigger !== "auto" && e.item.status === "completed");
+      const latest = latestInput(entries);
+      // A later verified user turn is also a superseding boundary. Never treat an
+      // idle snapshot, a bare automatic compaction, or an unrelated callback as proof.
+      const laterUser = latest?.item.type === "user_message" && !!latest.turnId &&
+        entries.some(e => e.seqEnd > latest.seqEnd && e.turnId === latest.turnId && (e.item.type === "assistant_message" || e.item.type === "error")) &&
+        await this.store.isUserInput(session.id, messageIds(latest), latest.turnId);
+      if (!manualEnd && !laterUser) throw new Error("尚未找到对应压缩的结束证据，或此后已核实的用户轮次");
+      assertIdle(await bounded(session.snapshot(), signal));
+      await this.store.clearThreshold(session.id);
+      return true;
+    } finally { await release(); }
   }
 
   connect(paseo: PaseoApi, session = (id: string) => sessionFor(paseo, id)) {
-    this.bootstrap ??= this.reconcile(session).catch(error => {
+    this.bootstrap ??= this.reconcile(session, paseo.agents).catch(error => {
       this.bootstrap = undefined;
       throw error;
     });
     return this.bootstrap;
   }
-  private async reconcile(session: (id: string) => Session) {
+  private async reconcile(session: (id: string) => Session, agents: PaseoApi["agents"]) {
+    await this.hooks.prompts.restore(session, agents);
     for (const record of await this.store.list()) {
       if (terminal.has(record.phase)) continue;
       const release = await this.store.acquire(record.agentId);
@@ -89,9 +128,12 @@ export class Controller {
       } finally { await release(); }
     }
   }
-  busy(agentId: string) { return this.running.has(agentId); }
+  busy(agentId: string) {
+    const worker = this.running.get(agentId);
+    return (!!worker && !worker.feedback) || this.thresholdInboxes.has(agentId);
+  }
   observeTurn(event: TurnEvent) {
-    const inbox = this.running.get(event.agent.id)?.inbox;
+    const inbox = this.running.get(event.agent.id)?.inbox ?? this.thresholdInboxes.get(event.agent.id);
     inbox?.turn(event);
     return !!inbox;
   }
@@ -124,6 +166,7 @@ export class Controller {
     const signal = worker.abort.signal;
     const read = <T>(promise: Promise<T>) => bounded(promise, signal);
     const release = await this.store.acquire(session.id);
+    let releaseWorkflow: (() => Promise<void>) | undefined;
     try {
       const settings = await this.settings();
       const agent = await read(session.snapshot());
@@ -136,27 +179,28 @@ export class Controller {
         // complete structured [System Error] envelope in the agent snapshot.
         errorCandidates.push({ message: agent.lastError });
       }
-      const select = (current: RecoverySettings) => matchRecoveryRule(current.rules, agent.provider, errorCandidates, event.agent.workspaceId);
+      const facts = failureFields({ ...event.agent, turnId: event.turnId,
+        error: { ...event.outcome.error, message: errorCandidates.at(-1)!.message } });
+      const select = (current: RecoverySettings) => matchRecoveryRule(current.rules, agent.provider, errorCandidates, event.agent.workspaceId, facts);
       const matchedRule = select(settings);
       if (!matchedRule || (agent.workspaceId ?? null) !== event.agent.workspaceId) return;
       const rule = structuredClone(resolveFailure(matchedRule, settings.actionLists));
-      const feedback = rule.actions.every(isFeedback);
+      const feedback = rule.actions.every(isSessionUpdate);
       worker.feedback = feedback;
       const old = await this.store.read(session.id);
       const finishFeedback = async (key: string) => {
         if ((!manual && old?.processed.includes(key)) || await this.hooks.hasFailureFeedback(session.id, key)) return true;
         if (!feedback) return false;
-        const facts = failureFields({ provider: agent.provider, workspaceId: agent.workspaceId, title: agent.title,
-          error: { ...errorCandidates[0], message: errorCandidates.at(-1)!.message } });
-        await this.hooks.failed(session.id, key, event.turnId, matchedRule, settings, facts, select, (id, text) => session.appendNote(id, text));
+        if (signal.aborted) return true;
+        await this.hooks.failed(session.id, key, event.turnId, matchedRule, settings, facts, select, (id, text) => session.appendNote(id, text), signal, session);
         return true;
       };
       const turnKey = event.turnId ? hash(session.id + ":" + event.turnId) : undefined;
       if (turnKey && await finishFeedback(turnKey)) return;
       if (!feedback) {
         assertIdle(agent);
-        if (!agent.lastError || !(matchesRuleError(rule, { message: agent.lastError }, agent.provider) ||
-          (event.outcome.error.message === agent.lastError && matchesRuleError(rule, event.outcome.error, agent.provider)))) return;
+        if (!agent.lastError || !(matchesRuleError(rule, { message: agent.lastError }, agent.provider, facts) ||
+          (event.outcome.error.message === agent.lastError && matchesRuleError(rule, event.outcome.error, agent.provider, facts)))) return;
       }
       const page = await read(session.page());
       if (page.error || page.reset || page.gap || page.staleCursor) throw new Stop("paused", "无法定位失败时间线");
@@ -165,9 +209,9 @@ export class Controller {
       const input = latestInput(page.entries);
       if (event.turnId && inputTurnId(input, old) !== event.turnId) return;
       const errors = page.entries.filter(entry => {
-        if (entry.item.type === "error") return matchesRuleError(rule, { message: entry.item.message }, agent.provider);
+        if (entry.item.type === "error") return matchesRuleError(rule, { message: entry.item.message }, agent.provider, facts);
         if (entry.item.type === "assistant_message" && entry.item.text.startsWith("[System Error]")) {
-          return matchesRuleError(rule, { message: entry.item.text }, agent.provider);
+          return matchesRuleError(rule, { message: entry.item.text }, agent.provider, facts);
         }
         return false;
       });
@@ -183,6 +227,7 @@ export class Controller {
       if (!manual && old && (old.processed.includes(key) || old.phase === "tripped" ||
         (!terminal.has(old.phase) && old.phase !== "uncertain") ||
         (old.phase === "uncertain" && !supersedesUncertain))) return;
+      releaseWorkflow = await this.store.claimWorkflow(session.id, "recovery");
       const attempts = (old?.attempts ?? []).filter(at => Date.now() - at < 3600000);
       if (attempts.length >= settings.maxRecoveriesPerHourPerAgent) {
         if (old) { old.phase = "tripped"; old.reason = "已达到每小时恢复次数限制"; old.updatedAt = Date.now(); await this.store.write(old); await session.publish(old); }
@@ -192,8 +237,7 @@ export class Controller {
       const configuredRule = { ...rule, actions: rule.actions };
       let preflightError: string | undefined;
       try {
-        const error = { ...event.outcome.error, message: errorCandidates.at(-1)!.message };
-        rule.actions = renderActions(rule.actions, failureFields({ provider: agent.provider, workspaceId: agent.workspaceId, title: agent.title, error }));
+        rule.actions = renderActions(rule.actions, facts);
       } catch (e) { preflightError = (e as Error).message; }
       const incidentId = manual ? `${key}-${randomUUID()}` : key;
       const record: Journal = {
@@ -201,8 +245,9 @@ export class Controller {
         failedTurnId: event.turnId, epoch: page.epoch, baselineSeq: page.window.maxSeq,
         userSeq: lastUser, configHash: configHash(agent),
         compactMessageId: `tlr-compact-${incidentId}`, resumeMessageId: `tlr-resume-${incidentId}`,
+        contract: snapshotContract("failed", agent.id, event.turnId ?? key, matchedRule, configuredRule.actions, agent),
         rule: configuredRule, ruleConfigHash: hash(stable([matchedRule, list])), actionListId: list?.id, revision: list?.revision,
-        steps: rule.actions.map((action, i) => ({ stepId: stepIdentity(action, i), type: action.type, state: "未提交" })),
+        steps: rule.actions.map((action, i) => ({ stepId: stepIdentity(action, i), type: action.type, completion: completionFor(action), state: "未提交" })),
         lastFailure: event.turnId && input ? {
           turnId: event.turnId, inputSeq: input.seqEnd,
           messageHash: hash(event.outcome.error.message), code: event.outcome.error.code,
@@ -221,12 +266,33 @@ export class Controller {
       await runRecovery(session, this.store, record, worker.inbox, rule, this.settings, signal, {
         pollMs: this.pollMs, tryAcquireCompact: limit => this.tryAcquireCompact(limit),
       });
-    } finally { await release(); }
+    } finally {
+      try { await releaseWorkflow?.(); } finally { await release(); }
+    }
   }
-  async inspect(agentId: string): Promise<RecoveryStatus> {
+  async inspect(agentId: string, session?: Session): Promise<RecoveryStatus> {
+    const hookActive = this.hooks.hasAgentWork(agentId) || this.running.get(agentId)?.feedback;
+    const active = hookActive ? { hookActive: true } : {};
+    const prompt = session && !hookActive
+      ? await this.hooks.prompts.inspect(session) : await this.hooks.prompts.pending(agentId);
+    if (prompt && (prompt.state === "pending" || prompt.state === "uncertain")) return {
+      ...active, agentId, incidentId: prompt.id, updatedAt: prompt.updatedAt, reason: prompt.reason,
+      phase: prompt.state === "pending" ? "resume_waiting" : "uncertain",
+      ...(prompt.state === "uncertain" && { workflowId: prompt.id }),
+    };
+    const threshold = await this.thresholdStatus(agentId);
+    if (threshold) return { ...threshold, ...active, workflowId: threshold.incidentId };
     const record = await this.store.read(agentId);
-    if (!record) return { agentId, incidentId: "", phase: "idle", updatedAt: Date.now(), reason: "尚无轮次上限恢复记录" };
-    return record;
+    const status: RecoveryStatus = record ?? { agentId, incidentId: "", phase: "idle", updatedAt: Date.now(), reason: "尚无轮次上限恢复记录" };
+    return { ...status, ...active };
+  }
+  async releaseWorkflow(session: Session, executionId: string): Promise<RecoveryStatus> {
+    const row = await this.hooks.prompts.inspect(session, { release: executionId });
+    if (row?.state !== "settled" && !await this.releaseThreshold(session, executionId)) {
+      throw new Error("所选执行已变更，请重新检查状态");
+    }
+    return { agentId: session.id, incidentId: executionId, phase: "paused", updatedAt: Date.now(),
+      reason: row?.reason ?? "已人工核对并解除压缩占用，原命令未重发" };
   }
   async retry(session: Session): Promise<RecoveryStatus> {
     if (this.running.has(session.id)) return this.inspect(session.id);
@@ -248,18 +314,32 @@ export class Controller {
         turnId = evidence.turnId;
       }
     }
-    const rule = matchRecoveryRule(settings.rules, agent.provider, error, agent.workspaceId);
-    if (!rule || resolveFailure(rule, settings.actionLists).actions.every(isFeedback)) throw new Error("当前错误没有匹配可手动重试的恢复动作");
+    const facts = failureFields({ ...agent, turnId, error });
+    const rule = matchRecoveryRule(settings.rules, agent.provider, error, agent.workspaceId, facts);
+    if (!rule || resolveFailure(rule, settings.actionLists).actions.every(isSessionUpdate)) throw new Error("当前错误没有匹配可手动重试的恢复动作");
+    if (old?.phase === "accepted") {
+      const page = await bounded(session.after(old.epoch, old.baselineSeq), abort.signal);
+      const input = latestInput(page.entries);
+      const laterFailure = input?.turnId && input.seqEnd > old.baselineSeq && page.entries.some(e =>
+        e.turnId === input.turnId && e.seqEnd > input.seqEnd && e.item.type === "error" &&
+        matchesRuleError(rule, { message: e.item.message }, agent.provider, facts));
+      if (page.error || page.reset || page.gap || page.staleCursor || page.hasNewer || page.epoch !== old.epoch || !laterFailure) {
+        throw new Error("上次续执行提示已接收，请先核对其后的失败轮次");
+      }
+      turnId = input.turnId ?? null;
+    }
     if (old?.phase === "uncertain") {
       const page = await bounded(session.after(old.epoch, old.baselineSeq), abort.signal);
-      if (page.error || page.epoch !== old.epoch || page.gap || page.staleCursor || page.hasNewer) throw new Error("仍无法确认上次操作结果，请先检查原会话");
+      if (page.error || page.reset || page.epoch !== old.epoch || page.gap || page.staleCursor || page.hasNewer) throw new Error("仍无法确认上次操作结果，请先检查原会话");
       const previousRule = old.rule ?? resolveFailure(rule, settings.actionLists);
       const requiresCompact = previousRule.actions.some(isCompactAction);
       const confirmed = old.resumeSentAt
-        ? page.entries.some(e => e.seqEnd > (old.resumeUserSeq ?? Infinity) && e.item.type === "error" && matchesRuleError(previousRule, { message: e.item.message }, agent.provider))
-        : requiresCompact && page.entries.some(e => e.item.type === "compaction" && e.item.status === "completed");
+        ? page.entries.some(e => e.seqEnd > (old.resumeUserSeq ?? Infinity) && e.item.type === "error" && matchesRuleError(previousRule, { message: e.item.message }, agent.provider, facts))
+        : requiresCompact && page.entries.some(e => e.item.type === "compaction" && e.item.trigger === "manual" && e.item.status === "completed");
       if (!confirmed) throw new Error("上次命令是否结束尚不确定，不能重复提交");
     }
+    const releaseWorkflow = await this.store.claimWorkflow(session.id, "recovery");
+    await releaseWorkflow();
     const event: TurnEvent = { agent: {
       id: agent.id, workspaceId: agent.workspaceId ?? null, parentAgentId: null,
       provider: agent.provider, cwd: agent.cwd, title: agent.title, background: agent.background ?? false, metadata: agent.metadata ?? {},
@@ -267,19 +347,24 @@ export class Controller {
     this.start(event, session, true);
     return { agentId: session.id, incidentId: old?.incidentId ?? "", phase: "checking", updatedAt: Date.now(), reason: "已登记手动恢复请求" };
   }
-  async cancel(agentId: string, session?: Session): Promise<RecoveryStatus> {
-    const worker = this.running.get(agentId);
-    if (worker) { worker.abort.abort(); await worker.done; }
+  stopAgent(agentId: string) {
+    this.hooks.cancelAgent(agentId);
+    this.running.get(agentId)?.abort.abort();
+  }
+  async cancel(agentId: string, session?: Session, ready?: Promise<void>): Promise<RecoveryStatus> {
+    this.stopAgent(agentId);
+    await Promise.all([this.running.get(agentId)?.done, ready]);
     const record = await this.store.read(agentId);
-    if (record && !["recovered", "tripped", "uncertain"].includes(record.phase)) {
+    if (record && !["recovered", "accepted", "tripped", "uncertain"].includes(record.phase)) {
       record.phase = record.compactSentAt || record.resumeSentAt ? "uncertain" : "paused";
       record.reason = "已取消自动续执行；已提交的操作可能继续运行"; record.updatedAt = Date.now();
       await this.store.write(record);
       if (session) await session.publish(record);
     }
+    if (session) await this.hooks.prompts.inspect(session, "cancel");
     return this.inspect(agentId);
   }
-  disable() { for (const worker of this.running.values()) worker.abort.abort(); }
+  disable() { this.hooks.cancelAll(); for (const worker of this.running.values()) worker.abort.abort(); }
   async dispose() {
     this.stopped = true;
     this.disable();

@@ -748,3 +748,21 @@ test("success notifications require affirmative user input and consume no model 
   assert.equal(await store.read(session.id), null);
   assert.ok((await hooks.history(session.id)).some(r => r.state === "skipped" && r.steps[0].state === "备注已写入"));
 });
+
+test("a failure rule with a final accepted prompt records SDK receipt without declaring recovery", async t => {
+  const { session, settings, store, controller } = await setup(t);
+  settings.rules = [{ ...settings.rules[0], conditions: [[{ field: "error.code", op: "equal", value: LIMIT_CODE }]],
+    actions: [{ type: "prompt", prompt: "Follow up once.", completion: "accepted" }] }];
+  session.mode = "resume-unknown";
+  controller.turn(session.event(), session);
+  await controller.waitIdle();
+  assert.equal((await store.read(session.id))?.phase, "accepted");
+  const [run] = await controller.hooks.history(session.id);
+  assert.equal(run.steps[0].submission, "accepted");
+  assert.equal(run.steps[0].completion, "accepted");
+  assert.equal(run.steps[0].observation?.outcome, undefined);
+  await assert.rejects(controller.retry(session), /已接收/);
+  controller.turn(session.event(), session);
+  await controller.waitIdle();
+  assert.equal(session.sent.length, 1);
+});

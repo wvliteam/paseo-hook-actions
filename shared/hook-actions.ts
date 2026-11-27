@@ -1,44 +1,70 @@
+import { shortcutIdSchema } from "./shortcut-id";
+import { completionSchema, contractSnapshotSchema } from "./execution-contract";
+import { definitionVersion } from "./catalog-version";
 import { z } from "zod";
-import { configId as id, isFeedback, stepIdSchema, validateStepIds, recoveryActionSchemaFor, errorCodes, recoveryRuleSchema, type RecoveryRule, type RuleSample } from "./rules";
+import { authoredParameterIssue, parameterBindings, parameterType, resolveValueSpec, templateSpec, valueSpecIssue } from "./value-spec";
+import { metadataFieldIssue, renderMetadataPatch } from "./metadata";
+import { chainIssue, needsWorkspace } from "./action-bindings";
+import { configId as id, stepIdSchema, validateStepIds, recoveryActionSchemaFor, recoveryRuleSchema, type RecoveryRule, type RuleSample } from "./rules";
 
-import { isStartup, eventActions, fieldKeys, fields as fieldCatalog, hookEvents, operators, isPresence, permissionBinding, readField, predicate, testPredicate, thresholdField, type Facts, type HookEvent, type ActionKind } from "./event-catalog";
+import { eventActions, agentFieldKeys, projectFields, fieldKeys, hookEvents, conditionValueIssue, permissionBinding, storedPredicate, canonicalPredicate, testPredicate, thresholdField, type Facts, type HookEvent, type ActionKind } from "./event-catalog";
 
 export const targetSchema = z.object({ id, kind: z.enum(["webhook", "mcp"]), url: z.url({ protocol: /^https?$/ }) });
 export type Target = z.infer<typeof targetSchema>;
 export function hookActionSchemaFor(mode: "rule" | "template") {
-  const textOptions = { text: z.string().trim().min(mode === "rule" ? 1 : 0).max(4000), substitute: z.boolean().optional() };
+  const textOptions = { params: parameterBindings, text: z.string().trim().max(4000).default(""), substitute: z.boolean().optional() };
   const target = mode === "rule" ? id : id.or(z.literal(""));
   const envKey = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
   return z.union([recoveryActionSchemaFor(mode),
-    z.object({ stepId: stepIdSchema, type: z.literal("instruction"), ...textOptions }),
-    z.object({ stepId: stepIdSchema, type: z.literal("env"), key: mode === "rule" ? envKey : envKey.or(z.literal("")), value: z.string().max(4000) }),
-    z.object({ stepId: stepIdSchema, type: z.literal("mcp"), target }),
-    z.object({ stepId: stepIdSchema, type: z.literal("tool"), name: z.literal("session_context") }),
-    z.object({ stepId: stepIdSchema, type: z.literal("permission"), decision: z.enum(["allow", "deny", "option"]), option: z.string().max(256).optional(), reason: z.string().max(1000).optional() }),
-  ]);
+    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, type: z.literal("instruction"), ...textOptions }),
+    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: parameterBindings, type: z.literal("env"), key: mode === "rule" ? envKey : envKey.or(z.literal("")), value: z.string().max(4000).default("") }),
+    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: z.never().optional(), type: z.literal("mcp"), target }),
+    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: z.never().optional(), type: z.literal("tool"), name: z.literal("session_context") }),
+    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: parameterBindings, type: z.literal("permission"), decision: z.enum(["allow", "deny", "option"]), option: z.string().max(256).optional(), reason: z.string().max(1000).optional(), optionDenyReason: z.string().max(1000).optional() }),
+  ]).superRefine((action, ctx) => {
+    const issue = authoredParameterIssue(action, mode);
+    if (issue) ctx.addIssue({ code: "custom", message: issue });
+  });
 }
 export const hookActionSchema = hookActionSchemaFor("rule");
 export type HookAction = z.infer<typeof hookActionSchema>;
 export const actionListSchema = z.object({
+  definitionVersion,
   id, name: z.string().trim().min(1).max(128), revision: z.number().int().positive(),
   actions: z.array(hookActionSchema).min(1).max(8),
 }).superRefine((list, ctx) => validateStepIds(list.actions, ctx));
 export const hookRuleSchema = z.object({
-  id, enabled: z.boolean().default(false), event: z.enum(hookEvents), tests: z.array(z.array(predicate).min(1).max(16)).max(32).optional(),
+  definitionVersion,
+  id, enabled: z.boolean().default(false), event: z.enum(hookEvents), tests: z.array(z.array(storedPredicate).min(1).max(16)).max(32).optional(),
   providers: z.array(z.string().min(1)).min(1),
   workspaceIds: z.array(z.string().min(1)).min(1).optional(),
   actions: z.array(hookActionSchema).max(8).default([]), actionListId: id.optional(),
+}).transform((rule, ctx) => {
+  if (!rule.tests) return rule;
+  const tests = rule.tests.map((group, i) => group.map((test, j) => {
+    const normalized = canonicalPredicate(test);
+    if (rule.definitionVersion !== undefined && normalized.value !== test.value) {
+      ctx.addIssue({ code: "custom", path: ["tests", i, j, "value"], message: "比较值必须使用字段对应的数值或布尔类型" });
+    }
+    return normalized;
+  }));
+  return { ...rule, tests };
 });
 export type HookRule = z.infer<typeof hookRuleSchema>;
 export type ActionList = z.infer<typeof actionListSchema>;
 export type HookConfig = { rules: RecoveryRule[]; hookRules: HookRule[]; actionLists: ActionList[]; targets?: Target[] };
 export type EventFields = Facts;
-export function eventFields(agent: { id?: string; agentId?: string; provider: string; title?: string | null; workspaceId?: string | null }): EventFields {
-  return { "agent.id": agent.id ?? agent.agentId, provider: agent.provider, "agent.title": agent.title, "workspace.id": agent.workspaceId };
+type AgentFields = { id?: string; agentId?: string; provider: string; title?: string | null; workspaceId?: string | null;
+  parentAgentId?: string | null; cwd?: string; background?: boolean; metadata?: Readonly<Record<string, unknown>> };
+export function eventFields(agent: AgentFields): EventFields {
+  const facts = projectFields({ agent }, agentFieldKeys);
+  if (facts["agent.id"] === undefined && agent.agentId !== undefined) facts["agent.id"] = agent.agentId;
+  return facts;
 }
-export function failureFields(sample: RuleSample): EventFields {
-  return { ...eventFields(sample),
-    "error.code": sample.error.code ?? [...errorCodes(sample.error)][0], "error.message": sample.error.message };
+export function failureFields(sample: RuleSample & AgentFields & { turnId?: string | null }): EventFields {
+  const turn = projectFields({ turnId: sample.turnId, outcome: { kind: "failed", error: sample.error } },
+    ["turn.id", "outcome.kind", "outcome.error.code", "error.code", "error.message"]);
+  return { ...eventFields(sample), ...turn };
 }
 
 function textOf(action: HookAction) {
@@ -47,34 +73,45 @@ function textOf(action: HookAction) {
   return "";
 }
 
-function unsupportedField(action: HookAction, event: HookEvent | "failed") {
-  if (!("substitute" in action && action.substitute)) return;
-  const allowed = fieldKeys(event);
-  for (const match of textOf(action).matchAll(/\{\{([^{}]*)\}\}/g)) {
-    if (!allowed.includes(match[1])) return match[1];
+export function actionParameterIssue(action: HookAction, event: HookEvent | "failed"): string | undefined {
+  if (action.type === "metadata.set") return metadataFieldIssue(action.patch, event);
+  for (const [key, spec] of Object.entries(action.params ?? {})) {
+    const type = parameterType(action.type, key);
+    if (!type) return "不支持绑定参数 " + key;
+    const issue = valueSpecIssue(spec, event, type);
+    if (issue) return key + " · " + issue;
   }
+  if ("substitute" in action && action.substitute) return valueSpecIssue(templateSpec(textOf(action)), event, "string");
 }
 
 export function supportsAction(event: HookEvent | "failed", action: HookAction) {
   const allowed: readonly string[] = eventActions[event];
-  return allowed.includes(action.type === "compact" ? "command" : action.type) && unsupportedField(action, event) === undefined;
+  return allowed.includes(action.type === "compact" ? "command" : action.type) && !actionParameterIssue(action, event);
 }
 
 export function renderActions<T extends HookAction>(actions: T[], fields: EventFields, event: HookEvent | "failed" = "failed"): T[] {
   return actions.map((action, index) => {
-    if (!("substitute" in action && action.substitute)) return action;
-    const result = textOf(action).replace(/\{\{([^{}]*)\}\}/g, (_, field: string) => {
-      const result = readField(event, field, fields);
-      if (result.status === "invalid" || result.status === "unavailable") {
-        throw new Error(`步骤 ${index + 1} 字段 ${field} ${result.status === "invalid" ? "值无效" : "不可用"}`);
+    try {
+      if (action.type === "metadata.set") return { ...action, patch: renderMetadataPatch(action.patch, event, fields) };
+      const { params, ...resolved } = action;
+      if (params) {
+        for (const [key, spec] of Object.entries(params)) {
+          const expected = parameterType(action.type, key);
+          if (!expected) throw new Error("不支持绑定参数 " + key);
+          (resolved as Record<string, unknown>)[key] = resolveValueSpec(spec, event, fields, expected);
+        }
       }
-      if (result.status !== "value" || result.value === null) throw new Error(`步骤 ${index + 1} 缺少字段 ${field}`);
-      return String(result.value);
-    });
-    const rendered = "prompt" in action ? { ...action, prompt: result } : { ...action, text: result };
-    const checked = hookActionSchema.safeParse(rendered);
-    if (!checked.success) throw new Error(`步骤 ${index + 1} 替换后的文本无效`);
-    return checked.data as T;
+      if ("substitute" in action && action.substitute) {
+        const key = "prompt" in action ? "prompt" : "text";
+        (resolved as Record<string, unknown>)[key] = resolveValueSpec(templateSpec(textOf(action)), event, fields, "string");
+        delete (resolved as { substitute?: boolean }).substitute;
+      }
+      const checked = hookActionSchema.safeParse(resolved);
+      if (!checked.success) throw new Error("解析后的参数或替换后的文本无效：" + checked.error.issues[0].message);
+      return checked.data as T;
+    } catch (error) {
+      throw new Error(`步骤 ${index + 1} ${(error as Error).message}`);
+    }
   });
 }
 
@@ -99,12 +136,31 @@ export function hookSkipReason(rule: HookRule, event: HookRule["event"], provide
   if (!rule.providers.includes("*") && !rule.providers.includes(provider)) return "Provider 不匹配";
   if (rule.workspaceIds && !rule.workspaceIds.includes(workspace ?? "")) return "工作区不匹配";
   const values = { ...facts, provider, "workspace.id": workspace };
-  if (event === "permission" && hookActions(rule, lists)[0]?.type === "permission" &&
+  if (event === "permission" && hookActions(rule, lists).some(a => a.type === "permission") &&
       !testPredicate(permissionBinding.condition, values, event)) return permissionBinding.description;
   if (rule.tests?.length && !rule.tests.some(group => group.every(test => testPredicate(test, values, event)))) return "条件未命中";
 }
 export function hookMatches(rule: HookRule, event: HookRule["event"], provider: string, workspace?: string | null, facts: Facts = {}, lists: ActionList[] = []) {
   return !hookSkipReason(rule, event, provider, workspace, facts, lists);
+}
+
+export function actionChainIssue(event: HookEvent | "failed", actions: HookAction[], workspaces: string[] | undefined,
+  targets: Target[], resolved = false): string | undefined {
+  const issue = chainIssue(event, actions);
+  if (issue) return issue;
+  const startupKeys = new Set<string>();
+  for (const action of actions) {
+    const key = action.type === "env" ? "env." + action.key : action.type === "mcp" ? "mcp." + action.target : undefined;
+    if (key && startupKeys.has(key)) return "启动配置键重复：" + key;
+    if (key) startupKeys.add(key);
+    if (needsWorkspace(event, action) && !workspaces?.length) return "请指定适用工作区";
+    // Persisted named steps can outlive their old target. Check the live definition during resolution.
+    if ((resolved || !action.shortcutId) && (action.type === "notify" || action.type === "mcp") &&
+        !targets.some(t => t.id === action.target && t.kind === (action.type === "notify" ? "webhook" : "mcp"))) return "请选择已登记的目标";
+    if (action.type === "permission" && action.decision === "option" && !action.option?.trim()) return "请填写请求选项 ID";
+    const parameter = actionParameterIssue(action, event);
+    if (parameter) return parameter;
+  }
 }
 
 export function validateBindings(config: HookConfig, ctx: z.RefinementCtx) {
@@ -125,14 +181,8 @@ export function validateBindings(config: HookConfig, ctx: z.RefinementCtx) {
         const actions = "event" in rule ? hookActions(rule, config.actionLists) : resolveFailure(rule, config.actionLists).actions;
         validateStepIds(actions, ctx);
         if (!actions.length) throw new Error("至少需要一个动作");
-        if (event !== "failed" && actions.length > 1 && !isStartup(event) && !actions.every(isFeedback))
-          throw new Error("只有启动配置或纯备注、通知支持组合执行");
-        const startupKeys = new Set<string>();
-        for (const action of actions) {
-          const key = action.type === "env" ? "env." + action.key : action.type === "mcp" ? "mcp." + action.target : undefined;
-          if (key && startupKeys.has(key)) throw new Error("启动配置键重复：" + key);
-          if (key) startupKeys.add(key);
-        }
+        const issue = actionChainIssue(event, actions, rule.workspaceIds, config.targets ?? []);
+        if (issue) throw new Error(issue);
         if ("event" in rule) {
           const threshold = thresholdField(rule.event);
           if (threshold && !rule.tests?.length) throw new Error("请设置事件阈值");
@@ -140,23 +190,11 @@ export function validateBindings(config: HookConfig, ctx: z.RefinementCtx) {
             if (threshold && !group.some(t => t.field === threshold && t.op === "gte" && Number(t.value) > 0)) throw new Error("每组需设置正数阈值（大于等于）");
             for (const [index, t] of group.entries()) {
               const where = `条件组 ${groupIndex + 1} 第 ${index + 1} 项`;
-              const field = fieldCatalog[t.field];
-              if (!fieldKeys(rule.event).includes(t.field) || !operators(t.field).includes(t.op)) throw new Error(`${where} 与事件或字段不兼容`);
-              if (isPresence(t.op)) continue;
-              if (!t.value) throw new Error(`${where} 需要匹配值`);
-              if (field.numeric && (!Number.isFinite(Number(t.value)) || Number(t.value) < 0 ||
-                (t.field === "context.percent" && Number(t.value) > 100))) throw new Error(`${where} 数值无效`);
-              if (field.values && !field.values.includes(t.value)) throw new Error(`${where} 枚举值无效`);
+              if (!fieldKeys(rule.event).includes(t.field)) throw new Error(`${where} 与事件不兼容`);
+              const issue = conditionValueIssue(t);
+              if (issue) throw new Error(`${where} ${issue}`);
             }
           }
-        }
-        for (const action of actions) {
-          if (!(eventActions[event] as readonly string[]).includes(action.type === "compact" ? "command" : action.type)) throw new Error("此事件不支持所选动作");
-          if ((isStartup(event) || (event === "completed" && !isFeedback(action))) && !rule.workspaceIds?.length) throw new Error("请指定适用工作区");
-          if ((action.type === "notify" || action.type === "mcp") && !config.targets?.some(t => t.id === action.target && t.kind === (action.type === "notify" ? "webhook" : "mcp"))) throw new Error("请选择已登记的目标");
-          if (action.type === "permission" && action.decision === "option" && !action.option?.trim()) throw new Error("请填写请求选项 ID");
-          const field = unsupportedField(action, event);
-          if (field !== undefined) throw new Error(`此事件不支持字段 ${field}`);
         }
       } catch (error) {
         ctx.addIssue({ code: "custom", path: [collection, index], message: `${rule.id} · ${(error as Error).message}` });
@@ -171,14 +209,26 @@ export const permissionEvidence = z.object({
   submission: z.enum(["not_sent", "unknown", "accepted"]), attempted: permissionResult.optional(), final: permissionResult.optional(),
 });
 export type PermissionResult = z.infer<typeof permissionResult>;
-export const executionStepSchema = z.object({ stepId: stepIdSchema, type: z.string(), state: z.string(), deliveryId: z.string().optional(), submission: z.enum(["unknown", "accepted"]).optional() });
+export const executionStepSchema = z.object({
+  stepId: stepIdSchema, type: z.string(), completion: completionSchema.optional(), state: z.string(), deliveryId: z.string().optional(),
+  submission: z.enum(["unknown", "accepted"]).optional(),
+  observation: z.object({ epoch: z.string().optional(), baselineSeq: z.number().optional(), inputSeq: z.number().optional(),
+    turnId: z.string().optional(), outcome: z.enum(["completed", "failed", "canceled"]).optional() }).optional(),
+});
 export const executionSchema = z.object({
-  schemaVersion: z.union([z.literal(1), z.literal(2)]).optional(),
+  schemaVersion: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
+  contract: contractSnapshotSchema.optional(),
+  cursor: z.object({ epoch: z.string(), baselineSeq: z.number(), observedTurnId: z.string().nullable().optional(), inputSeq: z.number().nullable().optional() }).optional(),
   id: z.string(), ruleId: z.string(), event: z.enum(["failed", ...hookEvents]),
   source: z.enum(["user", "automatic", "unknown", "creation", "event"]), turnId: z.string().nullable(),
   configHash: z.string(), actionListId: z.string().optional(), revision: z.number().optional(),
   permission: permissionEvidence.optional(),
-  state: z.enum(["skipped", "pending", "confirmed", "failed", "canceled", "settled"]), reason: z.string(),
+  prompt: z.object({
+    deadlineAt: z.number(), epoch: z.string().optional(), baselineSeq: z.number().optional(),
+    observedTurnId: z.string().optional(), laterUserTurnId: z.string().optional(), laterUserEpoch: z.string().optional(),
+    outcomes: z.array(z.object({ turnId: z.string(), kind: z.enum(["completed", "failed", "canceled"]) })).max(8).optional(),
+  }).optional(),
+  state: z.enum(["skipped", "pending", "uncertain", "confirmed", "failed", "canceled", "settled"]), reason: z.string(),
   updatedAt: z.number(), startedAt: z.number(), deliveryId: z.string().optional(),
   steps: z.array(executionStepSchema),
 });
@@ -186,6 +236,7 @@ export type Execution = z.infer<typeof executionSchema>;
 
 export function newHookAction(type: ActionKind, targets: Target[] = []): HookAction {
   switch (type) {
+    case "metadata.set": return { type, patch: {} };
     case "note": return { type, text: "事件已触发。" };
     case "instruction": return { type, text: "请先阅读本工作区说明。" };
     case "notify": return { type, text: "需要关注会话。", target: targets.find(t => t.kind === "webhook")?.id ?? "" };

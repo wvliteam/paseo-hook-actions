@@ -10,7 +10,8 @@ export async function deliverFeedback(action: Feedback, delivery: string, config
   event: HookEvent | "failed", agentId: string, append: (id: string, text: string) => Promise<void>) {
   if (signal.aborted) throw new Error("反馈投递已取消");
   if (action.type === "note") {
-    try { await bounded(append(delivery, action.text), signal); }
+    // Once append has been invoked, retain its acknowledgement even if later steps are canceled.
+    try { await bounded(append(delivery, action.text), new AbortController().signal); }
     catch { throw new DeliveryUncertain("备注写入结果待确认"); }
     return "备注已写入";
   }

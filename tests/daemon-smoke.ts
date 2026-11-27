@@ -6,9 +6,13 @@ import { join, resolve } from "node:path";
 import { createServer } from "node:net";
 import { createServer as createWebhook } from "node:http";
 import type { AddressInfo } from "node:net";
+import { z } from "zod";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { createPaseoApi } from "@getpaseo/client";
+import type { Execution } from "../shared/hook-actions";
+import { CUSTOM_METADATA_PREFIX, CUSTOM_STATUS_KEY } from "../shared/plugin-id";
 import { PLUGIN_ID, STATUS_KEY, settingsSchema } from "../shared/contracts";
+import { actionTemplates } from "../shared/action-templates";
 
 const home = await mkdtemp(join(tmpdir(), "paseo-recovery-daemon-"));
 const server = createServer();
@@ -61,18 +65,29 @@ try {
   console.log("PASS: real daemon hook -> native compact -> one continuation -> recovered; correct daemon home");
   const saved = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string; values: unknown };
   const library = await daemon.invokePluginRpc(PLUGIN_ID, "settings.action-templates.read", {}) as { revision: string; values: unknown };
-  assert.deepEqual(library.values, { templates: [] });
-  const templates = [{ name: "通知正文", action: { type: "notify", text: "请查看会话", target: "" } }];
-  const writeTemplate = (revision: string) => daemon.invokePluginRpc(PLUGIN_ID, "settings.action-templates.write", { revision, values: { templates } }) as Promise<{ status: string }>;
+  assert.deepEqual(library.values, { definitionVersion: 1, templates: [] });
+  const templates = [
+    { name: "通知正文", action: { type: "notify", text: "请查看会话", target: "" } },
+    { name: "继续", action: { type: "prompt", prompt: "继续" } },
+    { id: "session-note", name: "记录", action: { type: "note", text: "原始备注" } },
+  ];
+  const desktopValues = z.json().parse(actionTemplates.schema.parse({ templates: [
+    templates[0], { ...templates[1], action: { ...templates[1].action, params: undefined } }, templates[2],
+  ] }));
+  const writeTemplate = (revision: string) => daemon.invokePluginRpc(PLUGIN_ID, "settings.action-templates.write", { revision, values: desktopValues }) as Promise<{ status: string }>;
   assert.equal((await writeTemplate(library.revision)).status, "saved");
   assert.equal((await writeTemplate(library.revision)).status, "conflict");
-  const reread = await daemon.invokePluginRpc(PLUGIN_ID, "settings.action-templates.read", {}) as { values: unknown };
-  assert.deepEqual(reread.values, { templates });
-  console.log("PASS: host saves partial action templates independently and rejects stale writes");
+  const reread = await daemon.invokePluginRpc(PLUGIN_ID, "settings.action-templates.read", {}) as { values: unknown; revision: string };
+  assert.deepEqual(reread.values, { definitionVersion: 1, templates: templates.map(t => ({ ...t, definitionVersion: 1 })) });
+  console.log("PASS: host preserves partial legacy actions, saves a fixed action and rejects stale writes");
   const values = settingsSchema.parse(saved.values);
-  values.hookRules = [{ id: "success-note", event: "completed", enabled: true, providers: ["codex"], actions: [{ type: "note", text: "Fixture note" }] }];
+  values.hookRules = [{ id: "success-note", event: "completed", enabled: true, providers: ["codex"], actions: [{ type: "note", text: "原始备注", shortcutId: "session-note" }] }];
   const result = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.write", { revision: saved.revision, values }) as { status: string };
   assert.equal(result.status, "saved");
+  const revised = [...templates.slice(0, 2), { id: "session-note", name: "成功备注", action: { type: "note", text: "本次执行读取到更新后的动作" } }];
+  const updatedLibrary = await daemon.invokePluginRpc(PLUGIN_ID, "settings.action-templates.write",
+    { revision: reread.revision, values: { templates: revised } }) as { status: string };
+  assert.equal(updatedLibrary.status, "saved");
   const receipt = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.user-input", { agentId: agent.id });
   assert.equal(typeof receipt, "string");
   await agent.send("Confirmed user task", { messageId: String(receipt) });
@@ -80,14 +95,19 @@ try {
   for (let i = 0; i < 40; i++) {
     const page = await agent.timeline.refetch({ direction: "tail", projection: "canonical", limit: 200, wholeTurns: true });
     const notes = page.entries.filter(row => row.item.type === "plugin" && row.item.kind === "hook-note");
-    if (notes.length === 1) { noted = true; break; }
+    if (notes.length === 1) {
+      const item = notes[0].item;
+      assert.ok(item.type === "plugin" && JSON.stringify(item.data).includes("本次执行读取到更新后的动作"), "bound step must execute current named action");
+      noted = true;
+      break;
+    }
     if (i === 39) console.log("Fixture turn evidence", page.entries.map(row => [row.seqEnd, row.turnId, row.item.type, row.item.type === "user_message" && row.item.clientMessageId]));
     await pause(200);
   }
   assert.ok(noted, "confirmed user turn should append one fixed note");
   const after = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line).method);
   assert.equal(after.filter(m => m === "turn/start").length, 3, "writing the note starts zero model turns");
-  console.log("PASS: confirmed user input -> one note, zero additional model turns");
+  console.log("PASS: renamed shortcut with new parameters -> existing success rule writes the updated note, zero additional model turns");
   const ready = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
   await agent.refresh();
   assert.ok(agent.workspaceId);
@@ -109,6 +129,39 @@ try {
   const finalMethods = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line).method);
   assert.equal(finalMethods.filter(m => m === "turn/start").length, 5);
   console.log("PASS: workspace-scoped user success -> exactly one confirmed model followup");
+  const chainConfig = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
+  values.hookRules = [{ ...values.hookRules[0], id: "success-chain", actions: [
+    { type: "command", command: "compact", stepId: "compact" },
+    { type: "prompt", prompt: "First chained prompt", completion: "turn_finished", stepId: "first" },
+    { type: "prompt", prompt: "Final chained prompt", completion: "accepted", stepId: "last" },
+  ] }];
+  assert.equal((await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.write", { revision: chainConfig.revision, values }) as { status: string }).status, "saved");
+  const chainInput = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.user-input", { agentId: agent.id });
+  await agent.send("Run the success chain", { messageId: String(chainInput) });
+  let chain: Execution | undefined;
+  for (let i = 0; i < 80; i++) {
+    const history = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.history", { agentId: agent.id }) as Execution[];
+    chain = history.find(row => row.ruleId === "success-chain" && row.source === "user");
+    if (chain && chain.state !== "pending") break;
+    await pause(200);
+  }
+  assert.equal(chain?.state, "confirmed", chain?.reason);
+  assert.deepEqual(chain?.steps.map(step => [step.stepId, step.completion, step.submission]), [
+    ["compact", "compaction_settled", "accepted"], ["first", "turn_finished", "accepted"], ["last", "accepted", "accepted"],
+  ]);
+  assert.equal(chain.steps[1].observation?.outcome, "completed");
+  assert.equal(chain.steps[2].observation?.outcome, undefined);
+  let commands: string[] = [];
+  for (let i = 0; i < 40; i++) {
+    commands = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line).method).slice(finalMethods.length)
+      .filter(method => method === "thread/compact/start" || method === "turn/start");
+    if (commands.length >= 4 && !(await agent.refresh())?.agent.activeTurn) break;
+    await pause(150);
+  }
+  assert.deepEqual(commands, ["turn/start", "thread/compact/start", "turn/start", "turn/start"]);
+  const chainRows = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.history", { agentId: agent.id }) as Execution[];
+  assert.equal(chainRows.filter(row => row.ruleId === "success-chain" && row.source === "user").length, 1);
+  console.log("PASS: real user success compacts, waits for its first automatic turn and accepts its final prompt once");
   const beforeCreate = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
   values.rules = [];
   values.hookRules = [{ id: "startup", event: "create", enabled: true, workspaceIds: [agent.workspaceId], providers: ["codex"], actions: [{ type: "instruction", text: "HOOK_STARTUP_FIXTURE" }, { type: "env", key: "HOOK_COMBINED", value: "yes" }] }];
@@ -117,8 +170,8 @@ try {
   let initialized = false;
   for (let i = 0; i < 30; i++) {
     const calls = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-    if (calls.filter(c => c.method === "turn/start").length >= 6) {
-      assert.equal(calls.filter(c => c.method === "turn/start").length, 6);
+    if (calls.filter(c => c.method === "turn/start").length >= 9) {
+      assert.equal(calls.filter(c => c.method === "turn/start").length, 9);
       initialized = calls.some(c => c.hasStartupInstruction && c.hasStartupEnv);
       break;
     }
@@ -188,6 +241,42 @@ try {
     await failed.archive();
     console.log("PASS: actual failed turn writes a note and posts one webhook with no recovery attempt or extra model turn");
   } finally { webhook.closeAllConnections(); await new Promise<void>(resolve => webhook.close(() => resolve())); }
+  const metadataConfig = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
+  const obsolete = CUSTOM_METADATA_PREFIX + "obsolete";
+  await agent.setMetadata({ [obsolete]: "remove" });
+  values.rules = [];
+  values.hookRules = [
+    { id: "write-custom-state", event: "started", providers: ["*"], enabled: true,
+      tests: [[{ field: "metadata.customStatus", op: "not_exists", value: "" }]],
+      actions: [{ type: "metadata.set", patch: { [CUSTOM_STATUS_KEY]: { kind: "literal", value: "ready-for-review" },
+        [obsolete]: { kind: "literal", value: null }, [CUSTOM_METADATA_PREFIX + "counter"]: { kind: "literal", value: 0 } } }] },
+    { id: "read-custom-state", event: "completed", providers: ["*"], enabled: true,
+      tests: [[{ field: "metadata.customStatus", op: "equal", value: "ready-for-review" }]],
+      actions: [{ type: "note", text: "", params: { text: { kind: "field", fieldId: "metadata.customStatus" } } }] },
+  ];
+  assert.equal((await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.write", { revision: metadataConfig.revision, values }) as { status: string }).status, "saved");
+  await agent.send("Write custom metadata.");
+  for (let i = 0; i < 50; i++) {
+    await agent.refresh();
+    if (agent.metadata?.[CUSTOM_STATUS_KEY] === "ready-for-review" && !agent.activeTurn) break;
+    await pause(150);
+  }
+  assert.equal(agent.metadata?.[CUSTOM_STATUS_KEY], "ready-for-review");
+  assert.equal(agent.metadata?.[CUSTOM_METADATA_PREFIX + "counter"], 0);
+  assert.equal(agent.metadata?.[obsolete], undefined);
+  assert.ok(agent.metadata?.[STATUS_KEY], "internal recovery status must survive a custom patch");
+  const metadataReceipt = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.user-input", { agentId: agent.id });
+  await agent.send("Read custom metadata.", { messageId: String(metadataReceipt) });
+  let foundMetadataNote = false;
+  for (let i = 0; i < 50; i++) {
+    const page = await agent.timeline.refetch({ direction: "tail", limit: 100, projection: "canonical" });
+    if (page.entries.some(e => e.item.type === "plugin" && e.item.kind === "hook-note" && JSON.stringify(e.item.data).includes("ready-for-review"))) {
+      foundMetadataNote = true; break;
+    }
+    await pause(150);
+  }
+  assert.ok(foundMetadataNote, "the next user turn must read custom metadata and use it as the note parameter");
+  console.log("PASS: native hooks write, delete and read back metadata with a typed field parameter");
   await created.archive();
   await agent.archive();
 } catch (error) {

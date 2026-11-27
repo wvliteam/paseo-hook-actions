@@ -62,7 +62,7 @@ async page => {
       const [hook, toggle, id, field, operator, value, remove, scope, action, cancel, confirm] = await Promise.all([
         timing, enable, editor.getByRole("textbox", { name: "规则 ID" }), select("字段"), select("运算符"),
         editor.getByRole("textbox", { name: valueLabel, exact: true }), editor.getByRole("button", { name: "删除条件" }),
-        editor.getByRole("button", { name: "工作区范围" }), select("操作类型"),
+        editor.getByRole("button", { name: "工作区范围" }), select("执行动作"),
         editor.getByRole("button", { name: "取消", exact: true }), editor.getByRole("button", { name: "添加规则", exact: true }),
       ].map(box));
       if (!(hook.y < toggle.y && toggle.y < id.y && id.y < field.y && field.y < scope.y && scope.y < action.y &&
@@ -96,18 +96,18 @@ async page => {
     await timing.click();
     await menu.getByRole("button", { name: "agent.turn.after · failed", exact: true }).click();
     results.push({ name: width + "px · Hook 菜单限高、悬停说明和滚动选择", status: "passed" });
-    const action = editor.getByRole("button", { name: /^操作类型:/ }).first();
+    const action = editor.getByRole("button", { name: /^执行动作:/ }).first();
     await action.evaluate(el => el.scrollIntoView({ block: "end" }));
     await action.click();
     await menu.waitFor();
     const [source, list] = await Promise.all([action.boundingBox(), menu.boundingBox()]);
     if (!source || !list || Math.abs(source.y - list.y - list.height) > 8) throw new Error("底部菜单应向上展开");
-    await menu.getByRole("button", { name: "command · 执行命令" }).click();
-    await editor.getByRole("button", { name: "命令参数: /compact · 压缩上下文" }).click();
-    await menu.getByRole("button", { name: "/compact · 压缩上下文" }).click();
-    results.push({ name: width + "px · 底部向上展开、动作和命令参数选择", status: "passed" });
+    await menu.getByRole("button", { name: "系统 · 压缩上下文 /compact", exact: true }).click();
+    if (await editor.getByRole("button", { name: /^命令参数:/ }).count()) throw new Error("规则仍暴露命令参数编辑");
+    results.push({ name: width + "px · 底部菜单向上展开并选择预配置命令", status: "passed" });
 
     await editor.getByRole("button", { name: "＋ 添加动作" }).click();
+    await menu.getByRole("button", { name: "系统 · 继续当前任务", exact: true }).click();
     const field = editor.getByRole("button", { name: /^字段:/ }).first();
     const operator = editor.getByRole("button", { name: /^运算符:/ }).first();
     await field.evaluate(el => el.scrollIntoView({ block: "center" }));

@@ -1,12 +1,14 @@
-import { ConditionGroups, RuleForm, RuleInput } from "./rule-form";
+import { ConditionGroups, RuleForm } from "./rule-form";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { RuleSelect } from "./rule-select";
 import { Text, View } from "react-native";
-import { conditionSchema, FIELD_OPTIONS, OP_OPTIONS, type RuleCondition } from "../shared/conditions";
+import { conditionSchema, FIELD_OPTIONS, failureOperators, type RuleCondition } from "../shared/conditions";
 import { initialConditions, ruleExpression, type RecoveryAction, type RecoveryRule } from "../shared/rules";
 
 import { RuleActions } from "./rule-actions";
 import type { ActionTemplate } from "../shared/action-templates";
+import { PredicateInput } from "./predicate-input";
+import { canonicalPredicate, fields, isPresence } from "../shared/event-catalog";
 import type { Target } from "../shared/hook-actions";
 
 type Props = {
@@ -22,7 +24,7 @@ export function RuleBuilder({ rule, templates, targets, onChange, disabled, them
   const groups = initialConditions(rule);
   const setGroups = (conditions: RuleCondition[][]) => onChange({ conditions, providers: ["*"], trigger: { errorCodes: [], messageContains: [] } });
   const setCondition = (groupIndex: number, index: number, update: Partial<RuleCondition>) =>
-    setGroups(groups.map((group, g) => g === groupIndex ? group.map((condition, i) => i === index ? { ...condition, ...update } : condition) : group));
+    setGroups(groups.map((group, g) => g === groupIndex ? group.map((condition, i) => i === index ? canonicalPredicate({ ...condition, ...update }) : condition) : group));
   const addAndCondition = (groupIndex: number) =>
     setGroups(groups.map((group, g) => g === groupIndex ? [...group, { field: "error.message", op: "contains", value: "" }] : group));
   const addOrGroup = () =>
@@ -40,9 +42,23 @@ export function RuleBuilder({ rule, templates, targets, onChange, disabled, them
           const validation = conditionSchema.safeParse(condition);
           const firstIssue = validation.success ? undefined : validation.error.issues[0];
           const validationMessage = firstIssue ? firstIssue.code === "too_small" ? "请输入目标值" : firstIssue.message : "";
-          const field = <RuleSelect label="字段" value={condition.field} options={FIELD_OPTIONS} disabled={disabled} theme={theme} onSelect={field => setCondition(groupIndex, conditionIndex, { field })} />;
-          const operator = <RuleSelect label="运算符" value={condition.op} displayValue={condition.op} options={OP_OPTIONS} disabled={disabled} theme={theme} onSelect={op => setCondition(groupIndex, conditionIndex, { op })} />;
-          const target = <RuleInput label="目标值" value={condition.value} onChange={value => setCondition(groupIndex, conditionIndex, { value })} disabled={disabled} theme={theme} />;
+          const field = <RuleSelect label="字段" value={condition.field} options={FIELD_OPTIONS} disabled={disabled} theme={theme} onSelect={field => {
+            const ops = failureOperators(field);
+            const op = ops.some(o => o.value === condition.op) ? condition.op : ops[0].value;
+            const options = fields[field].values;
+            const value = isPresence(op) ? null : op === "in" ? options?.slice(0, 1) ?? [] :
+              options?.[0] ?? (typeof condition.value === "string" ? condition.value : "");
+            setCondition(groupIndex, conditionIndex, { field, op, value });
+          }} />;
+          const operator = <RuleSelect label="运算符" value={condition.op} displayValue={condition.op} options={failureOperators(condition.field)}
+            disabled={disabled} theme={theme} onSelect={op => {
+              const value = isPresence(op) ? null : op === "in"
+                ? Array.isArray(condition.value) ? condition.value : [String(condition.value ?? fields[condition.field].values?.[0] ?? "")]
+                : Array.isArray(condition.value) ? condition.value[0] : condition.value ?? fields[condition.field].values?.[0] ?? "";
+              setCondition(groupIndex, conditionIndex, { op, value });
+            }} />;
+          const target = isPresence(condition.op) ? null : <PredicateInput label="目标值" test={condition} disabled={disabled} theme={theme}
+            change={next => setCondition(groupIndex, conditionIndex, next)} />;
           return { field, operator, target, validationMessage };
         }} />
       <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>equal 区分大小写；contains 忽略大小写；wildcard 用 * 匹配；regex 使用 JS 正则。</Text>
@@ -50,6 +66,6 @@ export function RuleBuilder({ rule, templates, targets, onChange, disabled, them
       templates={templates} theme={theme} disabled={disabled} compact={compact}
       change={actions => {
         if (actions.every((a): a is RecoveryAction => a.type === "command" || a.type === "compact" || a.type === "continue" ||
-          a.type === "prompt" || a.type === "note" || a.type === "notify")) setActions(actions);
+          a.type === "prompt" || a.type === "note" || a.type === "notify" || a.type === "metadata.set")) setActions(actions);
       }} />} />;
 }

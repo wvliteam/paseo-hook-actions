@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PaseoAgent } from "@getpaseo/client";
+import { Controller } from "../server/controller";
+import { hash, Store, writeAtomic } from "../server/store";
+import type { Entry, Live, Page, Session, TurnEvent } from "../server/types";
+import { settingsSchema } from "../shared/contracts";
+
+async function setup(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), "hook-prompt-"));
+  const config = settingsSchema.parse({ rules: [], hookRules: [{ event: "completed", enabled: true, id: "next", providers: ["*"], workspaceIds: ["w"], actions: [{ type: "prompt", prompt: "next" }] }] });
+  config.resumeObservationTimeoutMs = 2000;
+  const store = new Store(dir);
+  const start = () => new Controller(store, async () => config, 2);
+  let controller = start();
+  const agent = { id: "a", workspaceId: "w", title: null, cwd: "/", metadata: {}, provider: "codex", parentAgentId: null, background: false };
+  const snapshot = { ...agent, activeTurn: null, pendingPermissions: [], status: "idle" } as unknown as PaseoAgent;
+  const entries: Entry[] = [], sent: string[] = [];
+  const listeners = new Set<(event: Live) => void>();
+  const page = () => ({ epoch: "e", window: { maxSeq: entries.length }, entries: [...entries] }) as Page;
+  const session: Session = { id: agent.id, page: async () => page(), after: async () => page(), commands: async () => true,
+    snapshot: async () => snapshot, appendNote: async () => {}, publish: async () => {},
+    send: async (_text, id) => { sent.push(id); throw new Error("lost acknowledgement"); },
+    observe: fn => { listeners.add(fn); return { ready: Promise.resolve(), close: () => { listeners.delete(fn); } }; } };
+  const input = (id: string, turn: string) => entries.push({ seqStart: entries.length + 1, seqEnd: entries.length + 1, turnId: turn, item: { type: "user_message", clientMessageId: id, text: "go" } } as Entry);
+  const turn = (turnId: string, kind: "completed" | "canceled" | "failed" = "completed") => controller.hooks.turn({
+    agent, turnId, outcome: kind === "failed" ? { kind, error: { message: "failed" } } : { kind, reason: "user" },
+  } as TurnEvent, session, session.appendNote);
+  const user = async (id: string) => { input(await controller.hooks.userInput(agent.id), id); await turn(id); };
+  const reload = async (api = {} as Parameters<Controller["connect"]>[0]) => {
+    await controller.dispose(); controller = start(); await controller.connect(api, () => session);
+  };
+  t.after(async () => { await controller.dispose(); await rm(dir, { recursive: true, force: true }); });
+  return { dir, config, get controller() { return controller; }, snapshot, sent, listeners, session, input, user, turn, reload };
+}
+
+test("lost prompt acknowledgement expires without replay; release needs matching evidence and the selected execution", async t => {
+  const f = await setup(t);
+  f.config.resumeObservationTimeoutMs = 15;
+  await f.user("source");
+  const until = Date.now() + 2000;
+  while ((await f.controller.hooks.history("a"))[0]?.state === "pending" && Date.now() < until) await new Promise(r => setTimeout(r, 10));
+  assert.equal((await f.controller.hooks.history("a"))[0].state, "uncertain");
+  await f.reload();
+  const status = await f.controller.inspect("a", f.session);
+  assert.equal(status.phase, "uncertain");
+  await assert.rejects(() => f.controller.releaseWorkflow(f.session, status.incidentId), /核对|证据/);
+  await assert.rejects(() => f.controller.releaseWorkflow(f.session, "stale"));
+  await f.user("later");
+  assert.equal(f.sent.length, 1);
+  await f.controller.releaseWorkflow(f.session, status.incidentId);
+  assert.equal((await f.controller.hooks.history("a")).find(r => r.id === status.incidentId)?.state, "settled");
+  await f.user("fresh");
+  assert.equal(f.sent.length, 2);
+});
+
+test("a correlated live terminal settles a prompt with a lost SDK reply and no lifecycle callback", async t => {
+  const f = await setup(t);
+  await f.user("source");
+  f.input(f.sent[0], "owned");
+  const emit = (id: string) => { for (const listener of f.listeners) listener({ agentId: "a", event: { type: "turn_completed", provider: "codex", turnId: id } } as Live); };
+  emit("stranger");
+  assert.notEqual((await f.controller.hooks.history("a"))[0].state, "confirmed");
+  emit("owned");
+  const until = Date.now() + 2000;
+  while ((await f.controller.hooks.history("a"))[0]?.state !== "confirmed" && Date.now() < until) await new Promise(r => setTimeout(r, 10));
+  const result = (await f.controller.hooks.history("a"))[0];
+  assert.equal(result.state, "confirmed");
+  assert.equal(result.prompt?.observedTurnId, "owned");
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.listeners.size, 0);
+});
+
+test("restart and manual cancel preserve prompt ownership, and a late correlated lifecycle still settles it", async t => {
+  const f = await setup(t);
+  await f.user("source");
+  f.input(f.sent[0], "owned");
+  await f.reload();
+  await f.controller.cancel("a", f.session);
+  const status = await f.controller.inspect("a", f.session);
+  assert.equal(status.phase, "uncertain");
+  f.snapshot.activeTurn = { turnId: "owned", startedAt: null };
+  await assert.rejects(() => f.controller.releaseWorkflow(f.session, status.incidentId));
+  await f.turn("owned", "canceled");
+  assert.equal((await f.controller.hooks.history("a"))[0].state, "canceled");
+  assert.equal(f.sent.length, 1);
+});
+
+test("on restart a pre-upgrade pending journal is matched to its daemon agent without a deadline or raw agent ID", async t => {
+  const f = await setup(t);
+  await f.user("source");
+  const [row] = await f.controller.hooks.history("a");
+  await f.controller.dispose();
+  const directory = join(f.dir, "hooks", hash("a"));
+  delete row.prompt;
+  row.startedAt = Date.now() - 3600000;
+  await writeAtomic(join(directory, "runs", hash(row.id) + ".json"), row);
+  await writeAtomic(join(directory, "model.json"), { pending: row.id, attempts: [{ at: row.startedAt, rule: "next" }] });
+  await f.reload({ agents: { list: async () => ({ entries: [{ agent: f.snapshot }], pageInfo: {} }) } } as unknown as Parameters<Controller["connect"]>[0]);
+  assert.equal((await f.controller.hooks.history("a"))[0].state, "uncertain");
+  f.input(f.sent[0], "owned");
+  await f.turn("owned");
+  assert.equal((await f.controller.hooks.history("a"))[0].state, "confirmed");
+  assert.equal(f.sent.length, 1);
+});
+
+test("an accepted prompt without a terminal callback keeps its acceptance evidence after an explicit release", async t => {
+  const f = await setup(t);
+  f.session.send = async (_text, id) => { f.sent.push(id); f.input(id, "owned"); };
+  await f.user("source");
+  const status = await f.controller.cancel("a", f.session);
+  assert.equal(status.phase, "uncertain");
+  await f.controller.releaseWorkflow(f.session, status.incidentId);
+  const [row] = await f.controller.hooks.history("a");
+  assert.equal(row.state, "settled");
+  assert.equal(row.steps[0].submission, "accepted");
+  assert.equal(f.sent.length, 1);
+});
+
+test("success chain waits for its own terminal turn, accepts its final prompt and consumes both automatic outcomes", async t => {
+  const f = await setup(t);
+  f.config.hookRules[0].actions = [
+    { stepId: "one", type: "prompt", prompt: "first", completion: "turn_finished" },
+    { stepId: "two", type: "note", text: "after first" },
+    { stepId: "three", type: "continue", prompt: "last", completion: "accepted" },
+  ];
+  const notes: string[] = [];
+  f.session.appendNote = async (_id, text) => { notes.push(text); };
+  f.session.send = async (_text, id) => { f.sent.push(id); f.input(id, "auto-" + f.sent.length); };
+  await f.user("source");
+  assert.equal(f.sent.length, 1);
+  await f.turn("unrelated");
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(notes, []);
+  await f.turn("auto-1");
+  assert.deepEqual(notes, ["after first"]);
+  assert.equal(f.sent.length, 2);
+  assert.equal(await f.turn("auto-1"), true);
+  assert.equal(await f.turn("auto-2"), true);
+  const row = (await f.controller.hooks.history("a")).find(r => r.turnId === "source")!;
+  assert.equal(row.state, "confirmed");
+  assert.equal(row.steps[0].state, "自动轮次已完成");
+  assert.equal(row.steps[2].state, "SDK 已接收，未等待轮次结束");
+  assert.equal(row.steps[2].submission, "accepted");
+  assert.equal(await f.controller.hooks.prompts.pending("a"), undefined);
+  assert.equal(f.sent.length, 2);
+});
+
+for (const cause of ["budget", "edit", "cancel", "reload", "foreign-input"] as const) {
+  test(`success chain suppresses its remaining message after ${cause}`, async t => {
+    const f = await setup(t);
+    const actions = [
+      { stepId: "one", type: "prompt" as const, prompt: "first" },
+      { stepId: "two", type: "prompt" as const, prompt: "second" },
+    ];
+    f.config.actionLists = [{ id: "shared", revision: 1, name: "shared", actions }];
+    Object.assign(f.config.hookRules[0], { actionListId: "shared", actions: [] });
+    if (cause === "budget") f.config.maxHookTurnsPerHour = 1;
+    f.session.send = async (_text, id) => { f.sent.push(id); f.input(id, "auto-1"); };
+    await f.user("source");
+    assert.equal(f.sent.length, 1);
+    if (cause === "edit") f.config.actionLists[0].revision++;
+    if (cause === "reload") await f.reload();
+    if (cause === "cancel") await f.controller.cancel("a", f.session);
+    if (cause === "foreign-input") f.input("external", "external-turn");
+    await f.turn("auto-1");
+    await f.turn("auto-1");
+    const row = (await f.controller.hooks.history("a")).find(r => r.turnId === "source")!;
+    assert.equal(f.sent.length, 1);
+    assert.equal(row.steps[0].state, "自动轮次已完成");
+    assert.equal(row.steps[1].submission, undefined);
+    assert.equal(row.state === "skipped" || row.state === "settled", true);
+    assert.equal(await f.controller.hooks.prompts.pending("a"), undefined);
+  });
+}
+
+test("a completed user turn may compact before sending one model prompt", async t => {
+  const f = await setup(t);
+  f.config.hookRules[0].actions = [{ type: "compact" }, { type: "prompt", prompt: "resume", completion: "accepted" }];
+  f.config.settleWindowMs = 1;
+  const commands: string[] = [];
+  f.session.send = async (text, id) => {
+    commands.push(text);
+    if (text === "/compact") {
+      f.input(id, "out-of-band");
+      for (const listener of f.listeners) listener({ agentId: "a", epoch: "e", seq: 3, event: {
+        type: "timeline", provider: "codex", item: { type: "compaction", status: "completed", trigger: "manual" },
+      } } as Live);
+    }
+  };
+  await f.user("source");
+  const deadline = Date.now() + 3000;
+  let [row] = await f.controller.hooks.history("a");
+  while (row.state === "pending" && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 3));
+    [row] = await f.controller.hooks.history("a");
+  }
+  assert.deepEqual(commands, ["/compact", "resume"], row.reason);
+  assert.equal(row.state, "confirmed");
+  assert.deepEqual(row.steps.map(step => step.submission), ["accepted", "accepted"]);
+});
+
+for (const enabled of [true, false]) test(`accepted followup failures after a reload remain automatic with plugin enabled=${enabled}`, async t => {
+  const f = await setup(t);
+  f.config.hookRules[0].actions = [{ type: "prompt", prompt: "next", completion: "accepted" }];
+  f.session.send = async (_text, id) => { f.sent.push(id); f.input(id, "automatic"); };
+  await f.user("source");
+  f.config.hookRules = [];
+  f.config.enabled = enabled;
+  await f.reload();
+  assert.equal(await f.turn("automatic", "failed"), true);
+  const [row] = await f.controller.hooks.history("a");
+  assert.equal(row.state, "confirmed");
+  assert.equal(row.steps[0].state, "SDK 已接收，未等待轮次结束");
+  assert.equal(f.sent.length, 1);
+});
+
+test("the originating hook returns during compact observation and cancellation stops the next prompt", { timeout: 3000 }, async t => {
+  const f = await setup(t);
+  f.config.hookRules[0].actions = [{ type: "compact" }, { type: "prompt", prompt: "never" }];
+  let submitted!: () => void;
+  const started = new Promise<void>(resolve => { submitted = resolve; });
+  f.session.send = async (text, id) => { f.sent.push(text); f.input(id, "compact"); submitted(); };
+  await f.user("source");
+  await started;
+  await f.controller.cancel("a", f.session);
+  const until = Date.now() + 1500;
+  let [row] = await f.controller.hooks.history("a");
+  while (row.state === "pending" && Date.now() < until) {
+    await new Promise(resolve => setTimeout(resolve, 3));
+    [row] = await f.controller.hooks.history("a");
+  }
+  assert.equal(row.state, "uncertain");
+  assert.equal(row.steps[1].submission, undefined);
+  assert.deepEqual(f.sent, ["/compact"]);
+});

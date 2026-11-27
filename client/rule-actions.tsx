@@ -1,65 +1,119 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
-import { eventActions, isStartup, permissionBinding, type ActionKind, type HookEvent } from "../shared/event-catalog";
-import { isFeedback, newAction, newStepId, stepIdentity } from "../shared/rules";
+import { canAppendAction, canPlaceActions, canonicalType, completionFor } from "../shared/action-bindings";
+import { bindShortcut, shortcutIdFor, shortcutIssue, type ActionTemplate } from "../shared/action-templates";
+import type { HookEvent } from "../shared/event-catalog";
 import { newHookAction, type HookAction, type Target } from "../shared/hook-actions";
-import type { ActionTemplate } from "../shared/action-templates";
-import { ActionParameters, ActionTemplatePicker, actionLabels } from "./action-parameters";
+import { newAction, newStepId, stepIdentity } from "../shared/rules";
+import { actionLabels } from "./action-parameters";
+import { stepIssue } from "./hook-draft";
 import { RuleButton, RuleCard } from "./rule-form";
 import { RuleSelect } from "./rule-select";
+import { shortcutSummary } from "./shortcut-summary";
+
+type Timing = HookEvent | "failed";
+type Choice = { value: string; label: string; action: HookAction; template?: ActionTemplate };
+
+function systemActions(event: Timing): Choice[] {
+  return [
+    { value: "system:compact", label: "系统 · 压缩上下文 /compact", action: newAction("command") },
+    { value: "system:continue", label: "系统 · 继续当前任务", action: event === "failed" ? newAction("continue") : newHookAction("continue") },
+    { value: "system:note", label: "系统 · 写入事件备注", action: newHookAction("note") },
+    { value: "system:instruction", label: "系统 · 添加工作区启动说明", action: newHookAction("instruction") },
+    { value: "system:tool", label: "系统 · 启用会话信息工具", action: newHookAction("tool") },
+    { value: "system:deny", label: "系统 · 拒绝权限请求", action: newHookAction("permission") },
+  ];
+}
+
+// Only the fixed, scalar system defaults can be identified by their exact parameters.
+// User shortcuts are always identified by their persisted ID.
+function systemSignature(action: HookAction) {
+  const normalized = action.type === "compact" ? { ...action, type: "command", command: "compact" } : action;
+  const params = Object.entries(normalized).filter(([key, value]) => key !== "stepId" && value !== undefined &&
+    !(key === "completion" && value === "turn_finished"));
+  return JSON.stringify(params.sort(([left], [right]) => left.localeCompare(right)));
+}
 
 export function RuleActions({ actions, event, targets, templates, theme, disabled = false, compact, change }: {
-  actions: HookAction[]; event: HookEvent | "failed"; targets: Target[]; templates: ActionTemplate[];
+  actions: HookAction[]; event: Timing; targets: Target[]; templates: ActionTemplate[];
   theme: PluginSurfaceProps["theme"]; disabled?: boolean; compact: boolean; change(actions: HookAction[]): void;
 }) {
-  const steps = actions.map((action, i) => ({ ...action, stepId: stepIdentity(action, i) }));
-  const feedback = steps.every(isFeedback);
-  const canCombine = isStartup(event) || event === "failed" || feedback;
-  const fresh = (type: ActionKind) => event === "failed" && (type === "continue" || type === "command" || type === "prompt")
-    ? newAction(type) : newHookAction(type, targets);
-  const move = (from: number, to: number) => {
-    const next = [...steps];
+  const systems = systemActions(event);
+  const library = new Map(templates.map(entry => [shortcutIdFor(entry), entry]));
+  const stored = actions.map((action, index) => ({ ...action, stepId: stepIdentity(action, index) }));
+  const steps = stored.map(step => {
+    const entry = step.shortcutId && library.get(step.shortcutId);
+    return entry ? bindShortcut(entry, step.stepId) : step;
+  });
+  const issues = stored.map((step, index) => {
+    if (step.shortcutId) {
+      const entry = library.get(step.shortcutId);
+      if (!entry) return "引用的快捷动作已不可用，请重新选择。";
+      const issue = shortcutIssue(entry, targets);
+      if (issue) return issue;
+    }
+    const incompatible = stepIssue(event, steps[index]);
+    return incompatible ?? (!step.shortcutId ? shortcutIssue({ name: "当前配置", action: step }, targets) : undefined);
+  });
+  const choices: Choice[] = [
+    ...templates.filter(entry => !shortcutIssue(entry, targets)).map(template => ({
+      value: "user:" + shortcutIdFor(template), label: template.name, action: template.action, template,
+    })),
+    ...systems,
+  ].filter(choice => !stepIssue(event, choice.action));
+  const materialize = (choice: Choice, stepId: string) => choice.template
+    ? bindShortcut(choice.template, stepId) : { ...choice.action, stepId };
+  const appendChoices = choices.filter(choice => canAppendAction(event, steps, choice.action));
+  const moved = <T,>(rows: T[], from: number, to: number): T[] => {
+    const next = [...rows];
     [next[from], next[to]] = [next[to], next[from]];
-    change(next);
+    return next;
   };
+  const replacements = (index: number) => choices.filter(choice => {
+    const next = steps.map((action, i) => index === i ? choice.action : action);
+    if (canPlaceActions(event, next)) return true;
+    // A hook switch can invalidate multiple steps together. Permit one repair at
+    // a time while checking the other valid steps and the terminal-step guard.
+    const terminal = ["accepted", "request_submitted"].includes(completionFor(choice.action));
+    return !!issues[index] && (!terminal || index === steps.length - 1) &&
+      canPlaceActions(event, next.filter((_, i) => i === index || !issues[i]));
+  });
   return <>
     {steps.map((action, i) => {
-      const type = action.type === "compact" ? "command" : action.type;
-      const choices = eventActions[event].filter(kind => steps.length === 1 || isStartup(event) ||
-        (isFeedback({ type: kind }) === feedback));
-      const update = (next: HookAction) => change(steps.map((old, n) => i === n ? { ...next, stepId: old.stepId } : old));
-      const select = (kind: ActionKind) => {
-        if (kind === type) return;
-        const next = fresh(kind);
-        if (event !== "failed" && ("text" in action || "prompt" in action)) {
-          const value = "text" in action ? action.text : action.prompt;
-          if ("text" in next) { next.text = value; next.substitute = action.substitute; }
-          if ("prompt" in next) { next.prompt = value; next.substitute = action.substitute; }
-        }
-        update(next);
-      };
-      const compatible = templates.filter(t => choices.some(kind => kind === (t.action.type === "compact" ? "command" : t.action.type)));
-      return <RuleCard theme={theme} key={action.stepId}>
-        <ActionTemplatePicker event={event} templates={compatible} targets={targets} theme={theme} disabled={disabled} onApply={update} />
+      const step = stored[i];
+      const entry = step.shortcutId && library.get(step.shortcutId);
+      const system = !step.shortcutId && systems.find(choice => systemSignature(choice.action) === systemSignature(action));
+      const selected = step.shortcutId ? "user:" + step.shortcutId : system ? system.value : "";
+      const display = entry ? entry.name : step.shortcutId ? "快捷动作已不可用" :
+        system ? system.label : "当前配置 · " + (actionLabels[canonicalType(action)] ?? action.type);
+      const options = replacements(i);
+      return <RuleCard theme={theme} key={step.stepId}>
         <View style={{ flexDirection: "row", flexWrap: compact ? "wrap" : "nowrap", alignItems: "center", gap: 8 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, minWidth: 16 }}>{i + 1}</Text>
-          <View style={{ flex: 1, minWidth: 160 }}>
-            <RuleSelect label="操作类型" value={type} options={choices.map(value => ({value, label: actionLabels[value]}))}
-              disabled={disabled} theme={theme} onSelect={select} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{i + 1}</Text>
+          <View style={{ flex: 1, minWidth: 150 }}>
+            <RuleSelect label="执行动作" value={selected} displayValue={display} options={options} disabled={disabled || !options.length} theme={theme}
+              onSelect={id => {
+                if (id === selected) return;
+                const choice = options.find(item => item.value === id);
+                if (choice) change(stored.map((old, n) => n === i ? materialize(choice, step.stepId) : old));
+              }} />
           </View>
-          {canCombine && <View style={{ flexDirection: "row", gap: 6 }}>
-            <RuleButton label="上移" theme={theme} disabled={disabled || i === 0} onPress={() => move(i, i - 1)} />
-            <RuleButton label="下移" theme={theme} disabled={disabled || i === steps.length - 1} onPress={() => move(i, i + 1)} />
-            <RuleButton label="删除" theme={theme} disabled={disabled || steps.length === 1} onPress={() => change(steps.filter((_, n) => i !== n))} />
+          {(steps.length > 1 || issues[i]) && <View style={{ flexDirection: "row", gap: 6 }}>
+            {steps.length > 1 && <>
+              <RuleButton label="上移" theme={theme} disabled={disabled || i === 0 || !canPlaceActions(event, moved(steps, i, i - 1))} onPress={() => change(moved(stored, i, i - 1))} />
+              <RuleButton label="下移" theme={theme} disabled={disabled || i === steps.length - 1 || !canPlaceActions(event, moved(steps, i, i + 1))} onPress={() => change(moved(stored, i, i + 1))} />
+            </>}
+            <RuleButton label="删除" theme={theme} disabled={disabled} onPress={() => change(stored.filter((_, n) => i !== n))} />
           </View>}
         </View>
-        {action.type === "permission" && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{permissionBinding.description}</Text>}
-        <ActionParameters event={event} action={action} theme={theme} targets={targets} change={update} />
+        {!!issues[i] && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>步骤 {i + 1} · {issues[i]}</Text>}
+        {(!step.shortcutId || entry) && <Text selectable style={{ color: theme.colors.foregroundMuted, lineHeight: 20 }}>{shortcutSummary(action)}</Text>}
       </RuleCard>;
     })}
-    {canCombine && <View style={{ flexDirection: "row" }}>
-      <RuleButton theme={theme} label="＋ 添加动作" disabled={disabled || steps.length >= 8}
-        onPress={() => change([...steps, { ...fresh(isStartup(event) ? "instruction" : feedback ? "notify" : "continue"), stepId: newStepId() }])} />
-    </View>}
+    {appendChoices.length > 0 && <RuleSelect label="添加动作" buttonText="＋ 添加动作" value="" options={appendChoices} theme={theme} disabled={disabled}
+      onSelect={id => {
+        const choice = appendChoices.find(item => item.value === id);
+        if (choice) change([...stored, materialize(choice, newStepId())]);
+      }} />}
   </>;
 }

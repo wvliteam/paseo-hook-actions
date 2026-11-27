@@ -4,8 +4,20 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { PanResponder, Platform, Pressable, View, type ViewStyle } from "react-native";
 import { ruleDropTarget, type RuleFrame } from "./rule-order";
 
-type Drag = { id: string; offset: number; targetId: string; after: boolean };
+type Drag = { id: string; offset: number; targetId: string; after: boolean; frames: RuleFrame[] };
 type Session = { id: string; offset: number; frames: RuleFrame[] };
+
+function gapBetween(frames: RuleFrame[], before: number) {
+  const current = frames[before];
+  const next = frames[before + 1];
+  return current && next ? Math.max(0, next.y - current.y - current.height) : 0;
+}
+
+function gapAt(frames: RuleFrame[], index: number) {
+  if (index > 0 && index < frames.length) return gapBetween(frames, index - 1);
+  if (frames.length > 1) return gapBetween(frames, index === 0 ? 0 : frames.length - 2);
+  return 0;
+}
 
 export function useRuleDrag(ids: string[], disabled: boolean, resetKey: string, onMove: (id: string, targetId: string) => void) {
   const rows = useRef(new Map<string, View>());
@@ -21,7 +33,7 @@ export function useRuleDrag(ids: string[], disabled: boolean, resetKey: string, 
   const update = (current: Session) => {
     if (session.current !== current) return;
     const target = ruleDropTarget(current.frames, current.id, current.offset);
-    setDrag({ id: current.id, offset: target.offset, targetId: target.id, after: target.after });
+    setDrag({ id: current.id, offset: target.offset, targetId: target.id, after: target.after, frames: [...current.frames] });
   };
   return {
     drag,
@@ -33,7 +45,7 @@ export function useRuleDrag(ids: string[], disabled: boolean, resetKey: string, 
       if (latest.current.disabled || latest.current.ids.length < 2 || session.current) return false;
       const current: Session = { id, offset: 0, frames: [] };
       session.current = current;
-      setDrag({ id, offset: 0, targetId: id, after: false });
+      setDrag({ id, offset: 0, targetId: id, after: false, frames: [] });
       const nodes = latest.current.ids.flatMap(rowId => {
         const node = rows.current.get(rowId);
         return node ? [{ id: rowId, node }] : [];
@@ -66,7 +78,42 @@ export function useRuleDrag(ids: string[], disabled: boolean, resetKey: string, 
       if (target.id !== current.id) latest.current.onMove(current.id, target.id);
     },
     rowStyle(id: string): ViewStyle | undefined {
-      return drag?.id === id ? { zIndex: 2, elevation: 4, opacity: 0.95, transform: [{ translateY: drag.offset }] } : undefined;
+      const matchMedia = (globalThis as { matchMedia?: (query: string) => { matches: boolean } }).matchMedia;
+      const reducedMotion = Platform.OS === "web" && !!matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+      if (!drag) return undefined;
+      if (drag.id === id) {
+        return {
+          zIndex: 2, elevation: 6, opacity: 0.96,
+          transform: [{ translateY: drag.offset }, ...(reducedMotion ? [] : [{ scale: 1.01 }])],
+          ...(Platform.OS === "web" ? { boxShadow: "0 10px 28px rgba(16, 24, 40, 0.16)" } as ViewStyle : undefined),
+        };
+      }
+      const frames = drag.frames;
+      const currentIdx = frames.findIndex(frame => frame.id === id);
+      const sourceIdx = frames.findIndex(frame => frame.id === drag.id);
+      const targetIdx = frames.findIndex(frame => frame.id === drag.targetId);
+      if (currentIdx < 0 || sourceIdx < 0 || targetIdx < 0) return undefined;
+
+      // Keep a full row-sized slot open as the insertion point moves. The dragged row
+      // follows the pointer while every row it crosses moves out of its way.
+      const insertion = targetIdx + (drag.after ? 1 : 0);
+      const destination = insertion > sourceIdx ? insertion - 1 : insertion;
+      const source = frames[sourceIdx];
+      const gap = sourceIdx < destination
+        ? gapBetween(frames, sourceIdx)
+        : gapAt(frames, destination);
+      const extent = source.height + gap;
+      const shift = sourceIdx < destination && currentIdx > sourceIdx && currentIdx <= destination
+        ? -extent
+        : sourceIdx > destination && currentIdx >= destination && currentIdx < sourceIdx
+          ? extent
+          : 0;
+      return {
+        transform: [{ translateY: shift }],
+        ...(Platform.OS === "web" && !reducedMotion
+          ? { transition: "transform 160ms cubic-bezier(0.22, 1, 0.36, 1)" } as ViewStyle
+          : undefined),
+      };
     },
   };
 }
@@ -138,7 +185,7 @@ export function RuleOrderHandle(props: HandleProps) {
     });
   }, []);
   // Only the handle owns the touch gesture; scrolling elsewhere stays host-owned.
-  const webStyle = Platform.OS === "web" ? { touchAction: "none", userSelect: "none" } as ViewStyle : undefined;
+  const webStyle = Platform.OS === "web" ? ({ touchAction: "none", userSelect: "none", cursor: props.disabled ? "default" : props.active ? "grabbing" : "grab" } as unknown as ViewStyle) : undefined;
   return <View {...responder.panHandlers} style={webStyle}>
     <Pressable accessibilityRole="button" accessibilityLabel={"调整规则顺序 " + props.id}
       accessibilityHint="长按并上下拖动排序；轻点选择匹配优先级" accessibilityState={{ disabled: props.disabled, selected: props.active }}
