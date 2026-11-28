@@ -600,11 +600,12 @@ for (const prior of [0, 2, 3]) {
   });
 }
 
-test("only a completed turn tied to affirmative user input can write a success note", async t => {
+test("completed feedback accepts ordinary turns but skips owned automatic and unidentified turns", async t => {
   const { session, store, settings } = await setup(t);
   settings.hookRules = [{ id: "note", enabled: true, event: "completed", providers: ["*"], actions: [{ type: "note", text: "done" }] }];
   const runner = new HookRunner(store, async () => settings, () => false);
-  const append = async () => { assert.fail("unexpected note"); };
+  let notes = 0;
+  const append = async () => { notes++; };
   session.add({ type: "user_message", text: "unattributed", clientMessageId: "client-id" }, "unknown");
   await runner.turn(session.event("unknown", { kind: "completed" }), session, append);
   await runner.turn(session.event(null, { kind: "completed" }), session, append);
@@ -618,7 +619,8 @@ test("only a completed turn tied to affirmative user input can write a success n
     session.add({ type: "user_message", clientMessageId: id, text: "automated" }, type);
     assert.equal(await runner.turn(session.event(type, { kind: "completed" }), session, append), true);
   }
-  assert.deepEqual((await runner.history(session.id)).map(r => r.reason), ["轮次来源不明", "轮次来源不明"]);
+  assert.equal(notes, 1);
+  assert.deepEqual(new Set((await runner.history(session.id)).map(r => r.reason)), new Set(["缺少稳定的轮次标识", "备注已写入"]));
 });
 
 test("success prompt ownership survives reload, honors workspace and has its own rolling limit", async t => {
@@ -726,7 +728,7 @@ test("feedback-only failures share first-match priority and keep the recovery br
   assert.deepEqual(await store.read(session.id), before);
 });
 
-test("success notifications require affirmative user input and consume no model or recovery turns", async t => {
+test("success notifications accept ordinary input and consume no model or recovery turns", async t => {
   const { createServer } = await import("node:http");
   const hits: string[] = [];
   const receiver = createServer((req, res) => { hits.push(String(req.headers["idempotency-key"])); res.end(); });
@@ -743,7 +745,7 @@ test("success notifications require affirmative user input and consume no model 
     session.add({ type: "user_message", text: "task", clientMessageId: await hooks.userInput(session.id) }, turn);
     await handle(turn); await handle(turn);
   }
-  assert.equal(hits.length, 1); assert.equal(session.notes.length, 2);
+  assert.equal(hits.length, 1); assert.equal(session.notes.length, 3);
   assert.deepEqual(session.sent, []);
   assert.equal(await store.read(session.id), null);
   assert.ok((await hooks.history(session.id)).some(r => r.state === "skipped" && r.steps[0].state === "备注已写入"));
@@ -765,4 +767,60 @@ test("a failure rule with a final accepted prompt records SDK receipt without de
   controller.turn(session.event(), session);
   await controller.waitIdle();
   assert.equal(session.sent.length, 1);
+});
+
+// Coverage regression cases from the hook catalog audit.
+test("coverage: ordinary completed turns can run feedback without hook-input receipts", async t => {
+  const {session,store}=await setup(t);
+  const config=settingsSchema.parse({rules:[],hookRules:[{id:"ordinary",event:"completed",enabled:true,providers:["*"],actions:[{type:"note",text:"done"}]}]});
+  const runner=new HookRunner(store,async()=>config,()=>false);
+  t.after(()=>runner.stop());
+  session.agent={...session.agent,status:"idle",lastError:undefined};
+  await runner.turn(session.event("failed",{kind:"completed"}),session,(id,text)=>session.appendNote(id,text));
+  await runner.turn(session.event("failed",{kind:"completed"}),session,(id,text)=>session.appendNote(id,text));
+  assert.equal(session.notes.length,1);
+  assert.equal(session.sent.length,0);
+});
+test("coverage: failure feedback and recovery execute in one durable ordered chain", async t => {
+  const config=settingsSchema.parse({rules:[{...DEFAULT_RECOVERY_RULES[0],conditions:[[{field:"error.code",op:"equal",value:LIMIT_CODE}]],actions:[{type:"note",text:"before"},{type:"command",command:"compact"},{type:"continue",prompt:"continue"},{type:"note",text:"after"}]}]});
+  const {session,controller,store}=await setup(t,{rules:config.rules});
+  controller.turn(session.event(),session);await controller.waitIdle();
+  controller.turn(session.event(),session);await controller.waitIdle();
+  assert.deepEqual(session.notes.map(n=>n.text),["before","after"]);
+  assert.deepEqual(session.sent.map(s=>s.text),["/compact","continue"]);
+  assert.equal((await store.read(session.id))?.phase,"recovered");
+});
+
+test("coverage: feedback expansion does not enable untrusted success model follow-ups",async t=>{
+ const {session,store}=await setup(t);
+ const config=settingsSchema.parse({rules:[],hookRules:[{id:"guarded",event:"completed",enabled:true,providers:["*"],workspaceIds:["workspace"],actions:[{type:"prompt",prompt:"continue"}]}]});
+ const runner=new HookRunner(store,async()=>config,()=>false);t.after(()=>runner.stop());
+ await runner.turn(session.event("failed",{kind:"completed"}),session,(id,text)=>session.appendNote(id,text));
+ assert.equal(session.sent.length,0);assert.match((await runner.history(session.id))[0].reason,/hook-input/);
+});
+test("coverage: uncertain feedback blocks the rest of a mixed recovery chain and is not resent",async t=>{
+ const config=settingsSchema.parse({rules:[{...DEFAULT_RECOVERY_RULES[0],actions:[{type:"note",text:"before"},{type:"continue",prompt:"continue"}]}]});
+ const {session,store,controller}=await setup(t,{rules:config.rules});
+ let calls=0;session.appendNote=async()=>{calls++;throw new Error("lost ack");};
+ controller.turn(session.event(),session);await controller.waitIdle();
+ controller.turn(session.event(),session);await controller.waitIdle();
+ assert.equal(calls,1);assert.equal(session.sent.length,0);
+ const row=await store.read(session.id);assert.equal(row?.phase,"uncertain");assert.equal(row?.steps?.[0].submission,"unknown");
+});
+
+test("coverage: real webhook notifications bracket recovery and retain per-step receipts",async t=>{
+ const {createServer}=await import("node:http");
+ const deliveries:string[]=[];
+ const receiver=createServer(async(req,res)=>{let body="";for await(const chunk of req)body+=chunk;deliveries.push(JSON.parse(body).text);res.writeHead(204).end();});
+ await new Promise<void>(resolve=>receiver.listen(0,"127.0.0.1",resolve));
+ t.after(()=>{receiver.closeAllConnections();receiver.close();});
+ const targets=[{id:"notify",kind:"webhook" as const,url:"http://127.0.0.1:"+(receiver.address() as import("node:net").AddressInfo).port}];
+ const config=settingsSchema.parse({targets,rules:[{...DEFAULT_RECOVERY_RULES[0],actions:[{type:"notify",target:"notify",text:"before",maxPerHour:2},{type:"command",command:"compact"},{type:"continue",prompt:"go"},{type:"notify",target:"notify",text:"after",maxPerHour:2}]}]});
+ const {session,controller,store}=await setup(t,{rules:config.rules,targets,resumeObservationTimeoutMs:200,compactTimeoutMs:200});
+ controller.turn(session.event(),session);await controller.waitIdle();
+ controller.turn(session.event(),session);await controller.waitIdle();
+ assert.deepEqual(deliveries,["before","after"]);
+ assert.deepEqual(session.sent.map(s=>s.text),["/compact","go"]);
+ const record=await store.read(session.id);assert.equal(record?.phase,"recovered");
+ assert.equal(record?.steps?.[0].submission,"accepted");assert.equal(record?.steps?.[3].submission,"accepted");
 });

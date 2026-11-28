@@ -17,6 +17,9 @@ import { Field, Picker } from "./action-parameters";
 import type { ActionTemplate } from "../shared/action-templates";
 
 import { withAlpha } from "./ui-primitives";
+import { EventFieldPicker } from "./event-field-picker";
+import { TargetConnectionEditor } from "./target-connection-editor";
+import { PERMISSION_FIELDS_VERSION } from "../shared/event-projection";
 
 type Theme = PluginSurfaceProps["theme"];
 export function ActionButton({ label, onPress, theme, disabled = false }: { label: string; onPress(): void; theme: Theme; disabled?: boolean }) {
@@ -61,7 +64,7 @@ export function DryRun({ config, sample, change, theme }: { config: HookConfig; 
     else next[key] = fields[key].numeric ? Number(input) : sampleText(input, fields[key].nullable);
     setExtra(next);
   };
-  const facts = { ...eventFields(sample), "$requestFieldsVersion": 1, ...(["completed", "failed", "canceled"].includes(event) ? { "outcome.kind": event } : {}), ...extra };
+  const facts = { ...eventFields(sample), "$requestFieldsVersion": PERMISSION_FIELDS_VERSION, ...(["completed", "failed", "canceled"].includes(event) ? { "outcome.kind": event } : {}), ...extra };
   const failed = event === "failed";
   const result = failed ? explainRecoveryRules(config.rules, sample, { ...failureFields(sample), ...extra }) : undefined;
   const hook = !failed && config.hookRules.find(rule => hookMatches(rule, event, sample.provider, sample.workspaceId, facts, config.actionLists));
@@ -124,10 +127,10 @@ export function TargetEditor({ targets, theme, change, expanded = false }: { exp
         return <RuleCard key={i} theme={theme}>
           <View style={{ gap: 4 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>目标种类</Text>
-            <SegmentedControl label="目标种类" value={target.kind} options={[{ value: "webhook", label: "Webhook" }, { value: "mcp", label: "MCP" }]} theme={theme} onValueChange={kind => patch({ kind })} />
+            <SegmentedControl label="目标种类" value={target.kind} options={[{ value: "webhook", label: "Webhook" }, { value: "mcp", label: "MCP" }]} theme={theme} onValueChange={kind => patch({ kind, transport:undefined, command:undefined, args:undefined, env:undefined, method:undefined, body:undefined, timeoutMs:undefined, alwaysLoad:undefined })} />
           </View>
           <Field label="目标标识" value={target.id} theme={theme} onChange={id => patch({ id })} />
-          <Field label="HTTP 地址" value={target.url} theme={theme} onChange={url => patch({ url })} />
+          <TargetConnectionEditor target={target} theme={theme} change={patch} />
           <View style={{ flexDirection: "row" }}>
             <ActionButton label="移除目标" theme={theme} onPress={() => change(targets.filter((_, index) => index !== i))} />
           </View>
@@ -166,7 +169,7 @@ export function EventForm({ rule, config, theme, compact, templates, change }: {
       onDelete={(i, j) => setGroup(i, groups[i].filter((_, index) => index !== j))}
       controls={(test, i, j) => {
         const update = (next: Predicate) => setGroup(i, groups[i].map((old, n) => n === j ? canonicalPredicate(next) : old));
-        const field = <RuleSelect label="字段" value={test.field} options={fieldKeys(rule.event).map(value => ({ value, label: fields[value].label }))} theme={theme}
+        const field = <EventFieldPicker label="字段" value={test.field} options={fieldKeys(rule.event).map(value => ({ value, label: fields[value].label }))} theme={theme}
           onSelect={field => update({ field, op: operators(field)[0], value: fields[field].values?.[0] ?? "" })} />;
         const options = operators(test.field).map(value => ({ value, label: value + " · " + comparisons[value] }));
         const operator = <RuleSelect label="运算符" value={test.op} displayValue={test.op} options={options} theme={theme}

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { errorCodes } from "./error";
-import { CUSTOM_STATUS_KEY } from "./plugin-id";
+import { CUSTOM_STATUS_KEY, CUSTOM_METADATA_PREFIX } from "./plugin-id";
+import { permissionDetails, PERMISSION_FIELDS_VERSION } from "./event-projection";
 
 export const hookEvents = ["completed", "create", "resume", "refresh", "started", "canceled", "permission",
   "resolved", "tripped", "uncertain", "slowTurn", "slowRequest", "toolFailed", "contextHigh", "closed", "archived"] as const;
@@ -13,7 +14,7 @@ export const eventNames: Record<HookEvent | "failed", string> = {
 };
 export const timings: Record<HookEvent | "failed", { label: string; description: string }> = {
   failed: { label: "agent.turn.after · failed", description: "实时轮次因错误结束，按失败原因匹配恢复规则。" },
-  completed: { label: "agent.turn.after · completed", description: "实时轮次成功结束。插件仅匹配经 /hook-input 确认由用户发起的轮次。" },
+  completed: { label: "agent.turn.after · completed", description: "实时轮次成功结束。普通输入可触发反馈；模型续执行仍需 /hook-input 来源确认。" },
   canceled: { label: "agent.turn.after · canceled", description: "实时轮次被取消，可按取消原因匹配规则。" },
   started: { label: "agent.turn.before", description: "实时轮次开始时触发，回放历史记录时会跳过。" },
   create: { label: "agent.open.before · create", description: "新建会话首次交互式启动前触发，动作仅作用于本次启动。" },
@@ -48,7 +49,7 @@ export const eventActions = {
   slowRequest: feedback, toolFailed: feedback, contextHigh: [...feedback, "command"], closed: feedback, archived: feedback,
 } as const;
 export type ActionKind = typeof eventActions[keyof typeof eventActions][number];
-export type Facts = Record<string, string | number | boolean | null | undefined | { readonly invalid: true }>;
+export type Facts = Record<string, z.infer<ReturnType<typeof z.json>> | undefined | { readonly invalid: true }>;
 type EventTiming = HookEvent | "failed";
 export const permissionBinding = {
   condition: { field: "request.kind", op: "equal", value: "tool" } as const,
@@ -57,15 +58,15 @@ export const permissionBinding = {
 export type FieldUsage = "condition" | "parameter";
 type FieldOptions = {
   values?: readonly string[]; numeric?: true; boolean?: true; nullable?: boolean; optional?: boolean;
-  fromRequest?: true; availableWhen?: "tool" | "deny"; allowParameterBinding?: boolean;
+  fromRequest?: true; availableWhen?: "tool" | "deny"; allowParameterBinding?: boolean; json?: true;
 };
 type Field = FieldOptions & {
-  label: string; valueType: "number" | "string" | "boolean" | "enum"; allowCondition: boolean;
+  label: string; valueType: "number" | "string" | "boolean" | "enum" | "json"; allowCondition: boolean;
 } & ({ source: "hook"; pathSegments: readonly (string | number)[]; resolverId?: never } |
   { source: "derived"; resolverId: string; pathSegments?: never });
 
 function fieldProperties(label: string, options: FieldOptions) {
-  const valueType: Field["valueType"] = options.boolean ? "boolean" : options.numeric ? "number" : options.values ? "enum" : "string";
+  const valueType: Field["valueType"] = options.json ? "json" : options.boolean ? "boolean" : options.numeric ? "number" : options.values ? "enum" : "string";
   return { label, valueType, optional: false, nullable: false, allowCondition: true, allowParameterBinding: true, ...options };
 }
 function raw(label: string, pathSegments: readonly (string | number)[], options: FieldOptions = {}): Field {
@@ -93,6 +94,10 @@ export const fields: Record<string, Field> = {
   "request.title": raw("请求标题", ["request", "title"], { ...joined, optional: true }),
   "request.description": raw("请求描述", ["request", "description"], { ...joined, optional: true }),
   "request.firstActionId": raw("首个请求选项 ID", ["request", "actions", 0, "id"], { ...joined, optional: true }),
+  "request.firstActionLabel": raw("首个选项文本", ["request", "actions", 0, "label"], { ...joined, optional: true }),
+  "request.firstActionBehavior": raw("首个选项行为", ["request", "actions", 0, "behavior"], { ...joined, optional: true, values: ["allow", "deny"] }),
+  ...Object.fromEntries(["command", "cwd", "path", "url", "domain", "optionIds", "optionLabels", "optionBehaviors", "optionCount"].map(key =>
+    ["request." + key, derived("请求 · " + key, "permissionDetail", { ...joined, optional: true, ...(key === "optionCount" ? { numeric: true as const } : {}) })])),
   "request.hasOptions": derived("请求提供选项", "hasRequestActions", { ...joined, ...bool }),
   "request.id": raw("请求 ID", ["request", "id"]), "tool.name": raw("工具名", ["request", "name"], { ...joined, availableWhen: "tool" }),
   resolution: raw("处理结果", ["resolution", "behavior"], { values: ["allow", "deny"] }),
@@ -102,11 +107,14 @@ export const fields: Record<string, Field> = {
   "recovery.reason": derived("恢复停止原因", "recoveryReason"), "rule.id": derived("恢复规则 ID", "recoveryRule"),
   "incident.id": derived("故障标识", "recoveryIncident"), "wait.minutes": derived("等待时长（分钟）", "elapsedMinutes", { numeric: true }),
   "tool.failures": derived("连续失败次数", "consecutiveFailures", { numeric: true }),
+  ...Object.fromEntries(["callId", "error.message", "error.code", "command", "cwd", "path", "url", "inputSummary", "exitCode"].map(key =>
+    ["tool." + key, derived("工具 · " + key, "failedToolDetail", { optional: true, ...(key === "exitCode" ? { numeric: true as const } : {}) })])),
   "context.percent": derived("上下文用量（%）", "contextUsagePercent", { numeric: true }),
   "archive.time": raw("归档时间", ["archivedAt"]),
 };
 export const agentFieldKeys = ["provider", "workspace.id", "agent.title", "agent.id", "agent.cwd", "agent.parentAgentId", "agent.background", "metadata.customStatus"];
-export const requestFieldKeys = ["request.kind", "request.id", "tool.name", "request.hasOptions", "request.provider", "request.name", "request.title", "request.description", "request.firstActionId"];
+export const requestFieldKeys = ["request.kind", "request.id", "tool.name", "request.hasOptions", "request.provider", "request.name", "request.title", "request.description", "request.firstActionId",
+  "request.firstActionLabel", "request.firstActionBehavior", "request.command", "request.cwd", "request.path", "request.url", "request.domain", "request.optionIds", "request.optionLabels", "request.optionBehaviors", "request.optionCount"];
 const specific: Record<EventTiming, readonly string[]> = {
   failed: ["turn.id", "outcome.kind", "error.code", "error.message", "outcome.error.code"],
   completed: ["turn.id", "outcome.kind"], create: [], resume: [], refresh: [], started: ["turn.id"],
@@ -114,7 +122,7 @@ const specific: Record<EventTiming, readonly string[]> = {
   resolved: [...requestFieldKeys, "resolution", "resolution.selectedActionId", "resolution.message", "resolution.interrupt"],
   uncertain: ["incident.id", "rule.id", "recovery.reason"], tripped: ["incident.id", "rule.id", "recovery.reason"],
   slowTurn: ["turn.id", "wait.minutes"], slowRequest: [...requestFieldKeys, "wait.minutes"],
-  toolFailed: ["turn.id", "tool.name", "tool.failures"], contextHigh: ["context.percent"], closed: [], archived: ["archive.time"] };
+  toolFailed: ["turn.id", "tool.name", "tool.failures", "tool.callId", "tool.error.message", "tool.error.code", "tool.command", "tool.cwd", "tool.path", "tool.url", "tool.inputSummary", "tool.exitCode"], contextHigh: ["context.percent"], closed: [], archived: ["archive.time"] };
 export type FieldDefinition = Field & { id: string; displayPath: string };
 function displayPath(segments: readonly (string | number)[]) {
   return segments.reduce<string>((path, part) => {
@@ -143,14 +151,25 @@ function allows(field: FieldDefinition, usage: FieldUsage) {
   return usage === "condition" ? field.allowCondition : field.allowParameterBinding;
 }
 export function fieldKeys(event: EventTiming, usage: FieldUsage = "condition") {
-  return [...registeredFields.get(event)!.values()].filter(field => allows(field, usage)).map(field => field.id);
+  return [...registeredFields.get(event)!.values(), ...Object.keys(fields).filter(key => key.startsWith("metadata.custom.")).map(key => fieldDefinition(event, key)!)].filter(field => allows(field, usage)).map(field => field.id);
+}
+// Typed selectors address literal top-level custom keys, including keys containing dots.
+export function fieldForKey(key: string): Field | undefined {
+  if (Object.hasOwn(fields, key)) return fields[key];
+  const match = /^metadata\.custom\.(string|number|boolean|json)\.([a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127})$/.exec(key);
+  if (!match || match[2].split(".").some(p => ["__proto__", "constructor", "prototype"].includes(p))) return;
+  const [, type, name] = match;
+  const value = raw("自定义 " + name + " · " + type, ["agent", "metadata", CUSTOM_METADATA_PREFIX + name], { optional: true, nullable: type === "json", ...(type === "json" ? { json: true as const } : type === "number" ? { numeric: true as const } : type === "boolean" ? bool : {}) });
+  fields[key] = value;
+  return value;
 }
 export function fieldDefinition(event: EventTiming, key: string, usage: FieldUsage = "condition") {
-  const field = registeredFields.get(event)?.get(key);
+  const custom = key.startsWith("metadata.custom.") && fieldForKey(key);
+  const field = custom ? definitionFor(event, key) : registeredFields.get(event)?.get(key);
   return field && allows(field, usage) ? field : undefined;
 }
 
-type FieldRead = { status: "value"; value: string | number | boolean | null } |
+type FieldRead = { status: "value"; value: z.infer<ReturnType<typeof z.json>> } |
   { status: "missing" | "unavailable" | "invalid" };
 const malformed = { invalid: true } as const;
 function ownPath(root: unknown, segments: readonly (string | number)[]): unknown {
@@ -171,6 +190,7 @@ function ownPath(root: unknown, segments: readonly (string | number)[]): unknown
 function classify(field: Field, value: unknown): FieldRead {
   if (value === undefined) return { status: "missing" };
   if (value === null) return field.nullable ? { status: "value", value } : { status: "invalid" };
+  if (field.json) { const parsed = z.json().safeParse(value); return parsed.success ? { status: "value", value: parsed.data } : { status: "invalid" }; }
   if (field.boolean && typeof value === "boolean" || field.numeric && typeof value === "number" && Number.isFinite(value)) return { status: "value", value };
   if (!field.boolean && !field.numeric && typeof value === "string" && (!field.values || field.values.includes(value))) return { status: "value", value };
   return { status: "invalid" };
@@ -189,6 +209,8 @@ function suppliedValue(payload: object, key: string, field: Field): unknown {
   } else if (field.resolverId === "hasRequestActions" && Object.hasOwn(payload, "request")) {
     const actions = ownPath(payload, ["request", "actions"]);
     return actions === undefined ? false : Array.isArray(actions) ? actions.length > 0 : malformed;
+  } else if (field.resolverId === "permissionDetail" && Object.hasOwn(payload, "request")) {
+    return permissionDetails(ownPath(payload, ["request"]))[key];
   } else if (field.resolverId === "normalizedErrorCode" && Object.hasOwn(payload, "outcome")) {
     const message = ownPath(payload, ["outcome", "error", "message"]);
     const code = ownPath(payload, ["outcome", "error", "code"]);
@@ -198,7 +220,7 @@ function suppliedValue(payload: object, key: string, field: Field): unknown {
   return stored;
 }
 
-// Project only the registered scalar values. Persisting a request never copies an SDK object or its input.
+// Only registered values are projected. Requests expose selected scalars, never their whole input.
 export function projectFields(payload: object, keys: readonly string[]): Facts {
   const facts: Facts = {};
   for (const key of keys) {
@@ -223,10 +245,15 @@ export function readField(event: EventTiming, key: string, facts: object, usage:
     if (outcome !== undefined && outcome !== event) return { status: "unavailable" };
   }
   const value = suppliedValue(facts, key, field);
+  if (event === "resolved" && fields[key].resolverId === "permissionDetail" &&
+      Number(ownPath(facts, ["$requestFieldsVersion"]) ?? 0) < PERMISSION_FIELDS_VERSION) return { status: "unavailable" };
   if (field.boolean && field.fromRequest && value === undefined) return { status: "unavailable" };
   if (event === "resolved" && field.fromRequest && value === undefined &&
       ["request.name", "request.provider", "request.title", "request.description", "request.firstActionId"].includes(key) &&
       !Object.hasOwn(facts, "$requestFieldsVersion")) return { status: "unavailable" };
+  if (event === "resolved" && field.fromRequest && value === undefined &&
+      ["request.command", "request.cwd", "request.path", "request.url", "request.domain", "request.optionIds", "request.optionLabels", "request.optionBehaviors", "request.optionCount", "request.firstActionLabel", "request.firstActionBehavior"].includes(key) &&
+      Number(ownPath(facts, ["$requestFieldsVersion"]) ?? 0) < 2) return { status: "unavailable" };
   return classify(field, value);
 }
 
@@ -245,25 +272,27 @@ export type Predicate = { field: string; op: keyof typeof comparisons; value: st
 export function canonicalPredicate(test: Predicate): Predicate {
   // Older settings persisted all control values as strings. Normalize only these two legacy forms.
   if (typeof test.value !== "string" || isPresence(test.op)) return test;
-  const field = Object.hasOwn(fields, test.field) ? fields[test.field] : undefined;
+  const field = fieldForKey(test.field);
   if (field?.boolean && (test.value === "true" || test.value === "false")) return { ...test, value: test.value === "true" };
   if (field?.numeric && test.value.trim() && Number.isFinite(Number(test.value))) return { ...test, value: Number(test.value) };
   return test;
 }
 export function operators(key: string): Predicate["op"][] {
-  const field = Object.hasOwn(fields, key) ? fields[key] : undefined;
+  const field = fieldForKey(key);
+  if (field?.json) return ["exists", "not_exists", "is_null", "not_null"];
   const base: Predicate["op"][] = field?.numeric ? ["gte", "lte", "gt", "lt", "equal", "not_equal"] :
     field?.boolean ? ["equal", "not_equal"] : field?.values ? ["equal", "not_equal", "in"] :
       ["equal", "not_equal", "contains", "wildcard", "regex"];
   return [...base, "exists", "not_exists", ...(field?.nullable ? ["is_null", "not_null"] as const : [])];
 }
 export function conditionValueIssue(test: Predicate) {
-  const field = Object.hasOwn(fields, test.field) ? fields[test.field] : undefined;
+  const field = fieldForKey(test.field);
   if (!field || !operators(test.field).includes(test.op)) return "字段与运算符不兼容";
   if (isPresence(test.op)) return;
   const { value } = canonicalPredicate(test);
   if (field.numeric) {
-    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || (test.field === "context.percent" && value > 100)) return "数值无效";
+    const signed = test.field.startsWith("metadata.custom.number.") || test.field === "tool.exitCode";
+    if (typeof value !== "number" || !Number.isFinite(value) || (!signed && value < 0) || (test.field === "context.percent" && value > 100)) return "数值无效";
   } else if (field.boolean) {
     if (typeof value !== "boolean") return "需要布尔值";
   } else if (test.op === "in") {

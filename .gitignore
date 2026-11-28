@@ -20,3 +20,4 @@ progress.md
 .env.*
 !.env.example
 *.log
+test-results/

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { canonicalPredicate, comparisons, conditionValueIssue, fieldKeys, fields, isPresence, operators, storedPredicate, testPredicate, type Facts, type Predicate } from "./event-catalog";
+import { canonicalPredicate, comparisons, conditionValueIssue, fieldDefinition, fieldKeys, fields, isPresence, operators, storedPredicate, testPredicate, type Facts, type Predicate } from "./event-catalog";
 
 const legacyFields = ["provider", "error.code", "error.message"];
 const legacyOperators = ["equal", "not_equal", "contains", "wildcard", "regex"] as const;
@@ -11,7 +11,7 @@ export function failureOperators(key: string) {
 }
 
 const storedCondition = storedPredicate.superRefine((condition, context) => {
-  if (!fieldKeys("failed").includes(condition.field)) {
+  if (!fieldDefinition("failed", condition.field)) {
     context.addIssue({ code: "custom", path: ["field"], message: "当前事件不支持此字段" });
     return;
   }

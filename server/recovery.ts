@@ -1,6 +1,9 @@
 import { chainIssue } from "../shared/action-bindings";
 import { boundList, failureFields } from "../shared/hook-actions";
-import { isCompactAction } from "../shared/rules";
+import { isCompactAction, isSessionUpdate, isFeedback, stepIdentity } from "../shared/rules";
+import { deliverFeedback } from "./feedback";
+import { writeMetadata } from "./metadata";
+import { DeliveryUncertain } from "./types";
 import type { PaseoAgent } from "@getpaseo/client";
 import type { Phase, RecoverySettings } from "../shared/contracts";
 import { matchesRuleError, type RecoveryRule } from "../shared/rules";
@@ -225,7 +228,7 @@ export async function executeCompact(session: Session, messageId: string, settin
 export async function runRecovery(
   session: Session, store: Store, record: Journal, inbox: Inbox,
   rule: RecoveryRule, readSettings: () => Promise<RecoverySettings>, signal: AbortSignal,
-  options: { pollMs?: number; tryAcquireCompact?: (limit: number) => (() => void) | undefined } = {},
+  options: { pollMs?: number; tryAcquireCompact?: (limit: number) => (() => void) | undefined; reserveNotification?: (limit: number) => Promise<boolean> } = {},
 ) {
   const pollMs = options.pollMs ?? 500;
   const scan = timelineScanner(session, inbox, signal);
@@ -298,6 +301,29 @@ export async function runRecovery(
     assertIdle(await fence());
     const settings = await readSettings();
     for (const [actionIndex, action] of rule.actions.entries()) {
+      if (isSessionUpdate(action)) {
+        const agent = await fence();
+        const current = await checkSettings();
+        if (action.type === "notify" && action.maxPerHour !== undefined &&
+            (!options.reserveNotification || !await options.reserveNotification(action.maxPerHour))) throw new Stop("paused", "通知已达到此规则每小时上限");
+        const status = record.steps?.[actionIndex];
+        const delivery = "tlr-feedback-" + record.incidentId + "-" + stepIdentity(action, actionIndex);
+        if (status) { status.deliveryId = delivery; status.submission = "unknown"; status.state = "反馈提交结果待确认"; }
+        await step("checking", "执行恢复链反馈");
+        try {
+          await fence();
+          if (signal.aborted) throw new Stop("paused", "自动恢复已取消");
+          if (action.type === "metadata.set") await writeMetadata(session, action, signal, agent.workspaceId ?? null);
+          else if (isFeedback(action)) await deliverFeedback(action, delivery, current, signal, "failed", session.id, (id, text) => session.appendNote(id, text));
+        } catch (error) {
+          if (status) status.state = error instanceof Error ? error.message : "反馈失败";
+          if (error instanceof DeliveryUncertain) throw new Stop("uncertain", error.message);
+          throw error;
+        }
+        if (status) { status.submission = "accepted"; status.state = "已完成"; }
+        await step("checking", "反馈已确认");
+        continue;
+      }
       const needsCompact = isCompactAction(action);
       inbox.compactEndedAt = null;
       inbox.compactError = false;

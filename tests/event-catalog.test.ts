@@ -320,3 +320,89 @@ test("feedback records earlier steps and never resends an uncertain webhook afte
   await reloaded.dispatch("canceled", agent, "T", {}, async () => assert.fail("reloaded event was replayed"));
   await reloaded.stop();
 });
+
+test("coverage: permission command, path and domain remain usable after resolution", async t => {
+  const f=await fixture(t,[rule("resolved",{type:"note",text:"{{request.command}} / {{request.cwd}} / {{request.path}} / {{request.domain}}",substitute:true})]);
+  await f.runtime.permission({agent,request:{...f.request,input:{command:"git status",cwd:"/repo",file_path:"/repo/a",url:"https://example.com/api"}}});
+  await f.runtime.resolved({agent,requestId:f.request.id,resolution:{behavior:"allow"}});
+  assert.deepEqual([...f.notes.values()],["git status / /repo / /repo/a / example.com"]);
+});
+test("coverage: tool failures include call identity, error and exit code", async t => {
+  const f=await fixture(t,[rule("toolFailed",{type:"note",text:"{{tool.callId}}: {{tool.error.message}} ({{tool.exitCode}})",substitute:true})]);
+  await f.runtime.started({agent,turnId:"t"});
+  f.item(1,{type:"tool_call",callId:"call-1",name:"shell",status:"failed",error:{message:"bad exit",code:"EXIT"},detail:{type:"shell",command:"npm test",exitCode:2}});
+  await until(()=>[...f.notes.values()].includes("call-1: bad exit (2)"));
+});
+test("coverage: slow turns escalate through thresholds and survive a permission wait", async t => {
+  const wait=(id:string,value:number)=>({...rule("slowTurn",{type:"note" as const,text:id},[[{field:"wait.minutes",op:"gte",value}]]),id});
+  const f=await fixture(t,[wait("first",0.0005),wait("second",0.001)]);
+  f.snapshot.activeTurn={turnId:"t"} as PaseoAgent["activeTurn"];
+  await f.runtime.started({agent,turnId:"t"});
+  await new Promise(r=>setTimeout(r,100));
+  assert.equal(f.notes.size,0,"permission wait must not produce a turn reminder");
+  f.snapshot.pendingPermissions=[];
+  await until(()=>f.notes.size===2);
+  assert.deepEqual([...f.notes.values()],["first","second"]);
+  await new Promise(r=>setTimeout(r,100));
+  assert.equal(f.notes.size,2);
+});
+test("coverage: arbitrary typed custom metadata can filter and bind across hooks",()=>{
+  const key="metadata.custom.number.retryCount";
+  const config=settingsSchema.safeParse({hookRules:[rule("started",{type:"note",text:"attempt {{metadata.custom.number.retryCount}}",substitute:true},[[{field:key,op:"gte",value:2}]])]});
+  assert.equal(config.success,true,config.success?"":config.error.message);
+  assert.deepEqual(readField("started",key,{agent:{metadata:{[CUSTOM_STATUS_KEY.replace(/status$/, "retryCount")]:3}}}),{status:"value",value:3});
+  assert.deepEqual(readField("started",key,{agent:{metadata:{[CUSTOM_STATUS_KEY.replace(/status$/, "retryCount")]:"3"}}}),{status:"invalid"});
+});
+
+test("coverage: tool-specific approval fields select a precise rule instead of a broad tool rule",async t=>{
+ const f=await fixture(t,[rule("permission",{type:"permission",decision:"allow"},[[{field:"request.command",op:"equal",value:"git status"}]]),{...rule("permission",{type:"note",text:"manual"}),id:"fallback"}]);
+ await f.runtime.permission({agent,request:{...f.request,input:{command:"rm -rf /tmp/unknown"}}});
+ assert.equal(f.responses.length,0);assert.deepEqual([...f.notes.values()],["manual"]);
+});
+test("coverage: timeout escalation retains per-rule receipts across a runtime reload",async t=>{
+ const make=(id:string,value:number)=>({...rule("slowTurn",{type:"note" as const,text:id},[[{field:"wait.minutes",op:"gte",value}]]),id});
+ const f=await fixture(t,[make("one",0.0005),make("two",0.004)]);
+ f.snapshot.pendingPermissions=[];f.snapshot.activeTurn={turnId:"t"} as PaseoAgent["activeTurn"];
+ await f.runtime.started({agent,turnId:"t"});await until(()=>f.notes.size===1);
+ await f.runtime.stop();
+ const reloaded=new EventRuntime(join(f.store.directory,"events"),f.runner,f.controller,async()=>f.config);
+ t.after(()=>reloaded.stop());
+ reloaded.connect({agents:{ref:()=>f.handle,list:async()=>({entries:[],pageInfo:{}})}} as unknown as PaseoApi);
+ await until(()=>f.notes.size===2);
+ assert.deepEqual([...f.notes.values()],["one","two"]);
+ assert.equal((await f.runner.history(agent.id)).filter(r=>r.event==="slowTurn").length,2);
+});
+
+test("coverage: slow request escalation stops after the actual request is resolved",async t=>{
+ const make=(id:string,value:number)=>({...rule("slowRequest",{type:"note" as const,text:id},[[{field:"wait.minutes",op:"gte",value}]]),id});
+ const f=await fixture(t,[make("first",0.0005),make("later",0.01)]);
+ await f.runtime.permission({agent,request:f.request});
+ await until(()=>f.notes.size===1);
+ f.snapshot.pendingPermissions=[];
+ await f.runtime.resolved({agent,requestId:f.request.id,resolution:{behavior:"allow"}});
+ await new Promise(r=>setTimeout(r,650));
+ assert.deepEqual([...f.notes.values()],["first"]);
+});
+test("coverage: precise approval can allow the matching command with fresh request facts",async t=>{
+ const f=await fixture(t,[rule("permission",{type:"permission",decision:"allow"},[[{field:"request.command",op:"equal",value:"git status"}]])]);
+ const request={...f.request,detail:{type:"shell" as const,command:"git status",cwd:"/repo"}};
+ f.snapshot.pendingPermissions=[request];
+ await f.runtime.permission({agent,request});
+ assert.deepEqual(f.responses,[{requestId:request.id,response:{behavior:"allow"}}]);
+});
+test("new fields fail closed for historical request joins and typed metadata mismatches",()=>{
+ assert.equal(readField("resolved","request.command",{"request.kind":"tool","$requestFieldsVersion":1}).status,"unavailable");
+ assert.equal(testPredicate({field:"request.command",op:"not_exists",value:""},{"request.kind":"tool","$requestFieldsVersion":1},"resolved"),false);
+ assert.equal(readField("started","metadata.custom.string.__proto__",{}).status,"unavailable");
+ assert.equal(testPredicate({field:"metadata.custom.number.offset",op:"lt",value:0},{agent:{metadata:{[CUSTOM_STATUS_KEY.replace(/status$/,"offset")]:-1}}},"started"),true);
+});
+
+test("coverage: upgrading timeout identities honors an existing legacy delivery receipt",async t=>{
+ const r=rule("slowRequest",{type:"note",text:"once"},[[{field:"wait.minutes",op:"gte",value:0.0005}]]);
+ const f=await fixture(t,[r]);
+ await f.runner.dispatch("slowRequest",agent,f.request.id,{"request.kind":"tool","request.id":f.request.id,"wait.minutes":1},async(_action,id)=>{f.notes.set(id,"once");return "sent";});
+ await f.runtime.permission({agent,request:f.request});
+ await new Promise(resolve=>setTimeout(resolve,150));
+ assert.equal(f.notes.size,1);
+ assert.equal((await f.runner.history(agent.id)).filter(row=>row.event==="slowRequest").length,1);
+});

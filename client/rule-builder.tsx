@@ -8,7 +8,8 @@ import { initialConditions, ruleExpression, type RecoveryAction, type RecoveryRu
 import { RuleActions } from "./rule-actions";
 import type { ActionTemplate } from "../shared/action-templates";
 import { PredicateInput } from "./predicate-input";
-import { canonicalPredicate, fields, isPresence } from "../shared/event-catalog";
+import { canonicalPredicate, fieldKeys, fields, isPresence } from "../shared/event-catalog";
+import { EventFieldPicker } from "./event-field-picker";
 import type { Target } from "../shared/hook-actions";
 
 type Props = {
@@ -42,7 +43,7 @@ export function RuleBuilder({ rule, templates, targets, onChange, disabled, them
           const validation = conditionSchema.safeParse(condition);
           const firstIssue = validation.success ? undefined : validation.error.issues[0];
           const validationMessage = firstIssue ? firstIssue.code === "too_small" ? "请输入目标值" : firstIssue.message : "";
-          const field = <RuleSelect label="字段" value={condition.field} options={FIELD_OPTIONS} disabled={disabled} theme={theme} onSelect={field => {
+          const field = <EventFieldPicker label="字段" value={condition.field} options={[...FIELD_OPTIONS, ...fieldKeys("failed").filter(key=>!FIELD_OPTIONS.some(option=>option.value===key)).map(value=>({value,label:fields[value].label}))]} disabled={disabled} theme={theme} onSelect={field => {
             const ops = failureOperators(field);
             const op = ops.some(o => o.value === condition.op) ? condition.op : ops[0].value;
             const options = fields[field].values;

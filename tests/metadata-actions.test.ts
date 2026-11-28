@@ -102,3 +102,15 @@ test("metadata writes check live workspace and host capability, and preserve a l
   await assert.rejects(writeMetadata(session, action, signal, "w"), DeliveryUncertain);
   assert.equal(calls, 1);
 });
+
+test("coverage: numeric, boolean and JSON metadata round-trip into later hook conditions and bindings", async t => {
+  const prefix=CUSTOM_METADATA_PREFIX;
+  const f=await setup(t,[
+    {id:"save",event:"resolved",enabled:true,providers:["*"],actions:[{type:"metadata.set",patch:{[prefix+"retryCount"]:fixed(2),[prefix+"ready"]:fixed(true),[prefix+"details"]:fixed({files:["a"]})}}]},
+    {id:"read",event:"started",enabled:true,providers:["*"],tests:[[{field:"metadata.custom.number.retryCount",op:"gte",value:2},{field:"metadata.custom.boolean.ready",op:"equal",value:true}]],actions:[{type:"metadata.set",patch:{[prefix+"copy"]:{kind:"field",fieldId:"metadata.custom.json.details"}}},{type:"note",text:"count {{metadata.custom.number.retryCount}} / {{metadata.custom.json.details}}",substitute:true}]}
+  ]);
+  await f.runtime.resolved({agent,requestId:"roundtrip",resolution:{behavior:"allow"}});
+  await f.runtime.started({agent:{...agent,metadata:f.metadata},turnId:"later"});
+  assert.deepEqual(f.metadata[prefix+"copy"],{files:["a"]});
+  assert.deepEqual(f.notes,['count 2 / {"files":["a"]}']);
+});

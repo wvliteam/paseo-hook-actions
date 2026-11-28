@@ -7,9 +7,10 @@ import { metadataFieldIssue, renderMetadataPatch } from "./metadata";
 import { chainIssue, needsWorkspace } from "./action-bindings";
 import { configId as id, stepIdSchema, validateStepIds, recoveryActionSchemaFor, recoveryRuleSchema, type RecoveryRule, type RuleSample } from "./rules";
 
-import { eventActions, agentFieldKeys, projectFields, fieldKeys, hookEvents, conditionValueIssue, permissionBinding, storedPredicate, canonicalPredicate, testPredicate, thresholdField, type Facts, type HookEvent, type ActionKind } from "./event-catalog";
+import { eventActions, agentFieldKeys, fields, fieldDefinition, projectFields, fieldKeys, hookEvents, conditionValueIssue, permissionBinding, storedPredicate, canonicalPredicate, testPredicate, thresholdField, readField, requestFieldKeys, type Facts, type HookEvent, type ActionKind } from "./event-catalog";
+import { targetSchema } from "./targets";
+export { targetSchema } from "./targets";
 
-export const targetSchema = z.object({ id, kind: z.enum(["webhook", "mcp"]), url: z.url({ protocol: /^https?$/ }) });
 export type Target = z.infer<typeof targetSchema>;
 export function hookActionSchemaFor(mode: "rule" | "template") {
   const textOptions = { params: parameterBindings, text: z.string().trim().max(4000).default(""), substitute: z.boolean().optional() };
@@ -57,7 +58,7 @@ export type EventFields = Facts;
 type AgentFields = { id?: string; agentId?: string; provider: string; title?: string | null; workspaceId?: string | null;
   parentAgentId?: string | null; cwd?: string; background?: boolean; metadata?: Readonly<Record<string, unknown>> };
 export function eventFields(agent: AgentFields): EventFields {
-  const facts = projectFields({ agent }, agentFieldKeys);
+  const facts = projectFields({ agent }, [...agentFieldKeys, ...Object.keys(fields).filter(key => key.startsWith("metadata.custom."))]);
   if (facts["agent.id"] === undefined && agent.agentId !== undefined) facts["agent.id"] = agent.agentId;
   return facts;
 }
@@ -138,6 +139,8 @@ export function hookSkipReason(rule: HookRule, event: HookRule["event"], provide
   const values = { ...facts, provider, "workspace.id": workspace };
   if (event === "permission" && hookActions(rule, lists).some(a => a.type === "permission") &&
       !testPredicate(permissionBinding.condition, values, event)) return permissionBinding.description;
+  if (event === "permission" && hookActions(rule, lists).some(a => a.type === "permission") &&
+      requestFieldKeys.some(key => readField(event, key, values).status === "invalid")) return "请求字段无效或超限，自动权限应答已跳过";
   if (rule.tests?.length && !rule.tests.some(group => group.every(test => testPredicate(test, values, event)))) return "条件未命中";
 }
 export function hookMatches(rule: HookRule, event: HookRule["event"], provider: string, workspace?: string | null, facts: Facts = {}, lists: ActionList[] = []) {
@@ -190,7 +193,7 @@ export function validateBindings(config: HookConfig, ctx: z.RefinementCtx) {
             if (threshold && !group.some(t => t.field === threshold && t.op === "gte" && Number(t.value) > 0)) throw new Error("每组需设置正数阈值（大于等于）");
             for (const [index, t] of group.entries()) {
               const where = `条件组 ${groupIndex + 1} 第 ${index + 1} 项`;
-              if (!fieldKeys(rule.event).includes(t.field)) throw new Error(`${where} 与事件不兼容`);
+              if (!fieldDefinition(rule.event, t.field)) throw new Error(`${where} 与事件不兼容`);
               const issue = conditionValueIssue(t);
               if (issue) throw new Error(`${where} ${issue}`);
             }

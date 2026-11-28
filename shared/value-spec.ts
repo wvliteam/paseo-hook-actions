@@ -1,10 +1,10 @@
 import { z } from "zod";
-import { fieldKeys, fields, readField, type Facts, type HookEvent } from "./event-catalog";
+import { fieldDefinition, fieldForKey, readField, type Facts, type HookEvent } from "./event-catalog";
 
 type Event = HookEvent | "failed";
 export type ValueType = "string" | "number" | "boolean" | "json";
 
-const fieldId = z.string().min(1).max(128);
+const fieldId = z.string().min(1).max(256);
 const fieldPart = z.strictObject({ kind: z.literal("field"), fieldId });
 const textPart = z.strictObject({ kind: z.literal("text"), value: z.string().max(4000) });
 export const valueSpecSchema = z.discriminatedUnion("kind", [
@@ -31,7 +31,7 @@ export function templateText(spec: Extract<ValueSpec, { kind: "template" }>) {
 }
 
 export function parameterFieldMatches(key: string, expected: ValueType) {
-  const field = Object.hasOwn(fields, key) ? fields[key] : undefined;
+  const field = fieldForKey(key);
   if (!field) return false;
   return expected === "json" || (field.valueType === "enum" ? "string" : field.valueType) === expected;
 }
@@ -43,10 +43,9 @@ export function valueSpecIssue(spec: ValueSpec, event: Event, expected: ValueTyp
   }
   if (spec.kind === "template" && expected !== "string" && expected !== "json") return "该参数不接受文本模板";
   const parts = spec.kind === "field" ? [spec] : spec.parts;
-  const allowed = fieldKeys(event, "parameter");
   for (const part of parts) {
     if (part.kind !== "field") continue;
-    if (!allowed.includes(part.fieldId)) return "此事件不支持字段 " + part.fieldId;
+    if (!fieldDefinition(event, part.fieldId, "parameter")) return "此事件不支持字段 " + part.fieldId;
     if (spec.kind === "field" && !parameterFieldMatches(part.fieldId, expected)) return "字段 " + part.fieldId + " 的类型与参数不兼容";
   }
 }
@@ -70,7 +69,7 @@ export function resolveValueSpec(spec: ValueSpec, event: Event, facts: Facts, ex
     if (part.kind === "text") return part.value;
     const value = read(part.fieldId);
     if (value === null) throw new Error("缺少字段 " + part.fieldId + " 的模板值");
-    return String(value);
+    return typeof value === "object" ? JSON.stringify(value) : String(value);
   }).join("");
 }
 

@@ -74,7 +74,7 @@ export function editableActions(actions: RecoveryAction[]): RecoveryAction[] {
 }
 
 export function legacyActionOrderIssue(actions: readonly { type: string }[]) {
-  if (actions.every(isSessionUpdate)) return;
+  if (actions.some(isSessionUpdate)) return;
   const compactCount = actions.filter(action => action.type === "compact").length;
   const continueIndex = actions.findIndex(action => action.type === "continue");
   if (compactCount > 1 || continueIndex !== actions.length - 1 || continueIndex < 0 ||

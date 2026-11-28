@@ -2,10 +2,10 @@ import { conditionSchema, type RuleCondition } from "../shared/conditions";
 import { initialConditions, type RecoveryAction, type RecoveryRule } from "../shared/rules";
 import { chainIssue } from "../shared/action-bindings";
 import { actionParameterIssue, type HookAction, type HookRule, type ActionList } from "../shared/hook-actions";
-import { canonicalPredicate, conditionValueIssue, defaultTests, eventActions, fieldKeys, operators, timings, type HookEvent, type Predicate } from "../shared/event-catalog";
+import { canonicalPredicate, conditionValueIssue, defaultTests, eventActions, fieldDefinition, operators, timings, type HookEvent, type Predicate } from "../shared/event-catalog";
 
 export function conditionIssue(event: HookEvent, test: Predicate) {
-  if (!fieldKeys(event).includes(test.field)) return `此时机不提供字段 ${test.field}，请选择其他字段或删除条件。`;
+  if (!fieldDefinition(event, test.field)) return `此时机不提供字段 ${test.field}，请选择其他字段或删除条件。`;
   if (!operators(test.field).includes(test.op)) return `字段 ${test.field} 不支持运算符 ${test.op}，请选择其他运算符。`;
 }
 

@@ -265,6 +265,7 @@ export class Controller {
       worker.inbox = new Inbox(record, rule);
       await runRecovery(session, this.store, record, worker.inbox, rule, this.settings, signal, {
         pollMs: this.pollMs, tryAcquireCompact: limit => this.tryAcquireCompact(limit),
+        reserveNotification: limit => this.hooks.reserveNotification(session.id, rule.id, limit),
       });
     } finally {
       try { await releaseWorkflow?.(); } finally { await release(); }

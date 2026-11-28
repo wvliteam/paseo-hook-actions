@@ -4,12 +4,14 @@ import { deliverFeedback } from "./feedback";
 import { randomUUID } from "node:crypto";
 import { readFile, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { types } from "node:util";
 import type { PaseoApi, PaseoAgent } from "@getpaseo/client";
 import type { PluginHookAgent, PluginHookEvents } from "@getpaseo/plugin/server";
 import type { AgentPermissionRequest, AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
 import type { RecoverySettings, RecoveryStatus } from "../shared/contracts";
 import { boundList, eventFields, hookActions, hookMatches } from "../shared/hook-actions";
 import { projectFields, requestFieldKeys, type HookEvent, type Facts } from "../shared/event-catalog";
+import { failedToolDetails, PERMISSION_FIELDS_VERSION } from "../shared/event-projection";
 import type { Controller } from "./controller";
 import { requestLane, type HookRunner } from "./hook-runner";
 import { DeliveryUncertain } from "./types";
@@ -19,10 +21,71 @@ import { hash, writeAtomic, type Journal } from "./store";
 import type { Entry, Session } from "./types";
 
 type RequestEvent = PluginHookEvents["agent.permission.before"];
-type Reminder = { agent: PluginHookAgent; event: "slowRequest" | "slowTurn"; id: string; start: number; facts: Facts };
+type Reminder = { agent: PluginHookAgent; event: "slowRequest" | "slowTurn"; id: string; start: number; facts: Facts; fired?: string[] };
 type Observer = { close(): void; refresh(): void };
 function requestFacts(request: AgentPermissionRequest): Facts {
-  return { ...projectFields({ request }, requestFieldKeys), "$requestFieldsVersion": 1 };
+  return { ...projectFields({ request }, requestFieldKeys), "$requestFieldsVersion": PERMISSION_FIELDS_VERSION };
+}
+// Capture detached data and compare the entire request without executing user code.
+// Proxy checks must precede every reflection operation, including on nested values.
+type RequestSnapshot = { value: unknown; version: string };
+function requestSnapshot(value: unknown): RequestSnapshot | undefined {
+  const active = new Set<object>();
+  let visited = 0;
+  const encode = (current: unknown, depth: number): RequestSnapshot | undefined => {
+    if (depth > 128 || ++visited > 100000) return;
+    if (current === undefined) return { value: undefined, version: "undefined" };
+    if (current === null) return { value: null, version: "null" };
+    if (typeof current === "number" && !Number.isFinite(current)) return;
+    if (typeof current === "string" || typeof current === "number" || typeof current === "boolean") return { value: current, version: JSON.stringify(current) };
+    if (typeof current !== "object" || types.isProxy(current) || active.has(current)) return;
+    active.add(current);
+    try {
+      if (Array.isArray(current)) {
+        const length = Object.getOwnPropertyDescriptor(current, "length")?.value;
+        if (Object.getPrototypeOf(current) !== Array.prototype || !Number.isSafeInteger(length) || length < 0 || length > 100000 ||
+            Reflect.ownKeys(current).length !== length + 1) return;
+        const values: string[] = [];
+        const copy: unknown[] = [];
+        for (let i = 0; i < length; i++) {
+          const descriptor = Object.getOwnPropertyDescriptor(current, String(i));
+          if (!descriptor || !("value" in descriptor)) return;
+          const encoded = encode(descriptor.value, depth + 1);
+          if (encoded === undefined) return;
+          values.push(encoded.version);
+          Object.defineProperty(copy, String(i), { value: encoded.value, enumerable: descriptor.enumerable });
+        }
+        return { value: Object.freeze(copy), version: `[${values.join(",")}]` };
+      }
+      const prototype = Object.getPrototypeOf(current);
+      if (prototype !== Object.prototype && prototype !== null) return;
+      const entries: string[] = [];
+      const copy = Object.create(null) as Record<string, unknown>;
+      if (Object.getOwnPropertySymbols(current).length) return;
+      for (const key of Object.getOwnPropertyNames(current).sort()) {
+        const descriptor = Object.getOwnPropertyDescriptor(current, key);
+        if (!descriptor || !("value" in descriptor)) return;
+        const encoded = encode(descriptor.value, depth + 1);
+        if (encoded === undefined) return;
+        entries.push(`${JSON.stringify(key)}:${encoded.version}`);
+        Object.defineProperty(copy, key, { value: encoded.value, enumerable: descriptor.enumerable });
+      }
+      return { value: Object.freeze(copy), version: `{${entries.join(",")}}` };
+    } catch {
+      return;
+    } finally {
+      active.delete(current);
+    }
+  };
+  return encode(value, 0);
+}
+function captureRequest(value: unknown) {
+  const snapshot = requestSnapshot(value);
+  const request = snapshot?.value;
+  if (!request || typeof request !== "object" || Array.isArray(request)) return;
+  const id = Object.getOwnPropertyDescriptor(request, "id")?.value;
+  if (typeof id !== "string" || !id.length) return;
+  return { request: request as AgentPermissionRequest, requestId: id, requestVersion: snapshot!.version };
 }
 function permissionRuleVersion(settings: RecoverySettings, agent: PluginHookAgent | PaseoAgent, facts: Facts) {
   if (!settings.enabled) return;
@@ -109,16 +172,16 @@ export class EventRuntime {
   }
   private async schedule(r: Reminder, existing: boolean, signal: AbortSignal) {
     const path = this.reminderPath(r.agent.id, r.event, r.id);
-    if (signal.aborted || this.lifetime.signal.aborted || this.timers.has(path)) return;
-    if (existing && !await readState<Reminder>(path)) return;
+    if (r.agent.background || signal.aborted || this.lifetime.signal.aborted || this.timers.has(path)) return;
+    const stored = await readState<Reminder>(path);
+    if (existing && !stored) return;
+    const state = stored ?? r;
+    const eligible = (config: RecoverySettings) => config.enabled ? config.hookRules.filter(rule => rule.enabled && rule.event === r.event && !state.fired?.includes(rule.id)) : [];
+    const thresholds = (config: RecoverySettings) => eligible(config).flatMap(rule => rule.tests?.flatMap(group => group.filter(t => t.field === "wait.minutes" && t.op === "gte").map(t => Number(t.value))) ?? []);
     const config = await this.settings();
-    const thresholdsFor = (config: RecoverySettings) => config.enabled ? config.hookRules.filter(rule => rule.enabled && rule.event === r.event)
-      .flatMap(rule => rule.tests?.flatMap(group => group.filter(t => t.field === "wait.minutes" && t.op === "gte").map(t => Number(t.value))) ?? []) : [];
-    const thresholds = thresholdsFor(config);
-    if (!thresholds.length) { if (existing) await this.forget(path); return; }
-    const stored = (await readState<Reminder>(path)) ?? r;
+    if (!thresholds(config).length) { if (existing) await this.forget(path); return; }
     if (signal.aborted) return;
-    if (!existing) await writeAtomic(path, stored);
+    if (!existing) await writeAtomic(path, state);
     const arm = (after: number) => {
       if (signal.aborted || this.lifetime.signal.aborted) return;
       const timer = setTimeout(() => {
@@ -132,26 +195,37 @@ export class EventRuntime {
           catch { if (!signal.aborted) arm(30000); return; }
           const pending = r.event === "slowTurn" ? snapshot.activeTurn?.turnId === r.id : snapshot.pendingPermissions.some(p => p.id === r.id);
           if (!pending || snapshot.archivedAt || snapshot.status === "closed") { await this.forget(path); return; }
-          const minutes = (Date.now() - stored.start) / 60000;
+          const minutes = (Date.now() - state.start) / 60000;
           const facts = { ...r.facts, "wait.minutes": minutes };
           const agent = asHookAgent(snapshot);
-          const match = current.hookRules.some(rule => hookMatches(rule, r.event, agent.provider, agent.workspaceId,
-            { ...eventFields(agent), ...facts }));
-          if (match && !(r.event === "slowTurn" && snapshot.pendingPermissions.length)) {
-            await this.dispatch(r.event, agent, r.id, facts, signal);
-            await this.forget(path); return;
+          const remaining = thresholds(current);
+          // Permission waits defer, rather than consume, elapsed wall-clock thresholds.
+          if (r.event === "slowTurn" && snapshot.pendingPermissions.length && remaining.length) {
+            arm(Math.min(1000, Math.max(10, Math.min(...remaining) * 60000))); return;
           }
-          const next = thresholdsFor(current).filter(t => t > minutes).sort((a,b) => a-b)[0];
+          const winner = eligible(current).find(rule => hookMatches(rule, r.event, agent.provider, agent.workspaceId,
+            { ...eventFields(agent), ...facts }, current.actionLists));
+          if (winner) {
+            // Stable per-request/turn AND per-rule identity permits escalation and survives reloads.
+            await this.dispatch(r.event, agent, JSON.stringify([r.id, winner.id]), facts, signal, winner.id);
+            if (signal.aborted) return;
+            state.fired = [...(state.fired ?? []), winner.id];
+            await writeAtomic(path, state);
+          }
+          const next = thresholds(current).filter(t => t > minutes).sort((a,b) => a-b)[0];
+          const due = eligible(current).some(rule => hookMatches(rule, r.event, agent.provider, agent.workspaceId,
+            { ...eventFields(agent), ...facts }, current.actionLists));
           if (signal.aborted) return;
-          if (next !== undefined) arm((next - minutes) * 60000);
+          if (due) arm(1);
+          else if (next !== undefined) arm((next - minutes) * 60000);
           else await this.forget(path);
         }, r.event === "slowRequest" ? requestLane(r.agent.id, r.id) : r.agent.id);
       }, Math.min(2147483647, Math.max(1, Math.ceil(after))));
       timer.unref(); this.timers.set(path, timer);
     };
-    arm(stored.start + Math.min(...thresholds) * 60000 - Date.now());
+    arm(state.start + Math.min(...thresholds(config)) * 60000 - Date.now());
   }
-  private dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, facts: Facts, signal?: AbortSignal) {
+  private dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, facts: Facts, signal?: AbortSignal, ruleId?: string, initialRequestVersion?: string) {
     if (signal?.aborted) return Promise.resolve();
     let noteOrdinal = 0;
     return this.runner.dispatch(event, agent, identity, facts, async (action, delivery, config, signal, beforePermission) => {
@@ -166,18 +240,22 @@ export class EventRuntime {
       if (action.type === "permission") {
         const ruleVersion = permissionRuleVersion(config, agent, facts);
         const skipped = (reason: string) => ({ state: "skipped" as const, reason });
-        if (!ruleVersion) return skipped("请求或规则已变更");
+        if (!ruleVersion || initialRequestVersion === undefined) return skipped("请求或规则已变更");
         let invalidated = false;
         const checkSettings = (settings: RecoverySettings | null) => {
           if (!settings || permissionRuleVersion(settings, agent, facts) !== ruleVersion) invalidated = true;
         };
         const currentRequest = async () => {
-          const target = (await bounded(sdk.refresh(), signal).catch(() => undefined))?.agent;
+          const refreshed = await bounded(sdk.refresh(), signal).catch(() => undefined);
+          const snapshot = requestSnapshot(refreshed)?.value as { agent?: PaseoAgent } | undefined;
+          const target = snapshot?.agent;
           if (!target || target.id !== agent.id || target.provider !== agent.provider || target.background ||
               target.archivedAt || target.status === "closed" || (target.workspaceId ?? null) !== agent.workspaceId) return;
-          const request = target.pendingPermissions.find(p => p.id === identity);
-          if (!request || request.kind !== "tool") return;
-          return { target, request };
+          const pending = requestSnapshot(target.pendingPermissions)?.value;
+          if (!Array.isArray(pending)) return;
+          const captured = pending.map(captureRequest).find(p => p?.requestId === identity);
+          if (!captured || captured.request.kind !== "tool" || captured.requestVersion !== initialRequestVersion) return;
+          return { target, ...captured };
         };
         const lane = requestLane(agent.id, identity);
         this.permissionGuards.set(lane, checkSettings);
@@ -190,7 +268,7 @@ export class EventRuntime {
           const selected = action.decision === "option" ? { selectedActionId: choice!.id } : {};
           const denyMessage = action.decision === "option" ? action.optionDenyReason : action.reason;
           const response: AgentPermissionResponse = { behavior, ...selected, ...(behavior === "deny" && denyMessage && { message: denyMessage }) };
-          const requestVersion = stable(first.request);
+          const requestVersion = first.requestVersion;
           const fresh = await this.settings();
           if (signal.aborted || invalidated || permissionRuleVersion(fresh, first.target, { ...requestFacts(first.request), "agent.parentAgentId": agent.parentAgentId }) !== ruleVersion) {
             return skipped("请求或规则已变更");
@@ -198,7 +276,7 @@ export class EventRuntime {
           await beforePermission({ behavior, ...selected });
           const settings = await this.settings().catch(() => undefined);
           const latest = await currentRequest();
-          if (!latest || stable(latest.request) !== requestVersion) return skipped("会话或权限请求已变更");
+          if (!latest || latest.requestVersion !== requestVersion) return skipped("会话或权限请求已变更");
           if (signal.aborted || invalidated || !settings || permissionRuleVersion(settings, latest.target, { ...requestFacts(latest.request), "agent.parentAgentId": agent.parentAgentId }) !== ruleVersion) {
             return skipped("请求或规则已变更");
           }
@@ -222,20 +300,25 @@ export class EventRuntime {
         return "上下文已压缩";
       }
       throw new Error("此事件不支持该动作");
-    });
+    }, ruleId);
   }
   async permission(event: RequestEvent) {
-    return this.enqueue(event.agent.id, async signal => {
-      const { agent, request } = event;
+    const safeEvent = requestSnapshot(event)?.value as RequestEvent | undefined;
+    if (!safeEvent) return;
+    const captured = captureRequest(safeEvent.request);
+    if (!captured) return;
+    const { request, requestId } = captured;
+    return this.enqueue(safeEvent.agent.id, async signal => {
+      const { agent } = safeEvent;
       const config = await this.settings();
       if (agent.background || !config.enabled || !config.hookRules.some(r => r.enabled && ["permission", "resolved", "slowRequest"].includes(r.event))) return;
-      const path = this.requestPath(agent.id, request.id);
+      const path = this.requestPath(agent.id, requestId);
       if ((await readState<{ done: boolean }>(path))?.done) return;
       const facts = requestFacts(request);
       await writeAtomic(path, { done: false, facts });
-      await this.schedule({ agent, event: "slowRequest", id: request.id, start: Date.now(), facts }, false, signal);
-      await this.dispatch("permission", agent, request.id, facts, signal);
-    }, requestLane(event.agent.id, event.request.id));
+      await this.schedule({ agent, event: "slowRequest", id: requestId, start: Date.now(), facts }, false, signal);
+      await this.dispatch("permission", agent, requestId, facts, signal, undefined, captured.requestVersion);
+    }, requestLane(safeEvent.agent.id, requestId));
   }
   private requestPath(agent: string, id: string) { return join(this.directory, "requests", hash(JSON.stringify([agent,id])) + ".json"); }
   async resolved(event: PluginHookEvents["agent.permission.after"]) {
@@ -332,7 +415,7 @@ export class EventRuntime {
       const counter = JSON.stringify([turn, tool.name]);
       if (tool.status !== "failed") { counts.delete(counter); return; }
       const failures = (counts.get(counter) ?? 0) + 1; counts.set(counter, failures);
-      await this.dispatch("toolFailed", agent, key, { "turn.id": turn, "tool.name": tool.name, "tool.failures": failures }, signal);
+      await this.dispatch("toolFailed", agent, key, { "turn.id": turn, "tool.name": tool.name, "tool.failures": failures, ...failedToolDetails(tool) }, signal);
     };
     const sample = async (snapshot: PaseoAgent, signal: AbortSignal) => {
       if (!active) return;

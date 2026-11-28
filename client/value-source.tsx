@@ -6,6 +6,7 @@ import { parameterFieldMatches, templateSpec, templateText, type ValueSpec, type
 import { RuleInput } from "./rule-form";
 import { RuleSelect } from "./rule-select";
 import { SegmentedControl } from "./ui-primitives";
+import { EventFieldPicker } from "./event-field-picker";
 
 type Theme = PluginSurfaceProps["theme"];
 export function ValueSourceEditor({ label, value, expectedType, fieldIds, theme, change, literalControl }: {
@@ -33,9 +34,9 @@ export function ValueSourceEditor({ label, value, expectedType, fieldIds, theme,
       }} />
     </View>}
     {value.kind === "literal" && literalControl}
-    {value.kind === "field" && <RuleSelect label={label + "字段"} value={value.fieldId}
+    {value.kind === "field" && <EventFieldPicker label={label + "字段"} value={value.fieldId} expectedType={expectedType}
       options={compatible.map(id => ({ value: id, label: fields[id].label + " · " + id }))}
-      displayValue={!compatible.includes(value.fieldId) ? value.fieldId + "（字段不适用）" : undefined} theme={theme}
+      theme={theme}
       onSelect={fieldId => change({ kind: "field", fieldId })} />}
     {value.kind === "template" && <>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{label}</Text>

@@ -142,7 +142,9 @@ try {
   for (let i = 0; i < 80; i++) {
     const history = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.history", { agentId: agent.id }) as Execution[];
     chain = history.find(row => row.ruleId === "success-chain" && row.source === "user");
-    if (chain && chain.state !== "pending") break;
+    // A completed intermediate turn is durably marked settled before the next
+    // step resumes. Keep waiting; all final-state and exactly-once assertions remain below.
+    if (chain && chain.state !== "pending" && chain.state !== "settled") break;
     await pause(200);
   }
   assert.equal(chain?.state, "confirmed", chain?.reason);
@@ -265,6 +267,13 @@ try {
   assert.equal(agent.metadata?.[CUSTOM_METADATA_PREFIX + "counter"], 0);
   assert.equal(agent.metadata?.[obsolete], undefined);
   assert.ok(agent.metadata?.[STATUS_KEY], "internal recovery status must survive a custom patch");
+  let ordinaryCompleted = false;
+  for (let i = 0; i < 50; i++) {
+    const history = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.history", { agentId: agent.id }) as { ruleId: string; state: string }[];
+    if (history.some(row => row.ruleId === "read-custom-state" && row.state === "confirmed")) { ordinaryCompleted = true; break; }
+    await pause(100);
+  }
+  assert.ok(ordinaryCompleted, "ordinary input must trigger completed feedback without /hook-input");
   const metadataReceipt = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.user-input", { agentId: agent.id });
   await agent.send("Read custom metadata.", { messageId: String(metadataReceipt) });
   let foundMetadataNote = false;
@@ -287,5 +296,5 @@ try {
   child.kill("SIGTERM");
   await Promise.race([new Promise<void>(r => child.once("exit", () => r())), pause(5000)]);
   if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-  if (process.env.KEEP_RECOVERY_SMOKE !== "1") await rm(home, { recursive: true, force: true });
+  if (process.env.KEEP_RECOVERY_SMOKE !== "1") await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

@@ -20,6 +20,7 @@ import type { Entry, Page, Session, TurnEvent } from "./types";
 
 import { PromptTracker, messageIds, readJson } from "./prompt-tracker";
 import { DeliveryUncertain } from "./types";
+import { mcpConnection } from "./targets";
 
 type HookRuleIdentity = { id: string; actionListId?: string };
 type Perform = (action: HookAction, id: string, config: RecoverySettings, signal: AbortSignal,
@@ -168,7 +169,6 @@ export class HookRunner {
         if (record.steps[0]) record.steps[0].state = "未提交";
         await save(); return false;
       };
-      if (!origin || !page) return skip("轮次来源不明");
       const invalidChain = chainIssue("completed", actions);
       if (invalidChain) return skip(invalidChain);
       try {
@@ -179,6 +179,7 @@ export class HookRunner {
         const issue = chainIssue("completed", actions);
         if (issue) return skip(issue);
         if (!actions.some(isModelAction)) {
+          if (!event.turnId) return skip("缺少稳定的轮次标识");
           await this.executeSteps(agent, path, record, actions, facts, select, (action, delivery, current, signal) => {
             if (action.type === "metadata.set") return writeMetadata(session, action, signal, event.agent.workspaceId);
             if (!isFeedback(action)) throw new Error("成功反馈规则包含模型动作");
@@ -186,6 +187,7 @@ export class HookRunner {
           }, signal);
           return false;
         }
+        if (!origin || !page) return skip("模型动作需要 /hook-input 确认轮次来源");
         assertIdle(snapshot);
         if (!event.agent.workspaceId || !rule.workspaceIds?.includes(event.agent.workspaceId)) return skip("模型动作需要明确绑定工作区");
         if (this.busy(agent) || model.pending) return skip("已有执行或提交结果待确认");
@@ -217,15 +219,22 @@ export class HookRunner {
   }
 
   async dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, details: Facts,
-    perform: Perform) {
+    perform: Perform, ruleId?: string) {
     if (agent.background || this.abort.signal.aborted) return;
     const lane = event === "permission" || event === "resolved" || event === "slowRequest" ? requestLane(agent.id, identity) : agent.id;
     return this.runForAgent(agent.id, signal => this.serial(lane, async () => {
       const config = await this.settings();
       if (!config.enabled || signal.aborted) return;
       const facts = { ...eventFields(agent), ...details };
-      const rule = config.hookRules.find(r => hookMatches(r, event, agent.provider, agent.workspaceId, facts, config.actionLists));
+      const rule = config.hookRules.find(r => (!ruleId || r.id === ruleId) && hookMatches(r, event, agent.provider, agent.workspaceId, facts, config.actionLists));
       if (!rule) return;
+      // Earlier releases keyed one timeout delivery by the original turn/request ID.
+      // Honor that receipt when upgrading to per-rule escalation identities.
+      const previousIdentity = event === "slowTurn" ? details["turn.id"] : event === "slowRequest" ? details["request.id"] : undefined;
+      if (ruleId && typeof previousIdentity === "string") {
+        const previous = await readJson(this.path(agent.id, hash(JSON.stringify([agent.id, event, previousIdentity]))));
+        if (previous && typeof previous === "object" && "ruleId" in previous && previous.ruleId === rule.id) return;
+      }
       const id = hash(JSON.stringify([agent.id, event, identity]));
       const path = this.path(agent.id, id);
       if (await readJson(path)) return;
@@ -239,7 +248,7 @@ export class HookRunner {
         requestId: identity, decision: response.decision, option: response.option, submission: "not_sent",
       };
       await this.executeSteps(agent.id, path, record, actions, facts, current =>
-        current.hookRules.find(r => hookMatches(r, event, agent.provider, agent.workspaceId, facts, current.actionLists)), perform, signal);
+        current.hookRules.find(r => (!ruleId || r.id === ruleId) && hookMatches(r, event, agent.provider, agent.workspaceId, facts, current.actionLists)), perform, signal);
     }));
   }
 
@@ -303,7 +312,7 @@ export class HookRunner {
     await save();
   }
 
-  private reserveNotification(agent: string, rule: string, limit: number) {
+  reserveNotification(agent: string, rule: string, limit: number) {
     const path = join(this.dir(agent), "notify-" + hash(rule) + ".json");
     return this.serial(JSON.stringify(["notify-budget", agent, rule]), async () => {
       const times = ((await readJson(path) ?? []) as number[]).filter(at => Date.now() - at < 3600000);
@@ -376,7 +385,7 @@ export class HookRunner {
           case "mcp": {
             const target = config.targets.find(t => t.id === action.target && t.kind === "mcp");
             if (!target) throw new Error("MCP 目标不存在");
-            result = { ...result, mcpServers: { ...result.mcpServers, [target.id]: { type: "http", url: target.url } } };
+            result = { ...result, mcpServers: { ...result.mcpServers, [target.id]: mcpConnection(target) } };
             break;
           }
           default: throw new Error("启动事件的动作无效");

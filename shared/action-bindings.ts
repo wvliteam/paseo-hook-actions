@@ -30,9 +30,6 @@ export function chainIssue(event: Timing, actions: readonly Action[]): string | 
       return `步骤 ${index + 1}：仅等待 SDK 接收的提示和权限应答只能放在最后一步`;
     }
   }
-  if (event === "failed" && actions.some(isModelAction) && !actions.every(isModelAction)) {
-    return "失败反馈和模型恢复动作请分开配置";
-  }
   if (event === "contextHigh" && actions.length > 1 && actions.some(isModelAction)) {
     return "上下文阈值压缩需要单独执行";
   }
