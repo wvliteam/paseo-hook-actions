@@ -1,0 +1,212 @@
+import { comparisons, eventNames, extraActionNames, fieldDefinition, fieldForKey, timings, type HookEvent, type Predicate } from "../shared/event-catalog";
+import { actionTypes } from "../shared/rules";
+import type { Target } from "../shared/hook-actions";
+import type { ValueType } from "../shared/value-spec";
+import type { SelectOption } from "./rule-select";
+
+type Timing = HookEvent | "failed";
+type Copy = readonly [label: string, description: string];
+
+// Display copy only: values and field paths remain the persisted contract.
+const enumCopy: Record<string, Record<string, Copy>> = {
+  "request.kind": {
+    tool: ["工具权限", "对工具执行的权限请求；本插件的自动应答动作只支持这一类。"],
+    plan: ["计划确认", "涉及计划的待处理请求，可用于条件匹配和提醒。"],
+    question: ["提问", "需要回答的问题类请求，可用于条件匹配和提醒。"],
+    mode: ["模式切换", "涉及运行模式变更的待处理请求，可用于条件匹配和提醒。"],
+    other: ["其他请求", "未归入上述类型的请求；可结合请求名称进一步筛选。"],
+  },
+  "outcome.kind": {
+    completed: ["成功", "轮次正常完成；成功后的模型动作另受来源与工作区约束。"],
+    failed: ["失败", "轮次因错误结束，可结合错误码和错误文本匹配。"],
+    canceled: ["已取消", "轮次被取消；可读取取消原因，不等同于执行失败。"],
+  },
+  "request.firstActionBehavior": {
+    allow: ["允许", "请求提供的第一个选项所代表的允许行为，不代表该选项已被选择。"],
+    deny: ["拒绝", "请求提供的第一个选项所代表的拒绝行为，不代表该选项已被选择。"],
+  },
+  resolution: {
+    allow: ["允许", "请求最终记录为允许；不表示由本插件作出应答，也不保证后续工具已执行。"],
+    deny: ["拒绝", "请求最终记录为拒绝；不表示由本插件作出应答，也不保证后续工具已执行。"],
+  },
+  "agent.background": {
+    true: ["后台会话", "后台标志为 true 的会话。"],
+    false: ["普通会话", "后台标志为 false 的会话；不表示当前轮次一定正在运行。"],
+  },
+  "request.hasOptions": {
+    true: ["有选项", "请求提供了至少一个可选操作（actions）。"],
+    false: ["无选项", "请求未提供可选操作；仍可能需要用户回答。"],
+  },
+  "resolution.interrupt": {
+    true: ["中断", "拒绝响应包含中断标志；不等于已确认运行结束。"],
+    false: ["不中断", "拒绝响应明确未要求中断；仅在拒绝响应提供此字段时可匹配。"],
+  },
+};
+
+export function enumChoice(fieldId: string, value: string): SelectOption {
+  if (value === "") return { value, label: "未提供", description: "预览事件不提供此字段；与 false、0、空字符串和 null 分开处理。" };
+  const copy = enumCopy[fieldId]?.[value] ?? (fieldForKey(fieldId)?.boolean && ["true", "false"].includes(value)
+    ? [value === "true" ? "是" : "否", "保存为布尔值 " + value + "；不同于字段未提供。"] : undefined);
+  return { value, label: copy?.[0] ?? value, description: (copy?.[1] ?? "未识别的枚举值，保留原值；请核对当前版本支持情况。") + " 字段：" + fieldId + "；原始值：" + value + "。" };
+}
+
+const typeCopy: Record<ValueType, Copy> = {
+  string: ["文本", "读取字符串值；数字外观的文本仍是文本。"],
+  number: ["数值", "读取数值，可用于大小比较和数值参数。"],
+  boolean: ["是/否", "读取布尔值 true 或 false，不按文本处理。"],
+  json: ["JSON 值", "读取 JSON 值；条件仅支持字段存在性和 null 判断，参数可使用完整值。"],
+};
+export const valueTypes = Object.keys(typeCopy) as ValueType[];
+export function typeChoice(value: ValueType): SelectOption<ValueType> {
+  return { value, label: typeCopy[value][0], description: typeCopy[value][1] + " 类型：" + value + "。" };
+}
+
+const fieldPurpose: Record<string, string> = {
+  provider: "承载会话的代理接入类型，例如 Codex、Claude Code、OpenCode；匹配值使用实际引擎标识。",
+  "workspace.id": "会话所属工作区的标识。",
+  "agent.title": "当前会话标题。",
+  "agent.id": "当前会话的稳定唯一标识。",
+  "agent.cwd": "会话在执行主机上的工作目录。",
+  "agent.parentAgentId": "父会话的标识；仅在支持该字段的时机显示。",
+  "agent.background": "区分后台会话与普通会话，不表示轮次运行状态。",
+  "metadata.customStatus": "当前会话保存的插件自定义状态。",
+  "outcome.kind": "轮次结束时记录的成功、失败或取消结果。",
+  "error.code": "用于匹配的错误码，可能从错误文本中归一化得到。",
+  "outcome.error.code": "会话引擎上报的原始错误码。",
+  "error.message": "轮次失败时上报的错误文本。",
+  "turn.id": "当前轮次的标识。",
+  "cancel.reason": "轮次被取消时上报的原因。",
+  "request.kind": "区分工具权限、计划、提问和模式等请求；自动应答仅支持工具权限。",
+  "request.provider": "发出当前请求的代理接入类型。",
+  "request.name": "请求的名称，可进一步筛选同一种类的请求。",
+  "request.title": "请求提供的标题。",
+  "request.description": "请求提供的描述文本。",
+  "request.firstActionId": "请求提供的第一个可选操作的精确标识。",
+  "request.firstActionLabel": "请求提供的第一个可选操作的显示文本。",
+  "request.firstActionBehavior": "第一个选项代表的允许或拒绝行为，不代表已被选择。",
+  "request.command": "从请求内容中提取的命令文本。",
+  "request.cwd": "从请求内容中提取的工作目录。",
+  "request.path": "从请求内容中提取的文件或资源路径。",
+  "request.url": "从请求内容中提取的地址。",
+  "request.domain": "从请求内容中提取的域名。",
+  "request.optionIds": "请求提供的选项标识，以 JSON 数组文本汇总；匹配时使用原始标识。",
+  "request.optionLabels": "请求提供的选项显示名，以 JSON 数组文本汇总；保留原始名称。",
+  "request.optionBehaviors": "选项行为以 JSON 数组文本汇总；匹配值保留 allow、deny，可用包含筛选。",
+  "request.optionCount": "请求提供的可选操作数量；为 0 与字段未提供分开处理。",
+  "request.hasOptions": "请求是否提供可选操作；无选项仍可能需要用户回答。",
+  "request.id": "当前请求的精确标识。",
+  "tool.name": "请求类事件中的工具名称；工具失败事件中来自失败的工具调用。",
+  resolution: "请求最终记录的处理结果，不代表由本插件应答。",
+  "resolution.selectedActionId": "请求处理结果中记录的已选选项标识。",
+  "resolution.message": "拒绝响应上报的原因文本。",
+  "resolution.interrupt": "拒绝响应是否要求中断，不等于已确认运行结束。",
+  "recovery.reason": "插件停止自动恢复时记录的原因。",
+  "rule.id": "触发本次恢复停止的规则标识。",
+  "incident.id": "本次恢复故障的标识，用于关联和人工核对。",
+  "wait.minutes": "以分钟计的轮次耗时或请求等待时长，用于阈值匹配。",
+  "tool.failures": "同一轮中该工具的连续失败次数。",
+  "tool.callId": "失败的工具调用标识。",
+  "tool.error.message": "失败的工具调用记录的错误文本。",
+  "tool.error.code": "失败的工具调用记录的错误码。",
+  "tool.command": "失败的工具调用涉及的命令文本。",
+  "tool.cwd": "失败的工具调用涉及的工作目录。",
+  "tool.path": "失败的工具调用涉及的文件或资源路径。",
+  "tool.url": "失败的工具调用涉及的地址。",
+  "tool.inputSummary": "失败的工具调用提供的输入摘要。",
+  "tool.exitCode": "失败的工具调用上报的退出码，可为负数。",
+  "context.percent": "会话上报的上下文用量百分比，范围为 0–100。",
+  "archive.time": "会话归档状态保存时记录的时间。",
+};
+export function fieldChoice(value: string, event?: Timing): SelectOption {
+  const field = fieldForKey(value);
+  if (!field) return { value, label: value, description: "当前版本未识别此字段，请核对配置。字段：" + value + "。" };
+  const definition = event ? fieldDefinition(event, value) : undefined;
+  const type = field.valueType === "enum" ? "枚举" : typeCopy[field.valueType][0];
+  const custom = value.startsWith("metadata.custom.");
+  const limits = [
+    field.optional ? "可能未提供。" : "",
+    field.nullable ? "可为 null（空值），与未提供分开处理。" : "",
+    field.fromRequest && event !== "toolFailed" ? event === "resolved"
+      ? "来自已关联的原请求；未成功关联时可能不可用。" : "请求处理后依赖已关联的原请求。" : "",
+    field.availableWhen === "tool" && event !== "toolFailed" ? "请求类事件中仅工具请求可用。" : "",
+    field.availableWhen === "deny" ? "仅在拒绝结果且上报此字段时可用。" : "",
+    field.json ? "条件仅可判断存在性与 null；参数可绑定完整 JSON 值。" : "",
+  ].filter(Boolean).join("");
+  return { value, label: field.label, description: (fieldPurpose[value] ?? (custom ? "读取当前会话的自定义元数据；键名和类型须与保存值一致。" : field.label + "。")) +
+    " 类型：" + type + "。" + limits + " 字段：" + value + (definition && definition.displayPath !== value ? "；来源：" + definition.displayPath : "") + "。" };
+}
+
+export function timingChoice<Value extends Timing>(value: Value): SelectOption<Value> {
+  return { value, label: eventNames[value], description: timings[value].description + " 触发点：" + timings[value].label + "；配置 ID：" + value + "。" };
+}
+
+export const actionLabels: Record<string, string> = { ...Object.fromEntries(actionTypes.map(t => [t.value, t.label])), ...extraActionNames };
+const actionDescription: Record<string, string> = {
+  command: "发送 /compact 并等待压缩完成；当前不能填写其他命令。",
+  prompt: "向当前会话发送提示，按完成条件决定是否等待该轮次成功结束。",
+  continue: "发送预填的接续任务提示，可修改内容；发送机制与发送提示相同。",
+  note: "向当前会话时间线追加备注，不发起模型轮次。",
+  notify: "向已登记的 Webhook 目标发送通知；支持每规则、每会话的小时额度。",
+  permission: "仅应答当前工具权限请求，支持允许、拒绝或指定选项，必须位于末步。",
+  "metadata.set": "更新当前会话的插件自定义元数据，可写入、替换或删除键。",
+  instruction: "追加本次会话启动的系统说明，规则须指定工作区。",
+  env: "为本次会话启动设置环境变量，规则须指定工作区。",
+  tool: "添加固定的会话信息工具，供代理读取当前会话、工作区和引擎信息；仅用于本次前台启动，须指定工作区。工具名：session_context。",
+  mcp: "把已登记的 MCP 服务加入本次前台启动，须指定工作区；此动作本身不调用 MCP 工具。",
+};
+export function actionChoice<Value extends string>(value: Value): SelectOption<Value> {
+  const kind = value === "compact" ? "command" : value;
+  return { value, label: actionLabels[kind] ?? value, description: (actionDescription[kind] ?? "当前版本未识别此动作，请核对配置。") + " 动作 ID：" + value + "。" };
+}
+
+const operatorDescription: Record<Predicate["op"], string> = {
+  equal: "值与比较值一致；文本区分大小写。",
+  not_equal: "字段有非 null 的有效值且与比较值不同；字段缺失不会自动匹配。",
+  contains: "包含指定文本，忽略大小写。",
+  wildcard: "使用 * 匹配任意片段，区分大小写；没有 * 时为完整文本匹配。",
+  regex: "使用 JavaScript 正则表达式；默认区分大小写。",
+  in: "字段值等于所选值之一；多选值之间为或者关系。",
+  gt: "数值严格大于比较值。", gte: "数值达到比较值即可匹配。",
+  lt: "数值严格小于比较值。", lte: "数值低于或等于比较值。",
+  exists: "当前时机提供有效字段值时匹配；null 与空字符串仍可以是已提供的值。",
+  not_exists: "字段适用于当前时机，但事件未提供该值时匹配；不把不适用或格式错误视为缺失。",
+  is_null: "字段已提供且值为 null；不包含未提供字段或空字符串。",
+  not_null: "字段已提供且值不为 null；空字符串、0、false 仍可匹配。",
+};
+export function operatorChoice(fieldId: string, value: Predicate["op"], event?: Timing): SelectOption<Predicate["op"]> {
+  const legacyCode = event === "failed" && fieldId === "error.code" && ["equal", "not_equal"].includes(value)
+    ? " 失败规则会同时检查归一化错误码及错误文本中的完整代码词；不等于要求全部候选均不匹配。" : "";
+  return { value, label: comparisons[value], description: operatorDescription[value] + legacyCode + " 比较方式：" + value + "。" };
+}
+
+const connectionCopy: Record<string, Record<string, Copy>> = {
+  transport: {
+    http: ["网络连接（HTTP）", "使用 MCP 服务的 HTTP 端点；可连接执行主机本地或远端服务。"],
+    sse: ["事件流（SSE）", "仅在 MCP 服务要求 SSE 传输时选择。"],
+    stdio: ["进程通信", "在执行主机启动指定程序，通过标准输入输出通信；不是在客户端设备启动。"],
+  },
+  method: {
+    POST: ["POST", "按目标接口文档选择 POST；请求体含义由目标接口决定。此处默认为 POST。"],
+    PUT: ["PUT", "按目标接口文档选择 PUT；请求体含义由目标接口决定。"],
+    PATCH: ["PATCH", "按目标接口文档选择 PATCH；请求体含义由目标接口决定。"],
+  },
+  alwaysLoad: {
+    default: ["使用宿主默认", "省略 alwaysLoad 字段，由宿主决定处理方式。"],
+    true: ["开启", "向宿主显式传递 alwaysLoad: true。"],
+    false: ["关闭", "向宿主显式传递 alwaysLoad: false；与未配置保持区分。"],
+  },
+  decision: {
+    allow: ["允许", "应答当前工具权限请求为允许，必须位于动作链末步。"],
+    deny: ["拒绝", "应答当前工具权限请求为拒绝，可附拒绝理由，必须位于末步。"],
+    option: ["按选项 ID", "使用当前请求提供的选项 ID，按该选项的允许或拒绝行为应答。"],
+  },
+};
+export function connectionChoice(kind: "transport" | "method" | "alwaysLoad" | "decision", value: string): SelectOption {
+  const copy = connectionCopy[kind][value];
+  return { value, label: copy?.[0] ?? value, description: (copy?.[1] ?? "未识别的选项，请核对当前版本支持情况。") + " 配置：" + kind + " = " + value + "。" };
+}
+export function targetChoice(target: Target): SelectOption {
+  return { value: target.id, label: target.id, description: target.kind === "webhook"
+    ? "已登记的 Webhook 通知目标。目标标识：" + target.id + "。"
+    : "已登记的 MCP 服务。" + connectionChoice("transport", target.transport ?? "http").description + " 目标标识：" + target.id + "。" };
+}

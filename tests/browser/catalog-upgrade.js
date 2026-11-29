@@ -11,7 +11,7 @@ async page => {
     await page.getByText(/已保留以下不兼容配置.*future-rule.*v12/).waitFor();
     await page.getByRole("button", {name:"编辑规则列表",exact:true}).click();
     await page.getByRole("checkbox", {name:"启用规则 ordinary",exact:true}).click();
-    await page.getByRole("button", {name:"保存更改",exact:true}).click();
+    await page.getByRole("button", {name:"保存规则",exact:true}).click();
     await page.getByRole("button", {name:"编辑规则列表",exact:true}).waitFor();
     const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)),key);
     if (JSON.stringify(saved.rules[0]) !== JSON.stringify(next) || saved.rules[1].enabled) throw new Error("future entry changed or ordinary rule was not saved");

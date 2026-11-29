@@ -7,7 +7,7 @@ export const FIELD_OPTIONS = [...legacyFields, ...fieldKeys("failed").filter(key
   .map(value => ({ value, label: fields[value].label }));
 export function failureOperators(key: string) {
   const options = legacyFields.includes(key) ? legacyOperators : operators(key);
-  return options.map(value => ({ value, label: value + " · " + comparisons[value] }));
+  return options.map(value => ({ value, label: comparisons[value] }));
 }
 
 const storedCondition = storedPredicate.superRefine((condition, context) => {

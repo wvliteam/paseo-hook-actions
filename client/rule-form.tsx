@@ -124,7 +124,7 @@ export function ConditionGroups<T>({ groups, theme, compact, disabled = false, a
       {groupIndex > 0 && <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         <View style={{ flex: 1, height: 1, backgroundColor: colors.border }} />
         <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, borderWidth: 1, borderColor: withAlpha(colors.accent, 0.3), backgroundColor: withAlpha(colors.accent, 0.08) }}>
-          <Text style={{ color: colors.accent, fontWeight: "600", fontSize: 11 }}>OR · 或者</Text>
+          <Text style={{ color: colors.accent, fontWeight: "600", fontSize: 11 }}>或者</Text>
         </View>
         <View style={{ flex: 1, height: 1, backgroundColor: colors.border }} />
       </View>}
@@ -157,7 +157,7 @@ export function ConditionGroups<T>({ groups, theme, compact, disabled = false, a
           </Pressable>;
           return <View key={conditionIndex} style={{ width: "100%", minWidth: 0, gap: 6 }}>
             {conditionIndex > 0 && <View style={{ alignSelf: "flex-start", paddingHorizontal: 7, paddingVertical: 2, borderRadius: 5, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 10.5, fontWeight: "600" }}>AND · 并且</Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 10.5, fontWeight: "600" }}>并且</Text>
             </View>}
             {compact ? <View style={{ gap: 8 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -176,23 +176,25 @@ export function ConditionGroups<T>({ groups, theme, compact, disabled = false, a
           </View>;
         })}
         <View style={{ flexDirection: "row" }}>
-          <RuleButton theme={theme} label="＋ AND" onPress={() => onAddCondition(groupIndex)} disabled={disabled || group.length >= 16} />
+          <RuleButton theme={theme} label="添加条件" onPress={() => onAddCondition(groupIndex)} disabled={disabled || group.length >= 16} />
         </View>
       </RuleCard>
     </View>)}
     <View style={{ flexDirection: "row" }}>
-      <RuleButton theme={theme} label={groups.length ? "＋ OR 条件组" : "添加匹配条件"} onPress={onAddGroup} disabled={disabled || groups.length >= maxGroups} />
+      <RuleButton theme={theme} label={groups.length ? "添加另一组" : "添加匹配条件"} onPress={onAddGroup} disabled={disabled || groups.length >= maxGroups} />
     </View>
   </>;
 }
 
 export function RuleForm({ id, enabled, workspaceIds, theme, disabled = false, onId, onEnabled, onScope,
-  providerScope, conditions, actionTitle, actions, expression }: {
+  providerScope, conditions, actionTitle, actions, expression, scopeRequired = false }: {
   id: string; enabled: boolean; workspaceIds?: string[]; theme: Theme; disabled?: boolean;
   onId(id: string): void; onEnabled(enabled: boolean): void; onScope(ids?: string[]): void;
   providerScope?: ReactNode; conditions: ReactNode; actionTitle: string; actions: ReactNode; expression: string;
+  scopeRequired?: boolean;
 }) {
   const colors = theme.colors;
+  const [showExpression, setShowExpression] = useState(false);
   const closeMenu = useCloseRuleMenu();
   const heading = (label: string) => <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{label}</Text>;
   return <View style={{ gap: 16 }}>
@@ -219,28 +221,29 @@ export function RuleForm({ id, enabled, workspaceIds, theme, disabled = false, o
       </View>
       <View style={{ flex: 1, gap: 2 }}>
         <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>启用规则</Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>确认并点击“保存更改”后生效</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>确认并点击“保存规则”后生效</Text>
       </View>
     </Pressable>
 
     <View style={{ minWidth: 0, gap: 6 }}>
-      <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>规则 ID</Text>
-      <RuleInput label="规则 ID" value={id} onChange={onId} placeholder="例如 codex-turn-limit" disabled={disabled} theme={theme} />
+      <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>规则标识</Text>
+      <RuleInput label="规则标识" value={id} onChange={onId} placeholder="例如 codex-turn-limit" disabled={disabled} theme={theme} />
       <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>以字母或数字开头，支持字母、数字及 . _ -</Text>
     </View>
     {providerScope}
     <View style={{ gap: 10 }}>
-      {heading("当以下条件匹配时")}
+      {heading("匹配条件")}
       {conditions}
     </View>
     <WorkspaceScope theme={theme} ids={workspaceIds} change={onScope} />
+    {scopeRequired && <Text accessibilityRole={!workspaceIds?.length ? "alert" : undefined} style={{ color: !workspaceIds?.length ? colors.statusDanger : colors.foregroundMuted, fontSize: 12 }}>此规则必须指定至少一个工作区。</Text>}
     <View style={{ gap: 10 }}>
       {heading(actionTitle)}
       {actions}
     </View>
     <View style={{ gap: 6 }}>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>表达式预览</Text>
-      <Text selectable style={{ color: colors.foreground, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, padding: 12, borderRadius: 9, fontFamily: "monospace", fontSize: 12, lineHeight: 20 }}>{expression}</Text>
+      <RuleButton label={showExpression ? "收起规则表达式" : "高级：规则表达式"} theme={theme} onPress={() => setShowExpression(value => !value)} />
+      {showExpression && <Text selectable style={{ color: colors.foreground, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, padding: 12, borderRadius: 9, fontFamily: "monospace", fontSize: 12, lineHeight: 20 }}>{expression}</Text>}
     </View>
   </View>;
 }

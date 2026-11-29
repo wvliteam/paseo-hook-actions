@@ -7,7 +7,7 @@ import { RuleSelect, useCloseRuleMenu } from "./rule-select";
 import { newStepId, explainRecoveryRules, type RuleSample } from "../shared/rules";
 import { eventFields, failureFields, hookActions, hookMatches, hookSkipReason, renderActions, resolveFailure, supportsAction, newHookAction, type Target, type HookAction, type HookConfig, type HookRule } from "../shared/hook-actions";
 
-import { isPresence, permissionBinding, testPredicate, timings, hookEvents, eventNames, eventActions, defaultTests, fieldKeys, fields, operators, comparisons, type Predicate, type HookEvent, type ActionKind, type Facts } from "../shared/event-catalog";
+import { isPresence, permissionBinding, testPredicate, timings, hookEvents, eventNames, eventActions, defaultTests, fieldKeys, fields, operators, type Predicate, type HookEvent, type ActionKind, type Facts } from "../shared/event-catalog";
 
 import { conditionIssue, draftActions, hookDraftIssues, missingThreshold } from "./hook-draft";
 import { PredicateInput } from "./predicate-input";
@@ -20,6 +20,8 @@ import { withAlpha } from "./ui-primitives";
 import { EventFieldPicker } from "./event-field-picker";
 import { TargetConnectionEditor } from "./target-connection-editor";
 import { PERMISSION_FIELDS_VERSION } from "../shared/event-projection";
+import { needsWorkspace, isModelAction } from "../shared/action-bindings";
+import { enumChoice, fieldChoice, operatorChoice, timingChoice } from "./select-copy";
 
 type Theme = PluginSurfaceProps["theme"];
 export function ActionButton({ label, onPress, theme, disabled = false }: { label: string; onPress(): void; theme: Theme; disabled?: boolean }) {
@@ -76,16 +78,16 @@ export function DryRun({ config, sample, change, theme }: { config: HookConfig; 
     preview = rendered.map((action, i) => `${i + 1}. ${display(action) !== display(actions[i]) ? display(actions[i]) + " → " : ""}${display(action)}`);
   } catch (e) { preview = [(e as Error).message]; }
   return <View style={{ gap: 8 }}>
-    <TimingPicker label="试跑时机" value={event} choices={["failed", ...hookEvents]} theme={theme} change={v => { setEvent(v); setExtra({}); }} />
-    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>试跑字段留空表示未提供。输入 {'""'} 表示空字符串，可为空的字段可输入 null。</Text>
+    <TimingPicker label="预览时机" value={event} choices={["failed", ...hookEvents]} theme={theme} change={v => { setEvent(v); setExtra({}); }} />
+    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>仅预览匹配结果和参数，不执行动作。字段留空表示未提供；输入 {'""'} 表示空字符串，可为空的字段可输入 null。</Text>
     {fieldKeys(event).filter(k => !["provider", "workspace.id", "agent.title", "outcome.kind", "error.code", "outcome.error.code", "error.message"].includes(k)).map(k => {
       const field = fields[k];
-      const label = field.label + (event === "resolved" && field.fromRequest ? "（来自原请求）" : field.source === "derived" ? "（派生值）" : "");
+      const label = fieldChoice(k, event).label + (event === "resolved" && field.fromRequest ? "（来自原请求）" : field.source === "derived" ? "（派生值）" : "");
       return field.values
-        ? <Picker key={k} label={label} value={String(extra[k] ?? "")} choices={["", ...field.values]} labels={{ "": "未提供" }} theme={theme} change={v => setFact(k, v)} />
+        ? <Picker key={k} label={label} value={String(extra[k] ?? "")} choices={["", ...field.values]} choice={value => enumChoice(k, value)} theme={theme} change={v => setFact(k, v)} />
         : <Field key={k} label={label} value={displaySample(extra[k], field.nullable)} onChange={v => setFact(k, v)} theme={theme} />;
     })}
-    <Field label="Provider" value={sample.provider} onChange={provider => change({ ...sample, provider })} theme={theme} />
+    <Field label="会话引擎" value={sample.provider} onChange={provider => change({ ...sample, provider })} theme={theme} />
     <Field label="工作区 ID" value={displaySample(sample.workspaceId, true)} onChange={input => change({ ...sample, workspaceId: sampleText(input, true) })} theme={theme} />
     <Field label="会话标题" value={displaySample(sample.title, true)} onChange={input => change({ ...sample, title: sampleText(input, true) })} theme={theme} />
     {failed && <><Field label="错误码" value={sample.error.code ?? ""} onChange={code => change({ ...sample, error: { ...sample.error, code } })} theme={theme} />
@@ -106,10 +108,13 @@ function actionPreview(a: HookAction) { return a.type === "env" ? { type: a.type
 // The five plugin-derived events use their existing rule IDs.
 
 
-export function TimingPicker<Value extends HookEvent | "failed">({ label = "Hook 时机", value, choices, theme, change }: {
+export function TimingPicker<Value extends HookEvent | "failed">({ label = "触发时机", value, choices, theme, change }: {
   label?: string; value: Value; choices: readonly Value[]; theme: Theme; change(value: Value): void;
 }) {
-  return <RuleSelect label={label} value={value} options={choices.map(id => ({ value: id, ...timings[id] }))} theme={theme} onSelect={change} />;
+  return <View style={{ gap: 6 }}>
+    <RuleSelect label={label} value={value} options={choices.map(timingChoice)} theme={theme} onSelect={change} />
+    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{timings[value].description}</Text>
+  </View>;
 }
 
 export function eventDraft(event: HookEvent, id: string, targets: Target[] = []): HookRule {
@@ -159,8 +164,9 @@ export function EventForm({ rule, config, theme, compact, templates, change }: {
   if (groups.length) filters.push("(" + groups.map(group => group.map(conditionText).join(" AND ")).join(" OR ") + ")");
   const actionTypes = actions.map(a => a.type === "compact" ? "command" : a.type).join(" → ");
   return <RuleForm theme={theme} id={rule.id} enabled={rule.enabled} workspaceIds={rule.workspaceIds}
+    scopeRequired={actions.some(action => needsWorkspace(rule.event, action))}
     onId={id => patch({ id })} onEnabled={enabled => patch({ enabled })} onScope={workspaceIds => patch({ workspaceIds })}
-    providerScope={rule.providers.join(",") !== "*" && <Field label="Provider 范围" value={rule.providers.join(",")}
+    providerScope={rule.providers.join(",") !== "*" && <Field label="会话引擎范围" value={rule.providers.join(",")}
       onChange={value => patch({ providers: value.split(",").map(p => p.trim()) })} theme={theme} />}
     expression={"[" + filters.join(" AND ") + "] -> " + (actionTypes || "请选择动作")}
     conditions={<><ConditionGroups groups={groups} theme={theme} compact={compact} maxGroups={32} allowEmpty
@@ -169,10 +175,10 @@ export function EventForm({ rule, config, theme, compact, templates, change }: {
       onDelete={(i, j) => setGroup(i, groups[i].filter((_, index) => index !== j))}
       controls={(test, i, j) => {
         const update = (next: Predicate) => setGroup(i, groups[i].map((old, n) => n === j ? canonicalPredicate(next) : old));
-        const field = <EventFieldPicker label="字段" value={test.field} options={fieldKeys(rule.event).map(value => ({ value, label: fields[value].label }))} theme={theme}
+        const field = <EventFieldPicker label="字段" value={test.field} event={rule.event} options={fieldKeys(rule.event).map(value => ({ value, label: fields[value].label }))} theme={theme}
           onSelect={field => update({ field, op: operators(field)[0], value: fields[field].values?.[0] ?? "" })} />;
-        const options = operators(test.field).map(value => ({ value, label: value + " · " + comparisons[value] }));
-        const operator = <RuleSelect label="运算符" value={test.op} displayValue={test.op} options={options} theme={theme}
+        const options = operators(test.field).map(value => operatorChoice(test.field, value, rule.event));
+        const operator = <RuleSelect label="比较方式" value={test.op} options={options} theme={theme}
           onSelect={op => update({ ...test, op, value: isPresence(op) ? "" : op === "in"
             ? Array.isArray(test.value) ? test.value : [String(test.value || fields[test.field]?.values?.[0] || "")]
             : Array.isArray(test.value) ? test.value[0] : test.value ?? "" })} />;
@@ -182,7 +188,10 @@ export function EventForm({ rule, config, theme, compact, templates, change }: {
       {needsThreshold && <ActionButton label="补上默认阈值" theme={theme} onPress={() => {
         patch({ tests: groups.length ? groups.map(group => missingThreshold(group, required) ? [...group, { ...required }] : group) : [[required]] });
       }} />}</>}
-    actionTitle="然后按顺序执行" actions={<>
+    actionTitle="执行步骤" actions={<>
+      {rule.event === "completed" && actions.some(isModelAction) && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>模型动作需用 /hook-input 发起任务，并指定工作区。</Text>}
+      {actions.some(action => action.type === "permission") && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>固定条件：请求类型为工具（request.kind = tool）；应答只能放在最后一步。</Text>}
+      {rule.event === "contextHigh" && actions.some(isModelAction) && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>上下文阈值压缩必须单独执行，此规则只能包含一个步骤。</Text>}
       {rule.actionListId && <Text style={{ color: theme.colors.foregroundMuted }}>共享动作链 {rule.actionListId} · 更换或调整步骤会复制该链到当前规则。</Text>}
       {!!issues.form.length && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{issues.form.join("\n")}</Text>}
       <RuleActions actions={actions} event={rule.event} theme={theme} compact={compact}
@@ -200,7 +209,7 @@ export function HookEditor({ config, theme, compact, templates, change }: { temp
   });
   return <View style={{ gap: 10 }}>
     {!!scoped.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>仅在工具请求时应答的规则：{scoped.map(rule => rule.id).join("、")}。其他请求继续匹配后续规则。</Text>}
-    {!config.hookRules.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>暂无事件规则。可在规则列表中点击“新增规则”并选择对应的 Hook 时机创建。</Text>}
+    {!config.hookRules.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>暂无其他事件规则。返回后点击“新增规则”，选择触发时机即可创建。</Text>}
     {config.hookRules.map((rule,i) => {
       const timingsDraft = drafts.current.get(rule) ?? new Map<HookEvent, HookRule>();
       const edit = (next: HookRule) => {

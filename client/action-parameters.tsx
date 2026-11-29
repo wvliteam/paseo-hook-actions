@@ -1,18 +1,20 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
-import { actionTypes, commandOptions } from "../shared/rules";
+import { commandOptions } from "../shared/rules";
 import { templateTimings } from "../shared/action-templates";
-import { eventActions, extraActionNames, fieldKeys } from "../shared/event-catalog";
+import { eventActions, eventNames, fieldKeys } from "../shared/event-catalog";
+import { supportsAction } from "../shared/hook-actions";
 import type { HookAction, Target } from "../shared/hook-actions";
 import { RuleInput } from "./rule-form";
-import { RuleSelect } from "./rule-select";
+import { RuleSelect, type SelectOption } from "./rule-select";
 import { MetadataEditor } from "./metadata-editor";
 import { RadioGroup } from "./ui-primitives";
 import { ValueSourceEditor } from "./value-source";
 import { templateSpec, type ValueSpec, type ValueType } from "../shared/value-spec";
+import { connectionChoice, targetChoice } from "./select-copy";
+export { actionLabels } from "./select-copy";
 
 type Theme = PluginSurfaceProps["theme"];
-export const actionLabels: Record<string, string> = { ...Object.fromEntries(actionTypes.map(t => [t.value, t.label])), ...extraActionNames };
 
 export function Field({ label, value, onChange, theme, multi = false }: { label: string; value: string; onChange(v: string): void; theme: Theme; multi?: boolean }) {
   return <View style={{ gap: 4 }}>
@@ -21,10 +23,10 @@ export function Field({ label, value, onChange, theme, multi = false }: { label:
   </View>;
 }
 
-export function Picker({ label, value, choices, labels, theme, change }: {
-  label: string; value: string; choices: readonly string[]; labels?: Record<string, string>; theme: Theme; change(value: string): void;
+export function Picker({ label, value, choices, labels, choice, theme, change }: {
+  label: string; value: string; choices: readonly string[]; labels?: Record<string, string>; choice?(value: string): SelectOption; theme: Theme; change(value: string): void;
 }) {
-  return <RuleSelect label={label} value={value} options={choices.map(id => ({ value: id, label: labels?.[id] ?? id }))}
+  return <RuleSelect label={label} value={value} options={choices.map(id => choice?.(id) ?? ({ value: id, label: labels?.[id] ?? id }))}
     theme={theme} onSelect={change} />;
 }
 
@@ -64,37 +66,44 @@ export function ActionParameters({ action, theme, targets, change }: { action: H
     return <ValueSourceEditor label={label} value={spec} expectedType={type} fieldIds={keys} theme={theme}
       change={next => next.kind === "literal" ? update(undefined, typeof next.value === "number" ? next.value : String(next.value ?? "")) :
         update(next, key === "text" || key === "prompt" || key === "value" ? "" : undefined)}
-      literalControl={input(label, String(spec.kind === "literal" ? spec.value ?? "" : raw ?? ""), edit, multi)} />;
+      literalControl={<RuleInput label={label} value={String(spec.kind === "literal" ? spec.value ?? "" : raw ?? "")} theme={theme} onChange={edit} multiline={multi} />} />;
   }
-  const targetIds = targets.filter(t => t.kind === (action.type === "notify" ? "webhook" : "mcp")).map(t => t.id);
+  const targetOptions = targets.filter(t => t.kind === (action.type === "notify" ? "webhook" : "mcp")).map(targetChoice);
+  const targetIds = targetOptions.map(target => target.value);
   return <View style={{ gap: 8 }}>
+    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+      适用时机：{templateTimings.filter(event => supportsAction(event, action)).map(event => eventNames[event]).join("、") || "当前字段组合没有共同适用的触发时机，请调整值来源。"}
+    </Text>
     {"text" in action && source(action.type === "note" ? "备注文本" : action.type === "notify" ? "通知正文" : "启动说明", "text", action.text, "string", true)}
-    {"prompt" in action && source(action.type === "continue" ? "Continue 提示" : "Prompt 文本", "prompt", action.prompt, "string", true)}
-    {(action.type === "prompt" || action.type === "continue") && <RadioGroup label="完成条件" value={action.completion ?? "turn_finished"}
+    {"prompt" in action && source(action.type === "continue" ? "接续提示内容" : "提示内容", "prompt", action.prompt, "string", true)}
+    {(action.type === "prompt" || action.type === "continue") && <RadioGroup label="此步何时完成" value={action.completion ?? "turn_finished"}
       options={[
-        { value: "turn_finished" as const, label: "等待对应轮次成功结束", description: "观察发送后的回合正常结束再继续后续步骤。" },
-        { value: "accepted" as const, label: "SDK 接收即结束（仅限末步）", description: "SDK 确认接收消息后立即结束，不可再追加后续步骤。" },
+        { value: "turn_finished" as const, label: "等待该轮次成功结束", description: "该轮次成功结束后再执行下一步。" },
+        { value: "accepted" as const, label: "宿主接收消息后结束（仅末步）", description: "仅等待消息接收回执，不等待执行结果；不能追加后续步骤。" },
       ]}
       theme={theme} onValueChange={completion => change({ ...action, completion })} />}
     {action.type === "metadata.set" && <MetadataEditor patch={action.patch} fieldIds={keys} theme={theme} change={patch => change({ ...action, patch })} />}
     {"target" in action && <>
       <RuleSelect label={action.type === "notify" ? "通知目标" : "MCP 服务"} value={action.target}
-        options={targetIds.map(value => ({ value, label: value }))} disabled={!targetIds.length}
+        options={targetOptions} disabled={!targetIds.length}
         displayValue={action.target && !targetIds.includes(action.target) ? action.target + "（已失效）" : !targetIds.length ? "尚无可选目标" : undefined}
         theme={theme} onSelect={target => change({ ...action, target })} />
       {!targetIds.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
         请先在动作管理的「管理通知目标和 MCP 服务」中登记{action.type === "notify" ? "通知目标" : "MCP 服务"}。
       </Text>}
     </>}
-    {action.type === "notify" && source("每个会话每小时最多通知次数（可选）", "maxPerHour", action.maxPerHour, "number")}
+    {action.type === "notify" && source("每小时通知上限（可选）", "maxPerHour", action.maxPerHour, "number")}
+    {action.type === "notify" && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>每条规则、每个会话独立计数，同规则的通知步骤共用额度。提交前预留次数，失败也可能计数；留空不设此上限。</Text>}
+    {["instruction", "env", "tool", "mcp"].includes(action.type) && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>仅用于本次前台交互式启动，规则必须指定工作区。</Text>}
+    {action.type === "permission" && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>仅应答当前工具权限请求，必须放在最后一步；选项 ID 使用该请求提供的允许或拒绝行为。</Text>}
     {action.type === "env" && <>{input("变量名", action.key, key => change({ ...action, key }))}{source("变量值", "value", action.value, "string")}</>}
     {action.type === "tool" && <ReadOnlyField label="工具" value="读取当前会话信息" theme={theme} />}
-    {(action.type === "command" || action.type === "compact") && <ReadOnlyField label="命令参数" value={commandOptions[0]?.label ?? "/compact"} theme={theme} />}
+    {(action.type === "command" || action.type === "compact") && <ReadOnlyField label="命令" value={commandOptions[0]?.label ?? "/compact"} theme={theme} />}
     {action.type === "permission" && <>
-      <Picker label="回应方式" theme={theme} value={action.decision} choices={["allow","deny","option"]} labels={{allow:"允许",deny:"拒绝",option:"选择请求提供的选项"}}
+      <Picker label="处理方式" theme={theme} value={action.decision} choices={["allow","deny","option"]} choice={value => connectionChoice("decision", value)}
         change={value => change({ type: "permission", decision: value as typeof action.decision })} />
       {action.decision === "option" && input("选项 ID", action.option ?? "", option => change({ ...action, option }))}
-      {action.decision === "option" && action.optionDenyReason !== undefined && input("旧选项的拒绝理由", action.optionDenyReason, optionDenyReason => change({ ...action, optionDenyReason }))}
+      {action.decision === "option" && action.optionDenyReason !== undefined && input("兼容配置：选项拒绝说明", action.optionDenyReason, optionDenyReason => change({ ...action, optionDenyReason }))}
       {action.decision === "deny" && source("拒绝理由（可选）", "reason", action.reason, "string")}
     </>}
   </View>;

@@ -4,6 +4,7 @@ import { Pressable, Text, View } from "react-native";
 import { fields, type Predicate } from "../shared/event-catalog";
 import { RuleInput } from "./rule-form";
 import { RuleSelect, useCloseRuleMenu } from "./rule-select";
+import { enumChoice } from "./select-copy";
 
 // Retain intermediate inputs such as "0." while the rule stores a typed number.
 function NumericTarget({ test, theme, label, disabled, set }: { test: Predicate; label: string; disabled?: boolean; theme: PluginSurfaceProps["theme"]; set(v: string): void }) {
@@ -16,17 +17,25 @@ function NumericTarget({ test, theme, label, disabled, set }: { test: Predicate;
 
 export function PredicateInput({ test, theme, change, label = "条件值", disabled = false }: { test: Predicate; label?: string; disabled?: boolean; theme: PluginSurfaceProps["theme"]; change(next: Predicate): void }) {
   const closeMenu = useCloseRuleMenu();
+  const [hovered, setHovered] = useState<string>();
+  const [focused, setFocused] = useState<string>();
+  const [inspected, setInspected] = useState<string>();
   const field = Object.hasOwn(fields, test.field) ? fields[test.field] : undefined;
   const set = (value: Predicate["value"]) => change({ ...test, value });
   if (field?.values) {
     if (test.op === "in") {
       const selected = Array.isArray(test.value) ? test.value : [];
-      return <View role="group" accessibilityLabel={label} aria-label={label} style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+      const shown = [hovered, focused, inspected, ...selected, field.values[0]].find(value => value !== undefined && field.values!.includes(value));
+      return <View style={{ gap: 6 }}>
+      <View role="group" accessibilityLabel={label} aria-label={label} style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
         {field.values.map(value => {
           const checked = selected.includes(value);
-          return <Pressable key={value} accessibilityRole="checkbox" accessibilityState={{ checked, disabled }}
+          const option = enumChoice(test.field, value);
+          return <Pressable key={value} accessibilityRole="checkbox" accessibilityLabel={option.label} accessibilityHint={option.description} accessibilityState={{ checked, disabled }}
             aria-checked={checked} disabled={disabled}
-            onPress={() => { closeMenu(); set(checked ? selected.filter(item => item !== value) : [...selected, value]); }}
+            onHoverIn={() => { setHovered(value); setFocused(undefined); }} onHoverOut={() => setHovered(undefined)}
+            onFocus={() => { setFocused(value); setHovered(undefined); }} onBlur={() => setFocused(undefined)}
+            onPress={() => { closeMenu(); setInspected(value); set(checked ? selected.filter(item => item !== value) : [...selected, value]); }}
             style={state => {
               const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
               return {
@@ -41,13 +50,17 @@ export function PredicateInput({ test, theme, change, label = "条件值", disab
               };
             }}>
             <Text style={{ color: checked ? theme.colors.accentForeground : theme.colors.foreground, fontSize: 12, fontWeight: checked ? "600" : "400" }}>
-              {(checked ? "✓ " : "") + value}
+              {(checked ? "✓ " : "") + option.label}
             </Text>
           </Pressable>;
         })}
+      </View>
+      {shown !== undefined && <Text testID="rule-enum-hint" selectable accessibilityLiveRegion="polite"
+        style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{enumChoice(test.field, shown).description}</Text>}
       </View>;
     }
-    return <RuleSelect label={label} disabled={disabled} value={String(test.value ?? "")} options={field.values.map(value => ({ value, label: value }))} theme={theme}
+    return <RuleSelect label={label} disabled={disabled} value={String(test.value ?? "")} description={enumChoice(test.field, String(test.value ?? "")).description}
+      options={field.values.map(value => enumChoice(test.field, value))} theme={theme}
       onSelect={value => set(field.boolean ? value === "true" : value)} />;
   }
   if (field?.numeric) return <NumericTarget label={label} disabled={disabled} test={test} theme={theme} set={set} />;

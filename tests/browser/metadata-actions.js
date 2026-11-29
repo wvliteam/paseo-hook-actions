@@ -21,10 +21,10 @@ async page => {
     await btn(page, "新建动作").click();
     const action = page.getByRole("dialog", { name: "新建动作" });
     await box(action, "动作名称").fill("记录权限结果");
-    await pick(action, "内置动作类型", /写入会话元数据/);
+    await pick(action, "动作类型", /更新元数据/);
     await btn(action, "添加元数据键").click();
-    await action.getByRole("radiogroup", { name: "元数据值来源" }).first().getByRole("radio", { name: "事件字段", exact: true }).click();
-    await pick(action, "元数据值字段", /处理结果 · resolution/);
+    await action.getByRole("radiogroup", { name: "元数据值：值来源" }).first().getByRole("radio", { name: "事件字段", exact: true }).click();
+    await pick(action, "选择字段", "处理结果");
     await box(action, "新元数据键名").fill("details");
     await btn(action, "添加元数据键").click();
     await box(action, "JSON 值").fill("{");
@@ -53,14 +53,14 @@ async page => {
         await btn(rule.getByTestId("rule-select-options"), name).click();
       }
     };
-    await pick(rule, "Hook 时机", "agent.permission.after");
-    await box(rule, "规则 ID").fill("remember-result");
+    await pick(rule, "触发时机", "请求处理后");
+    await box(rule, "规则标识").fill("remember-result");
     await step(0, "记录权限结果");
     if (await btn(rule, "添加元数据键").count() || await box(rule, "JSON 值").count()) throw new Error("规则能够覆盖元数据参数");
-    const save = btn(rule, "添加规则");
+    const save = btn(rule, "添加到草稿");
     await save.click();
     await rule.waitFor({ state: "hidden" });
-    await btn(page, "保存更改").click();
+    await btn(page, "保存规则").click();
     await btn(page, "编辑规则列表").waitFor();
     await page.reload();
     const read = await page.evaluate(k => JSON.parse(localStorage.getItem(k)), key);
@@ -69,18 +69,18 @@ async page => {
 
     await page.setViewportSize({ width: 375, height: 830 });
     await btn(page, "新增规则").click();
-    await pick(rule, "Hook 时机", "agent.turn.after · completed");
-    await box(rule, "规则 ID").fill("chain-preview");
+    await pick(rule, "触发时机", "轮次成功后");
+    await box(rule, "规则标识").fill("chain-preview");
     await btn(rule, "工作区范围").click();
     await rule.getByRole("checkbox", { name: "预览工作区" }).click();
     await btn(rule, "工作区范围").click();
     await step(0, "压缩上下文");
     await step(1, "接收摘要提示");
     if (await btn(rule, "＋ 添加动作").count() && await btn(rule, "＋ 添加动作").isEnabled()) throw new Error("仅等待接收的步骤允许添加后继");
-    if (await box(rule, "Prompt 文本").count()) throw new Error("固定提示仍可在规则内修改");
+    if (await box(rule, "提示内容").count()) throw new Error("固定提示仍可在规则内修改");
     await save.click();
     await rule.waitFor({ state: "hidden" });
-    await btn(page, "保存更改").click();
+    await btn(page, "保存规则").click();
     await btn(page, "编辑规则列表").waitFor();
     const chain = await page.evaluate(k => JSON.parse(localStorage.getItem(k)).hookRules.find(r => r.id === "chain-preview"), key);
     if (chain.actions.map(s => s.shortcutId).join() !== "compact,summary") throw new Error("completion policy or order was lost");

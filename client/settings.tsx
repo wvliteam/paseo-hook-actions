@@ -9,6 +9,7 @@ import { settingsTableStyles } from "./settings-table";
 import { catalogState } from "./catalog-state";
 import { actionTemplates, resolveShortcutSettings, shortcutIdFor, templateLibrarySchema, viewTemplates } from "../shared/action-templates";
 import { RuleEditorScroll } from "./rule-select";
+import { actionLabels } from "./action-parameters";
 import { type HookEvent, hookEvents } from "../shared/event-catalog";
 import { resolveFailure, type Target, type HookRule, type HookConfig } from "../shared/hook-actions";
 import type { RuleSample } from "../shared/rules";
@@ -356,7 +357,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       return;
     }
     if (rulesDraft.some(rule => rule.id === parsed.data.id)) {
-      setNewRuleError("规则 ID 必须唯一");
+      setNewRuleError("规则标识必须唯一");
       return;
     }
     const checked = validateRuleSettings({ ...settings.values, ...hookDraft, rules: [...rulesDraft, parsed.data] }, templates, settings.values);
@@ -380,7 +381,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       return;
     }
     if (rulesDraft.some((rule, index) => index !== editingRule.index && rule.id === parsed.data.id)) {
-      setEditRuleError("规则 ID 必须唯一");
+      setEditRuleError("规则标识必须唯一");
       return;
     }
     const next = rulesDraft.map((rule, i) => i === editingRule.index ? parsed.data : rule);
@@ -406,7 +407,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const undoHint = atRuleLimit
     ? `列表已满（${MAX_RECOVERY_RULES} 条），腾出位置后可撤销。`
     : lastDeleted && rulesDraft.some(rule => rule.id === lastDeleted.rule.id)
-      ? "规则 ID 已被使用，修改同名规则的 ID 后可撤销。"
+      ? "规则标识已被使用，修改同名规则的标识后可撤销。"
       : "";
   const undoDisabled = settings.saving || !!undoHint;
   const dismissLastDelete = () => setDeletedRules(current => current.slice(0, -1));
@@ -460,10 +461,10 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const emptyState = !visibleRules.length && (
     <View style={{ paddingVertical: 32, paddingHorizontal: 20, alignItems: "center", gap: 10 }}>
       <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-        {rulesDraft.length ? "没有符合筛选条件的规则" : "暂无自动规则"}
+        {rulesDraft.length ? "没有符合筛选条件的失败规则" : "暂无失败规则"}
       </Text>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, textAlign: "center", lineHeight: 18 }}>
-        {rulesDraft.length ? "尝试调整搜索关键词或切换状态筛选。" : "点击上方「＋ 新增规则」创建首条恢复或事件响应规则。"}
+        {rulesDraft.length ? "尝试调整搜索关键词或切换状态筛选。" : "点击「新增规则」创建失败规则；其他触发时机的规则在「其他事件规则」中查看。"}
       </Text>
       {rulesDraft.length > 0 && hasFilters && <Pressable accessibilityRole="button" onPress={clearFilters} style={buttonStyle()}>
         <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>清空筛选</Text>
@@ -473,8 +474,8 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const execution = resolveShortcutSettings(config, templates);
   const actionSteps = (rule: RecoveryRule) => recoveryDraftActions(rule, hookDraft.actionLists).map(action => {
-    if (action.shortcutId) return templates.find(entry => shortcutIdFor(entry) === action.shortcutId)?.name ?? "失效的快捷动作";
-    return action.type === "compact" || action.type === "command" ? "/compact" : action.type;
+    if (action.shortcutId) return templates.find(entry => shortcutIdFor(entry) === action.shortcutId)?.name ?? "失效的已保存动作";
+    return action.type === "compact" || action.type === "command" ? "/compact" : actionLabels[action.type] ?? action.type;
   });
 
   const saveTargets = async () => {
@@ -484,7 +485,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       const matches = (target: Target) => target.id === action.target && target.kind === (action.type === "notify" ? "webhook" : "mcp");
       return settings.values.targets.some(matches) && !targetEdit.targets.some(matches);
     });
-    if (removedTarget) { setTargetError("快捷动作「" + removedTarget.name + "」正在使用此目标，请先更换该动作的目标。"); return; }
+    if (removedTarget) { setTargetError("已保存动作「" + removedTarget.name + "」正在使用此目标，请先更换该动作的目标。"); return; }
     const result = validateRuleSettings({ ...settings.values, targets: targetEdit.targets }, templates, settings.values);
     if (!result.values) { setTargetError(result.error); return; }
     if (await settings.save(result.values, targetEdit.revision)) setTargetEdit(null);
@@ -492,7 +493,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   };
 
   return <View style={{ gap: 22 }}>
-    <SettingsSection title="插件设置" trailing={<StatusPill label={settings.values.enabled ? "运行中" : "已暂停"} color={settings.values.enabled ? theme.colors.statusSuccess : theme.colors.foregroundMuted} muted={!settings.values.enabled} theme={theme} />}><SettingsCard>
+    <SettingsSection title="插件设置" trailing={<StatusPill label={settings.values.enabled ? "已启用" : "已停用"} color={settings.values.enabled ? theme.colors.statusSuccess : theme.colors.foregroundMuted} muted={!settings.values.enabled} theme={theme} />}><SettingsCard>
       <SettingsSwitch label="启用自动规则" value={settings.values.enabled}
         disabled={settings.saving || isEditing} onValueChange={enabled => save({ enabled })}
         hint="按事件和优先级匹配启用的规则。" />
@@ -504,22 +505,22 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         setTargetError(""); setTargetEdit({ targets: settings.values.targets, revision: settings.revision });
       }} validateChange={(previous, next) => validateShortcutChange(previous, next, templates, [settings.values, ...(isEditing ? [config] : [])])} />
 
-    <SettingsSection title="自定义规则管理" trailing={<CountPill theme={theme}>{rulesDraft.length + hookDraft.hookRules.length} 条规则</CountPill>}><SettingsCard>
+    <SettingsSection title="失败规则" trailing={<CountPill theme={theme}>{rulesDraft.length} 条失败规则</CountPill>}><SettingsCard>
       <View testID="rules-content" onLayout={event => setRuleWidth(event.nativeEvent.layout.width)} style={{ padding: compactRules ? 16 : 20, gap: 14, minWidth: 0 }}>
         <View style={{ flexDirection: compactRules ? "column" : "row", alignItems: compactRules ? "stretch" : "center", justifyContent: "space-between", gap: 10 }}>
           <Text style={{ flex: compactRules ? undefined : 1, color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
-            按顺序匹配，首条命中后停止。{isEditing ? "拖动或点击手柄可调整优先级；修改需点击“保存更改”后生效。" : "点击编辑可启停、调整顺序或删除规则。"}
+            失败事件按优先级执行首条匹配规则。其他事件通过独立入口管理，等待提醒可按阈值逐级触发。{isEditing ? "拖动或点击手柄可调整优先级；修改需点击“保存规则”后生效。" : "点击编辑可启停、调整顺序或删除规则。"}
           </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-            <ActionButton label="规则试跑" theme={theme} onPress={() => setDryOpen(true)} />
-            <ActionButton label={`事件规则（${hookDraft.hookRules.length}）`} theme={theme} disabled={settings.saving} onPress={() => { if (!isEditing) startEditing(); setEventError(""); setEditingEvents(hookDraft); }} />
+            <ActionButton label="预览匹配" theme={theme} onPress={() => setDryOpen(true)} />
+            <ActionButton label={`其他事件规则（${hookDraft.hookRules.length}）`} theme={theme} disabled={settings.saving} onPress={() => { if (!isEditing) startEditing(); setEventError(""); setEditingEvents(hookDraft); }} />
           </View>
         </View>
 
         <View style={{ flexDirection: compactRules ? "column" : "row", alignItems: compactRules ? "stretch" : "center", gap: 10 }}>
           <View style={{ flex: compactRules ? undefined : 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, minHeight: 40, paddingHorizontal: 12, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.surface0 }}>
             <Icon name="Search" size={15} color={theme.colors.foregroundMuted} />
-            <TextInput accessibilityLabel="搜索规则" value={searchQuery} onChangeText={setSearchQuery} placeholder="搜索规则 ID、Provider、条件…" placeholderTextColor={theme.colors.foregroundMuted} style={{ flex: 1, minWidth: 0, paddingVertical: 6, color: theme.colors.foreground, fontSize: 13 }} />
+            <TextInput accessibilityLabel="搜索规则" value={searchQuery} onChangeText={setSearchQuery} placeholder="搜索规则标识、会话引擎、条件…" placeholderTextColor={theme.colors.foregroundMuted} style={{ flex: 1, minWidth: 0, paddingVertical: 6, color: theme.colors.foreground, fontSize: 13 }} />
             {!!searchQuery && <Pressable accessibilityRole="button" accessibilityLabel="清空搜索" onPress={() => setSearchQuery("")}
               style={s => {
                 const hovered = "hovered" in s && Boolean((s as { hovered?: boolean }).hovered);
@@ -577,7 +578,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                       </View>
                       <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14 }}>{rule.id || "规则 " + (index + 1)}</Text>
                     </View>
-                    <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Provider：{ruleProviderSummary(rule)}</Text>
+                    <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>会话引擎：{ruleProviderSummary(rule)}</Text>
                   </View>
                   <RuleEnabledControl rule={rule} isEditing={isEditing} disabled={settings.saving} theme={theme} onToggle={() => toggleRule(index)} />
                 </View>
@@ -597,10 +598,10 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           {emptyState}
         </View> : <View style={table.frame}>
           <View style={table.header}>
-            <Text style={[table.heading, { flex: 1.35 }]}>规则名称</Text>
-            <Text style={[table.heading, { flex: 0.75 }]}>Provider</Text>
+            <Text style={[table.heading, { flex: 1.35 }]}>规则标识</Text>
+            <Text style={[table.heading, { flex: 0.75 }]}>会话引擎</Text>
             <Text style={[table.heading, { flex: 1.7 }]}>匹配条件</Text>
-            <Text style={[table.heading, { flex: 1.05 }]}>执行操作</Text>
+            <Text style={[table.heading, { flex: 1.05 }]}>执行步骤</Text>
             <Text style={[table.heading, { width: 88 }]}>状态</Text>
             {isEditing && <Text style={[table.heading, { width: 124, textAlign: "right" }]}>操作</Text>}
           </View>
@@ -666,7 +667,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: dirty ? theme.colors.accent : theme.colors.foregroundMuted }} />
         <Text style={{ color: dirty ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 13, fontWeight: dirty ? "600" : "500" }}>
-          {dirty ? "有未保存的规则或动作更改" : "正在编辑规则列表"}
+          {dirty ? "有未保存的规则更改" : "正在编辑规则列表"}
         </Text>
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
@@ -682,7 +683,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             const hovered = "hovered" in s && Boolean((s as { hovered?: boolean }).hovered);
             return [buttonStyle(true), { opacity: settings.saving || !dirty ? 0.45 : s.pressed ? 0.85 : hovered ? 0.92 : 1 }];
           }}>
-          <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>{settings.saving ? "正在保存…" : "保存更改"}</Text>
+          <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>{settings.saving ? "正在保存…" : "保存规则"}</Text>
         </Pressable>
       </View>
     </View>}
@@ -696,25 +697,26 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         </RuleEditorScroll>}
       </Modal.Content>
     </Modal>
-    <Modal title="草稿规则试跑" open={dryOpen} onOpenChange={setDryOpen}>
+    <Modal title="草稿预览匹配" open={dryOpen} onOpenChange={setDryOpen}>
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         <RuleEditorScroll theme={theme} compact={layout.compact}>
           <DryRun config={execution.values} sample={sample} change={setSample} theme={theme} />
         </RuleEditorScroll>
       </Modal.Content>
     </Modal>
-    <Modal title="事件规则" open={editingEvents !== null} onOpenChange={open => { if (!open) setEditingEvents(null); }}>
+    <Modal title="其他事件规则" open={editingEvents !== null} onOpenChange={open => { if (!open) setEditingEvents(null); }}>
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         {editingEvents && <RuleEditorScroll theme={theme} compact={layout.compact}>
           <HookEditor templates={templates} compact={layout.compact} config={{ ...editingEvents, rules: rulesDraft }} theme={theme} change={patch => {
             setEventError(""); setEditingEvents({ ...editingEvents, ...patch });
           }} />
           <View style={{ gap: 6 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>成功后提示 · 每条规则每个会话每小时上限</Text>
-            <RuleInput label="成功后提示次数上限" value={String(editingEvents.maxHookTurnsPerHour || "")} theme={theme}
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>成功后提示上限（次/小时）</Text>
+            <RuleInput label="成功后提示上限（次/小时）" value={String(editingEvents.maxHookTurnsPerHour || "")} theme={theme}
               onChange={v => { setEventError(""); setEditingEvents({ ...editingEvents, maxHookTurnsPerHour: Number(v) }); }} />
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>每条规则、每个会话独立计数，发送提示和接续提示共用；提交前预留次数。默认 3，范围 1–20。</Text>
           </View>
-          <RuleFooter theme={theme} label="返回规则草稿" error={eventError} disabled={settings.saving || editingEvents.hookRules.some(rule => hookDraftIssues(rule, editingEvents.actionLists).all.length > 0)}
+          <RuleFooter theme={theme} label="应用到草稿" error={eventError} disabled={settings.saving || editingEvents.hookRules.some(rule => hookDraftIssues(rule, editingEvents.actionLists).all.length > 0)}
             onCancel={() => setEditingEvents(null)} onConfirm={() => {
               const parsed = validateRuleSettings({ ...settings.values, ...editingEvents, rules: rulesDraft }, templates, settings.values);
               if (!parsed.values) { setEventError(parsed.error); return; }
@@ -738,7 +740,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
     <Modal title="调整规则顺序" open={orderingRuleId !== null} onOpenChange={open => { if (!open) setOrderingRuleId(null); }}>
       <Modal.Content>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20, marginBottom: 6 }}>选择“{orderingRuleId}”在完整列表中的位置，点击“保存更改”后生效。</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20, marginBottom: 6 }}>选择“{orderingRuleId}”在完整列表中的位置，点击“保存规则”后生效。</Text>
         <View style={{ gap: 8 }}>
           {rulesDraft.map((rule, index) => {
             const current = rule.id === orderingRuleId;
@@ -770,14 +772,14 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         <RuleEditorScroll theme={theme} compact={layout.compact}>
           {editingRule && <>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>修改条件和命中后的动作，确认后需点击“保存更改”生效。</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>修改条件和命中后的动作，确认后需点击“保存规则”生效。</Text>
             <RuleBuilder targets={hookDraft.targets} templates={templates} rule={editingRule.rule} theme={theme} disabled={settings.saving} compact={layout.compact}
               onChange={update => {
                 setEditRuleError("");
                 setEditingRule(current => current ? { ...current, sourceListId: update.actions ? undefined : current.sourceListId,
                   rule: { ...current.rule, ...update } } : current);
               }} />
-            <RuleFooter theme={theme} label="确认修改" error={editRuleError} disabled={settings.saving}
+            <RuleFooter theme={theme} label="更新草稿" error={editRuleError} disabled={settings.saving}
               onCancel={() => { setEditingRule(null); setEditRuleError(""); }} onConfirm={saveEditedRule} />
           </>}
         </RuleEditorScroll>
@@ -788,7 +790,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         <RuleEditorScroll theme={theme} compact={layout.compact}>
           {newRuleDraft && <>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>填写条件和命中后的动作，添加后需点击“保存更改”生效。</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>填写条件和命中后的动作，添加后需点击“保存规则”生效。</Text>
             {timingPicker}
             {blockedItems.map((issue, i) => <AlertBanner key={i} tone="danger" theme={theme}
               action={<ActionButton theme={theme} label={`移除失效项 ${i + 1}`} onPress={() => setBlockedItems(items => items.filter((_, n) => n !== i))} />}>
@@ -802,7 +804,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                     if (update.enabled !== undefined) failedDraft.current.enabledEdited = true;
                     setNewRuleError(""); setNewRuleDraft(current => current ? { ...current, ...update, ...(update.actions && { actionListId: undefined }) } : current);
                   }} />}
-            <RuleFooter theme={theme} label="添加规则" error={newRuleError || failureOrderIssue || ""} disabled={settings.saving || newRuleBlocked} onConfirm={newHook ? addEventRule : addNewRule}
+            <RuleFooter theme={theme} label="添加到草稿" error={newRuleError || failureOrderIssue || ""} disabled={settings.saving || newRuleBlocked} onConfirm={newHook ? addEventRule : addNewRule}
               onCancel={() => { setNewHook(null); setNewRuleDraft(null); setNewRuleError(""); }} />
           </>}
         </RuleEditorScroll>
@@ -812,7 +814,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 2 }}>
       <View style={{ width: 5, height: 5, borderRadius: 3, backgroundColor: theme.colors.foregroundMuted, opacity: 0.6 }} />
       <Text style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-        安全保护：续执行仍命中当前规则时停止自动恢复；用户新消息优先；结果不确定时不自动重发。
+        执行保护：续执行仍命中当前规则时停止自动恢复；用户新消息优先；结果不确定时不自动重发。
       </Text>
     </View>
   </View>;

@@ -12,11 +12,12 @@ import { RuleEditorScroll, RuleSelect } from "./rule-select";
 import { settingsTableStyles } from "./settings-table";
 import { shortcutSummary } from "./shortcut-summary";
 import { CountPill, SkeletonLines, useDelayedFlag } from "./ui-primitives";
+import { actionChoice } from "./select-copy";
 
 type Edit = { mode: "save" | "delete"; revision: string; originalId?: string; draft: ActionTemplate };
 const types = [
-  ...actionTypes,
-  ...Object.entries(extraActionNames).map(([value, label]) => ({ value: value as ActionKind, label: value + " · " + label })),
+  ...actionTypes.map(action => actionChoice(action.value)),
+  ...Object.keys(extraActionNames).map(value => actionChoice(value as ActionKind)),
 ];
 const columns = {
   name: { flex: 1.3, minWidth: 0 },
@@ -37,7 +38,7 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
   const showSkeleton = useDelayedFlag(state.status === "loading", 300, 500);
   const colors = theme.colors;
   if (state.status !== "ready") return <SettingsSection title="动作管理"><SettingsCard><View style={{ padding: 16, gap: 10 }}>
-    {state.status === "loading" ? (showSkeleton ? <SkeletonLines theme={theme} rows={2} /> : <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>正在读取快捷动作…</Text>) : <>
+    {state.status === "loading" ? (showSkeleton ? <SkeletonLines theme={theme} rows={2} /> : <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>正在读取已保存动作…</Text>) : <>
       <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 13 }}>{state.error}</Text>
       <View style={{ flexDirection: "row" }}><RuleButton theme={theme} label="重新读取动作" onPress={() => void state.reload()} /></View>
     </>}
@@ -92,11 +93,11 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
   };
 
   return <>
-    <SettingsSection title="动作管理" trailing={<CountPill theme={theme}>{templates.length} 个快捷动作</CountPill>}>
+    <SettingsSection title="动作管理" trailing={<CountPill theme={theme}>{templates.length} 个已保存动作</CountPill>}>
       <SettingsCard>
         <View style={{ padding: compactTable ? 16 : 20, gap: 16, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-            <Text style={{ flex: 1, minWidth: 180, color: colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>在此配置完整参数。引用同一快捷动作的规则会使用其最新配置。</Text>
+            <Text style={{ flex: 1, minWidth: 180, color: colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>在此配置完整参数。引用同一已保存动作的规则会使用其最新配置。</Text>
             <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
               <RuleButton theme={theme} label="管理通知目标和 MCP 服务" disabled={targetsDisabled || state.saving} onPress={onManageTargets} />
               <Pressable accessibilityRole="button" accessibilityLabel="新建动作" disabled={state.saving} onPress={() => open()}
@@ -115,7 +116,7 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
               </Pressable>
             </View>
           </View>
-          <View role="table" accessibilityLabel="快捷动作列表" style={table.frame}>
+          <View role="table" accessibilityLabel="已保存动作列表" style={table.frame}>
             <View role="row" style={table.header}>
               <Text role="columnheader" style={[table.heading, columns.name]}>动作名称</Text>
               {!compactTable && <>
@@ -172,9 +173,9 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
             })}
             {!templates.length && <View role="row" style={[table.row, { justifyContent: "center", paddingVertical: 28 }]}>
               <View role="cell" style={{ alignItems: "center", gap: 6, width: "100%", minWidth: 0, maxWidth: 380 }}>
-                <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>暂无快捷动作</Text>
+                <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>暂无已保存动作</Text>
                 <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18, width: "100%", textAlign: "center" }}>
-                  将常用的提示词、Webhook 通知或 MCP 调用保存为快捷动作，多条规则可直接复用。
+                  保存常用提示、Webhook 通知和会话启动配置，供多条规则复用。
                 </Text>
               </View>
             </View>}
@@ -185,14 +186,14 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
     <Modal title={edit?.mode === "delete" ? "删除动作" : edit?.originalId ? "编辑动作" : "新建动作"} open={!!edit} onOpenChange={v => { if (!v) close(); }}>
       {edit?.mode === "delete" ? <Modal.Content>
         <View style={{ gap: 16 }}>
-          <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 20 }}>删除快捷动作「{edit.draft.name}」？</Text>
+          <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 20 }}>删除已保存动作「{edit.draft.name}」？</Text>
           <RuleFooter label="确认删除" theme={theme} disabled={state.saving}
             error={[error, error && state.saveError].filter(Boolean).join("\n")} onCancel={close} onConfirm={() => void submit()} />
         </View>
       </Modal.Content> : <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         {edit && <RuleEditorScroll theme={theme} compact={compact}>
           <Field label="动作名称" value={edit.draft.name} onChange={name => update({ name })} theme={theme} />
-          <RuleSelect label="内置动作类型" value={edit.draft.action.type === "compact" ? "command" : edit.draft.action.type} options={types}
+          <RuleSelect label="动作类型" value={edit.draft.action.type === "compact" ? "command" : edit.draft.action.type} options={types}
             theme={theme} onSelect={type => { if (type !== edit.draft.action.type) update({ action: newHookAction(type, targets) }); }} />
           <ActionParameters action={edit.draft.action} targets={targets} theme={theme} change={action => update({ action })} />
           <RuleFooter label="保存动作" theme={theme} disabled={state.saving}

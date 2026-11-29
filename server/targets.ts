@@ -20,7 +20,7 @@ export function mcpConnection(target: Target): McpServerConfig {
 const envelopeKeys = new Set(["text", "event", "agentId", "deliveryId"]);
 export function webhookBody(body: unknown, envelope: Record<string, string>): unknown {
   if (typeof body === "string") return body.replace(/\{\{([^{}]+)\}\}/g, (_match, key: string) => {
-    if (!envelopeKeys.has(key)) throw new Error("通知正文引用了不支持的字段");
+    if (!envelopeKeys.has(key)) throw new Error("请求体包含不支持的占位符，仅支持 text、event、agentId、deliveryId");
     return envelope[key];
   });
   if (Array.isArray(body)) return body.map(value => webhookBody(value, envelope));

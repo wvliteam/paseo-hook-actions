@@ -7,33 +7,33 @@ export const hookEvents = ["completed", "create", "resume", "refresh", "started"
   "resolved", "tripped", "uncertain", "slowTurn", "slowRequest", "toolFailed", "contextHigh", "closed", "archived"] as const;
 export type HookEvent = typeof hookEvents[number];
 export const eventNames: Record<HookEvent | "failed", string> = {
-  failed: "轮次失败", completed: "用户轮次成功", create: "交互式会话创建", resume: "交互式会话恢复",
-  refresh: "交互式会话刷新", started: "轮次开始", canceled: "轮次取消", permission: "权限请求待处理",
-  resolved: "权限请求已处理", uncertain: "恢复结果待人工确认", tripped: "自动恢复停止", slowTurn: "轮次执行超时", slowRequest: "权限请求等待超时",
-  toolFailed: "工具调用失败", contextHigh: "上下文用量越线", closed: "运行实例关闭", archived: "会话归档",
+  failed: "轮次失败后", completed: "轮次成功后", create: "新会话启动前", resume: "恢复启动前",
+  refresh: "刷新启动前", started: "轮次开始时", canceled: "轮次取消后", permission: "请求待处理时",
+  resolved: "请求处理后", uncertain: "恢复结果待确认", tripped: "自动恢复停止", slowTurn: "轮次耗时达阈值", slowRequest: "请求等待达阈值",
+  toolFailed: "工具调用失败", contextHigh: "上下文达阈值", closed: "运行实例关闭后", archived: "会话归档后",
 };
 export const timings: Record<HookEvent | "failed", { label: string; description: string }> = {
-  failed: { label: "agent.turn.after · failed", description: "实时轮次因错误结束，按失败原因匹配恢复规则。" },
-  completed: { label: "agent.turn.after · completed", description: "实时轮次成功结束。普通输入可触发反馈；模型续执行仍需 /hook-input 来源确认。" },
+  failed: { label: "agent.turn.after · failed", description: "实时轮次因错误结束，可记录、通知或执行恢复动作。" },
+  completed: { label: "agent.turn.after · completed", description: "实时轮次成功结束。普通输入可触发备注、通知或元数据更新；提示、接续提示或压缩需用 /hook-input 发起任务并指定工作区。" },
   canceled: { label: "agent.turn.after · canceled", description: "实时轮次被取消，可按取消原因匹配规则。" },
   started: { label: "agent.turn.before", description: "实时轮次开始时触发，回放历史记录时会跳过。" },
   create: { label: "agent.open.before · create", description: "新建会话首次交互式启动前触发，动作仅作用于本次启动。" },
   resume: { label: "agent.open.before · resume", description: "已有会话恢复交互式运行前触发，动作仅作用于本次启动。" },
   refresh: { label: "agent.open.before · refresh", description: "已有会话刷新并重新交互式启动前触发，动作仅作用于本次启动。" },
-  permission: { label: "agent.permission.before", description: "权限请求或提问进入待处理状态时触发，可按请求类型匹配。" },
-  resolved: { label: "agent.permission.after", description: "权限请求或提问已处理，可按处理结果匹配。" },
+  permission: { label: "agent.permission.before", description: "权限、提问、计划或模式请求进入待处理状态时触发；自动应答仅支持工具权限。" },
+  resolved: { label: "agent.permission.after", description: "请求被回答或清除后触发，可按结果匹配；不代表由本插件应答。" },
   closed: { label: "agent.close.after", description: "运行中的会话实例已关闭，会话记录仍然保留。" },
   archived: { label: "agent.archive.after", description: "会话的归档状态已保存，此时运行时清理可能仍在进行。" },
   uncertain: { label: "uncertain · 插件派生", description: "自动恢复的结果无法确认时触发，按故障标识提醒人工核对。" },
   tripped: { label: "tripped · 插件派生", description: "自动恢复进入熔断状态，插件停止该会话的自动恢复。" },
-  slowTurn: { label: "slowTurn · 插件派生", description: "轮次到达配置的等待时长，插件复查该轮是否仍在运行。" },
-  slowRequest: { label: "slowRequest · 插件派生", description: "权限请求到达配置的等待时长，插件复查该请求是否仍待处理。" },
+  slowTurn: { label: "slowTurn · 插件派生", description: "达到设定分钟数且轮次仍运行时提醒，不会终止轮次。" },
+  slowRequest: { label: "slowRequest · 插件派生", description: "达到设定分钟数且请求仍待处理时提醒，不会取消请求。" },
   toolFailed: { label: "toolFailed · 插件派生", description: "时间线记录工具调用失败，可匹配同一轮中该工具的连续失败次数。" },
-  contextHigh: { label: "contextHigh · 插件派生", description: "会话上报的上下文用量达到规则阈值，持续高于阈值时只触发一次。" },
+  contextHigh: { label: "contextHigh · 插件派生", description: "会话上报的上下文用量达到规则阈值，持续命中同一规则时只触发一次。" },
 };
 
-export const extraActionNames = { note: "写入时间线备注", notify: "发送 webhook 通知", permission: "回应权限", "metadata.set": "写入会话元数据",
-  instruction: "注入启动说明", env: "设置启动环境变量", tool: "附加预定义工具", mcp: "附加 MCP 服务" } as const;
+export const extraActionNames = { note: "添加时间线备注", notify: "发送通知", permission: "应答工具权限", "metadata.set": "更新元数据",
+  instruction: "追加启动说明", env: "设置环境变量", tool: "添加会话信息工具", mcp: "添加 MCP 服务" } as const;
 export const extraActionParameters: Record<keyof typeof extraActionNames, string> = {
   note: "备注文本、替换事件字段", notify: "通知目标、正文、可选的每小时上限",
   "metadata.set": "自定义键、JSON 值或显式删除", permission: "回应方式、选项 ID 或拒绝理由", instruction: "说明文本、替换事件字段",
@@ -78,9 +78,9 @@ function derived(label: string, resolverId: string, options: FieldOptions = {}):
 const bool = { boolean: true, values: ["true", "false"] } as const;
 const joined = { fromRequest: true } as const;
 export const fields: Record<string, Field> = {
-  provider: raw("Provider", ["agent", "provider"]), "workspace.id": raw("工作区 ID", ["agent", "workspaceId"], { nullable: true }),
-  "agent.title": raw("会话标题", ["agent", "title"], { nullable: true }), "agent.id": raw("Agent ID", ["agent", "id"]),
-  "agent.cwd": raw("工作目录", ["agent", "cwd"]), "agent.parentAgentId": raw("父 Agent ID", ["agent", "parentAgentId"], { nullable: true }),
+  provider: raw("会话引擎", ["agent", "provider"]), "workspace.id": raw("工作区 ID", ["agent", "workspaceId"], { nullable: true }),
+  "agent.title": raw("会话标题", ["agent", "title"], { nullable: true }), "agent.id": raw("会话标识", ["agent", "id"]),
+  "agent.cwd": raw("工作目录", ["agent", "cwd"]), "agent.parentAgentId": raw("父会话标识", ["agent", "parentAgentId"], { nullable: true }),
   "agent.background": raw("后台会话", ["agent", "background"], { ...bool, allowParameterBinding: false }),
   "metadata.customStatus": raw("插件自定义状态", ["agent", "metadata", CUSTOM_STATUS_KEY], { optional: true }),
   "outcome.kind": raw("轮次结果", ["outcome", "kind"], { values: ["completed", "failed", "canceled"] }),
@@ -89,15 +89,16 @@ export const fields: Record<string, Field> = {
   "error.message": raw("错误文本", ["outcome", "error", "message"]), "turn.id": raw("轮次 ID", ["turnId"], { nullable: true }),
   "cancel.reason": raw("取消原因", ["outcome", "reason"]),
   "request.kind": raw("请求种类", ["request", "kind"], { ...joined, values: ["tool", "plan", "question", "mode", "other"] }),
-  "request.provider": raw("请求 Provider", ["request", "provider"], joined),
+  "request.provider": raw("请求引擎", ["request", "provider"], joined),
   "request.name": raw("请求名称", ["request", "name"], joined),
   "request.title": raw("请求标题", ["request", "title"], { ...joined, optional: true }),
   "request.description": raw("请求描述", ["request", "description"], { ...joined, optional: true }),
   "request.firstActionId": raw("首个请求选项 ID", ["request", "actions", 0, "id"], { ...joined, optional: true }),
   "request.firstActionLabel": raw("首个选项文本", ["request", "actions", 0, "label"], { ...joined, optional: true }),
   "request.firstActionBehavior": raw("首个选项行为", ["request", "actions", 0, "behavior"], { ...joined, optional: true, values: ["allow", "deny"] }),
-  ...Object.fromEntries(["command", "cwd", "path", "url", "domain", "optionIds", "optionLabels", "optionBehaviors", "optionCount"].map(key =>
-    ["request." + key, derived("请求 · " + key, "permissionDetail", { ...joined, optional: true, ...(key === "optionCount" ? { numeric: true as const } : {}) })])),
+  ...Object.fromEntries(Object.entries({ command: "请求命令", cwd: "请求工作目录", path: "请求路径", url: "请求地址", domain: "请求域名",
+    optionIds: "请求选项 ID 列表", optionLabels: "请求选项文本列表", optionBehaviors: "请求选项行为列表", optionCount: "请求选项数" }).map(([key, label]) =>
+    ["request." + key, derived(label, "permissionDetail", { ...joined, optional: true, ...(key === "optionCount" ? { numeric: true as const } : {}) })])),
   "request.hasOptions": derived("请求提供选项", "hasRequestActions", { ...joined, ...bool }),
   "request.id": raw("请求 ID", ["request", "id"]), "tool.name": raw("工具名", ["request", "name"], { ...joined, availableWhen: "tool" }),
   resolution: raw("处理结果", ["resolution", "behavior"], { values: ["allow", "deny"] }),
@@ -107,8 +108,9 @@ export const fields: Record<string, Field> = {
   "recovery.reason": derived("恢复停止原因", "recoveryReason"), "rule.id": derived("恢复规则 ID", "recoveryRule"),
   "incident.id": derived("故障标识", "recoveryIncident"), "wait.minutes": derived("等待时长（分钟）", "elapsedMinutes", { numeric: true }),
   "tool.failures": derived("连续失败次数", "consecutiveFailures", { numeric: true }),
-  ...Object.fromEntries(["callId", "error.message", "error.code", "command", "cwd", "path", "url", "inputSummary", "exitCode"].map(key =>
-    ["tool." + key, derived("工具 · " + key, "failedToolDetail", { optional: true, ...(key === "exitCode" ? { numeric: true as const } : {}) })])),
+  ...Object.fromEntries(Object.entries({ callId: "工具调用 ID", "error.message": "工具错误文本", "error.code": "工具错误码", command: "工具命令",
+    cwd: "工具工作目录", path: "工具路径", url: "工具地址", inputSummary: "工具输入摘要", exitCode: "工具退出码" }).map(([key, label]) =>
+    ["tool." + key, derived(label, "failedToolDetail", { optional: true, ...(key === "exitCode" ? { numeric: true as const } : {}) })])),
   "context.percent": derived("上下文用量（%）", "contextUsagePercent", { numeric: true }),
   "archive.time": raw("归档时间", ["archivedAt"]),
 };
@@ -159,7 +161,8 @@ export function fieldForKey(key: string): Field | undefined {
   const match = /^metadata\.custom\.(string|number|boolean|json)\.([a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127})$/.exec(key);
   if (!match || match[2].split(".").some(p => ["__proto__", "constructor", "prototype"].includes(p))) return;
   const [, type, name] = match;
-  const value = raw("自定义 " + name + " · " + type, ["agent", "metadata", CUSTOM_METADATA_PREFIX + name], { optional: true, nullable: type === "json", ...(type === "json" ? { json: true as const } : type === "number" ? { numeric: true as const } : type === "boolean" ? bool : {}) });
+  const typeLabel = { string: "文本", number: "数值", boolean: "是/否", json: "JSON 值" }[type];
+  const value = raw("自定义 " + name + " · " + typeLabel, ["agent", "metadata", CUSTOM_METADATA_PREFIX + name], { optional: true, nullable: type === "json", ...(type === "json" ? { json: true as const } : type === "number" ? { numeric: true as const } : type === "boolean" ? bool : {}) });
   fields[key] = value;
   return value;
 }
@@ -258,9 +261,9 @@ export function readField(event: EventTiming, key: string, facts: object, usage:
 }
 
 export const comparisons = {
-  equal: "等于", not_equal: "不等于", contains: "包含", wildcard: "通配符", regex: "正则", in: "属于",
+  equal: "等于", not_equal: "不等于", contains: "包含", wildcard: "通配匹配", regex: "正则匹配", in: "是其中之一",
   gt: "大于", gte: "大于等于", lt: "小于", lte: "小于等于",
-  exists: "存在", not_exists: "不存在", is_null: "值为 null", not_null: "值非 null",
+  exists: "有此字段", not_exists: "无此字段", is_null: "是空值", not_null: "不是空值",
 };
 export const isPresence = (op: string) => ["exists", "not_exists", "is_null", "not_null"].includes(op);
 export const storedPredicate = z.object({

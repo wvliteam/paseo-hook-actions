@@ -72,7 +72,8 @@ export function MetadataEditor({ patch, fieldIds, theme, change }: {
       </RuleCard>;
     })}
     <View style={{ gap: 6 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>新键名（前缀为 {CUSTOM_METADATA_PREFIX}）</Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>键名（自动添加插件前缀）</Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>后续读取请使用 1–128 个字母、数字、点、下划线或连字符，不能以点开头。存储前缀：{CUSTOM_METADATA_PREFIX}</Text>
       <RuleInput label="新元数据键名" theme={theme} value={name} onChange={setName} />
       <View style={{ flexDirection: "row" }}>
         <RuleButton label="添加元数据键" theme={theme} disabled={!name.trim() || duplicate} onPress={() => {

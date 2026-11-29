@@ -11,6 +11,7 @@ import { PredicateInput } from "./predicate-input";
 import { canonicalPredicate, fieldKeys, fields, isPresence } from "../shared/event-catalog";
 import { EventFieldPicker } from "./event-field-picker";
 import type { Target } from "../shared/hook-actions";
+import { operatorChoice } from "./select-copy";
 
 type Props = {
   templates: ActionTemplate[]; targets: Target[];
@@ -43,7 +44,7 @@ export function RuleBuilder({ rule, templates, targets, onChange, disabled, them
           const validation = conditionSchema.safeParse(condition);
           const firstIssue = validation.success ? undefined : validation.error.issues[0];
           const validationMessage = firstIssue ? firstIssue.code === "too_small" ? "请输入目标值" : firstIssue.message : "";
-          const field = <EventFieldPicker label="字段" value={condition.field} options={[...FIELD_OPTIONS, ...fieldKeys("failed").filter(key=>!FIELD_OPTIONS.some(option=>option.value===key)).map(value=>({value,label:fields[value].label}))]} disabled={disabled} theme={theme} onSelect={field => {
+          const field = <EventFieldPicker label="字段" value={condition.field} event="failed" options={[...FIELD_OPTIONS, ...fieldKeys("failed").filter(key=>!FIELD_OPTIONS.some(option=>option.value===key)).map(value=>({value,label:fields[value].label}))]} disabled={disabled} theme={theme} onSelect={field => {
             const ops = failureOperators(field);
             const op = ops.some(o => o.value === condition.op) ? condition.op : ops[0].value;
             const options = fields[field].values;
@@ -51,19 +52,19 @@ export function RuleBuilder({ rule, templates, targets, onChange, disabled, them
               options?.[0] ?? (typeof condition.value === "string" ? condition.value : "");
             setCondition(groupIndex, conditionIndex, { field, op, value });
           }} />;
-          const operator = <RuleSelect label="运算符" value={condition.op} displayValue={condition.op} options={failureOperators(condition.field)}
+          const operator = <RuleSelect label="比较方式" value={condition.op} options={failureOperators(condition.field).map(option => operatorChoice(condition.field, option.value, "failed"))}
             disabled={disabled} theme={theme} onSelect={op => {
               const value = isPresence(op) ? null : op === "in"
                 ? Array.isArray(condition.value) ? condition.value : [String(condition.value ?? fields[condition.field].values?.[0] ?? "")]
                 : Array.isArray(condition.value) ? condition.value[0] : condition.value ?? fields[condition.field].values?.[0] ?? "";
               setCondition(groupIndex, conditionIndex, { op, value });
             }} />;
-          const target = isPresence(condition.op) ? null : <PredicateInput label="目标值" test={condition} disabled={disabled} theme={theme}
+          const target = isPresence(condition.op) ? null : <PredicateInput label="值" test={condition} disabled={disabled} theme={theme}
             change={next => setCondition(groupIndex, conditionIndex, next)} />;
           return { field, operator, target, validationMessage };
         }} />
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>equal 区分大小写；contains 忽略大小写；wildcard 用 * 匹配；regex 使用 JS 正则。</Text>
-    </>} actionTitle="然后按顺序执行" actions={<RuleActions event="failed" actions={rule.actions} targets={targets}
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>等于区分大小写，包含忽略大小写；悬停比较方式或点击说明可查看匹配规则。</Text>
+    </>} actionTitle="执行步骤" actions={<RuleActions event="failed" actions={rule.actions} targets={targets}
       templates={templates} theme={theme} disabled={disabled} compact={compact}
       change={actions => {
         if (actions.every((a): a is RecoveryAction => a.type === "command" || a.type === "compact" || a.type === "continue" ||

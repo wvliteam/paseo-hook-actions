@@ -12,16 +12,16 @@ async page => {
       await page.getByRole("button", { name: "编辑规则 transient-error-prompt", exact: true }).click();
       const dialog = page.getByRole("dialog", { name: "编辑规则" });
       if (kind === "existing") {
-        await dialog.getByRole("textbox", { name: "目标值", exact: true }).fill("");
+        await dialog.getByRole("textbox", { name: "值", exact: true }).fill("");
       } else {
-        await dialog.getByRole("button", { name: kind === "AND" ? "＋ AND" : "＋ OR 条件组", exact: true }).click();
+        await dialog.getByRole("button", { name: kind === "AND" ? "添加条件" : "添加另一组", exact: true }).click();
       }
       const warning = dialog.getByRole("alert").last();
-      for (const [label, choice] of [["字段", "Provider"], ["运算符", "not_equal · 不等于"]]) {
+      for (const [label, choice] of [["字段", "会话引擎"], ["比较方式", "不等于"]]) {
         const name = width + "px · " + (kind === "existing" ? "已有条件" : kind + " 草稿") + " · " + label;
         const trigger = dialog.getByRole("button", { name: new RegExp("^" + label + ":") }).last();
         await trigger.evaluate(el => el.scrollIntoView({ block: "center" }));
-        const orButton = dialog.getByRole("button", { name: "＋ OR 条件组", exact: true });
+        const orButton = dialog.getByRole("button", { name: "添加另一组", exact: true });
         const before = await Promise.all([warning.boundingBox(), orButton.boundingBox()]);
         await trigger.click();
         const menu = dialog.getByTestId("rule-select-options");
@@ -54,16 +54,16 @@ async page => {
     const editor = page.getByRole("dialog", { name: "新增规则" });
     const menu = editor.getByTestId("rule-select-options");
     const scroller = editor.getByTestId("rule-editor-scroll");
-    const timing = editor.getByRole("button", { name: /^Hook 时机:/ });
+    const timing = editor.getByRole("button", { name: /^触发时机:/ });
     const enable = editor.getByRole("checkbox", { name: "启用规则" });
     const formLayout = async valueLabel => {
       const box = locator => locator.boundingBox();
       const select = label => editor.getByRole("button", { name: new RegExp("^" + label + ":") }).first();
       const [hook, toggle, id, field, operator, value, remove, scope, action, cancel, confirm] = await Promise.all([
-        timing, enable, editor.getByRole("textbox", { name: "规则 ID" }), select("字段"), select("运算符"),
+        timing, enable, editor.getByRole("textbox", { name: "规则标识" }), select("字段"), select("比较方式"),
         editor.getByRole("textbox", { name: valueLabel, exact: true }), editor.getByRole("button", { name: "删除条件" }),
         editor.getByRole("button", { name: "工作区范围" }), select("执行动作"),
-        editor.getByRole("button", { name: "取消", exact: true }), editor.getByRole("button", { name: "添加规则", exact: true }),
+        editor.getByRole("button", { name: "取消", exact: true }), editor.getByRole("button", { name: "添加到草稿", exact: true }),
       ].map(box));
       if (!(hook.y < toggle.y && toggle.y < id.y && id.y < field.y && field.y < scope.y && scope.y < action.y &&
         action.y < confirm.y && Math.abs(cancel.y - confirm.y) <= 1 && cancel.x < confirm.x)) throw new Error("规则编辑区段或底部按钮顺序不一致");
@@ -71,30 +71,31 @@ async page => {
         (width === 375 ? value.y < field.y + field.height : Math.abs(field.y - value.y) > 3)) throw new Error("条件行没有按可用宽度排列");
       return [toggle.y - hook.y, id.y - toggle.y, field.x, field.width, operator.x, value.width, value.y - field.y, remove.x, confirm.width];
     };
-    const recoveryLayout = await formLayout("目标值");
+    const recoveryLayout = await formLayout("值");
     const beforeTiming = await enable.boundingBox();
     await timing.click();
     await menu.waitFor();
     const [triggerBox, menuBox, afterTiming] = await Promise.all([timing.boundingBox(), menu.boundingBox(), enable.boundingBox()]);
     if (!beforeTiming || !afterTiming || !triggerBox || !menuBox || Math.abs(beforeTiming.y - afterTiming.y) > 1 ||
       Math.abs(triggerBox.y + triggerBox.height - menuBox.y) > 8 || menuBox.height > 281) throw new Error("Hook 菜单应限高并浮在原表单上方");
-    const success = menu.getByRole("button", { name: "agent.turn.after · completed", exact: true });
+    const success = menu.getByRole("button", { name: "轮次成功后", exact: true });
     await success.hover();
-    await menu.getByText(/仅匹配经 \/hook-input 确认/).waitFor({ state: "visible" });
-    await menu.getByRole("button", { name: "agent.archive.after", exact: true }).click();
-    await editor.getByRole("button", { name: "Hook 时机: agent.archive.after" }).waitFor();
+    await menu.getByText(/\/hook-input 发起任务并指定工作区/).waitFor({ state: "visible" });
+    await menu.getByRole("button", { name: "会话归档后", exact: true }).click();
+    await editor.getByRole("button", { name: "触发时机: 会话归档后" }).waitFor();
     await timing.click();
-    await menu.getByRole("button", { name: "agent.open.before · create", exact: true }).click();
+    await menu.getByRole("button", { name: "新会话启动前", exact: true }).click();
     await editor.getByRole("button", { name: "添加匹配条件" }).click();
     const eventLayout = await formLayout("条件值");
-    if (eventLayout.some((n, i) => Math.abs(n - recoveryLayout[i]) > 1)) throw new Error("切换 Hook 后共用控件的间距、宽度或对齐发生改变");
+    // Hook descriptions may wrap to different heights; shared controls keep their geometry.
+    if (eventLayout.some((n, i) => i > 0 && Math.abs(n - recoveryLayout[i]) > 1)) throw new Error("切换 Hook 后共用控件的间距、宽度或对齐发生改变");
     if (await enable.getAttribute("aria-checked") !== "false") throw new Error("新建事件规则应默认停用");
     await enable.click();
     await editor.getByRole("button", { name: "删除条件" }).click();
     await editor.getByRole("button", { name: "添加匹配条件" }).waitFor();
     results.push({ name: width + "px · 启动与失败规则共用布局、独立启用状态和可选条件", status: "passed" });
     await timing.click();
-    await menu.getByRole("button", { name: "agent.turn.after · failed", exact: true }).click();
+    await menu.getByRole("button", { name: "轮次失败后", exact: true }).click();
     results.push({ name: width + "px · Hook 菜单限高、悬停说明和滚动选择", status: "passed" });
     const action = editor.getByRole("button", { name: /^执行动作:/ }).first();
     await action.evaluate(el => el.scrollIntoView({ block: "end" }));
@@ -102,20 +103,20 @@ async page => {
     await menu.waitFor();
     const [source, list] = await Promise.all([action.boundingBox(), menu.boundingBox()]);
     if (!source || !list || Math.abs(source.y - list.y - list.height) > 8) throw new Error("底部菜单应向上展开");
-    await menu.getByRole("button", { name: "系统 · 压缩上下文 /compact", exact: true }).click();
-    if (await editor.getByRole("button", { name: /^命令参数:/ }).count()) throw new Error("规则仍暴露命令参数编辑");
+    await menu.getByRole("button", { name: "内置 · 压缩上下文", exact: true }).click();
+    if (await editor.getByRole("textbox", { name: "命令", exact: true }).count()) throw new Error("规则仍暴露命令参数编辑");
     results.push({ name: width + "px · 底部菜单向上展开并选择预配置命令", status: "passed" });
 
     await editor.getByRole("button", { name: "＋ 添加动作" }).click();
-    await menu.getByRole("button", { name: "系统 · 继续当前任务", exact: true }).click();
+    await menu.getByRole("button", { name: "内置 · 发送接续提示", exact: true }).click();
     const field = editor.getByRole("button", { name: /^字段:/ }).first();
-    const operator = editor.getByRole("button", { name: /^运算符:/ }).first();
+    const operator = editor.getByRole("button", { name: /^比较方式:/ }).first();
     await field.evaluate(el => el.scrollIntoView({ block: "center" }));
     await field.click();
     await operator.click();
-    await menu.getByRole("button", { name: "equal · 等于" }).waitFor();
+    await menu.getByRole("button", { name: "等于", exact: true }).waitFor();
     if (await field.getAttribute("aria-expanded") !== "false" || await menu.count() !== 1) throw new Error("应只展开一个菜单");
-    const target = editor.getByRole("textbox", { name: "目标值" }).first();
+    const target = editor.getByRole("textbox", { name: "值" }).first();
     await target.click();
     if (await menu.count() || !await target.evaluate(el => el === document.activeElement)) throw new Error("点击其他输入框应收起菜单并聚焦");
     await operator.click();

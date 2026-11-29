@@ -8,12 +8,12 @@ async page => {
   const results = [];
   const addRule = async id => {
     await button("新增规则").click();
-    await dialog.getByRole("textbox", { name: "规则 ID" }).fill(id);
-    await dialog.getByRole("textbox", { name: "目标值" }).fill("test");
-    await button("添加规则").click();
+    await dialog.getByRole("textbox", { name: "规则标识" }).fill(id);
+    await dialog.getByRole("textbox", { name: "值" }).fill("test");
+    await button("添加到草稿").click();
   };
   const saveAndRead = async () => {
-    await button("保存更改").click();
+    await button("保存规则").click();
     await button("编辑规则列表").waitFor();
     return page.evaluate(key => JSON.parse(localStorage.getItem(key)).rules, storageKey);
   };
@@ -45,8 +45,8 @@ async page => {
     await addRule("transient-error-prompt");
     if (!await undo.isDisabled()) throw new Error("同名规则仍可重复插入");
     await button("编辑规则 transient-error-prompt").click();
-    await dialog.getByRole("textbox", { name: "规则 ID" }).fill("renamed");
-    await button("确认修改").click();
+    await dialog.getByRole("textbox", { name: "规则标识" }).fill("renamed");
+    await button("更新草稿").click();
     await undo.click();
     const rules = await saveAndRead();
     if (rules[2]?.id !== "transient-error-prompt" || rules[2].enabled || rules[3]?.id !== "renamed") {

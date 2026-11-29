@@ -58,9 +58,9 @@ export const actionSchema = recoveryActionSchemaFor("rule");
 export type RecoveryAction = z.infer<typeof actionSchema>;
 
 export const actionTypes = [
-  { value: "command", label: "command · 执行命令", parameters: ["command"], description: "选择要执行的命令，当前支持 /compact。" },
-  { value: "prompt", label: "prompt · 发送提示", parameters: ["prompt", "substitute?"], description: "填写提示文本，可开启事件字段替换。" },
-  { value: "continue", label: "continue · 继续任务", parameters: ["prompt", "substitute?"], description: "预填续执行提示，可修改文本或开启事件字段替换。" },
+  { value: "command", label: "压缩上下文", parameters: ["command"], description: "发送 /compact，并等待压缩完成。" },
+  { value: "prompt", label: "发送提示", parameters: ["prompt", "substitute?"], description: "向当前会话发送提示，支持固定文本、事件字段或文本模板。" },
+  { value: "continue", label: "发送接续提示", parameters: ["prompt", "substitute?"], description: "预填可修改的接续提示，发送方式与“发送提示”相同。" },
 ] as const;
 export type ActionType = typeof actionTypes[number]["value"];
 

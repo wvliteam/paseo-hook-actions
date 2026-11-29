@@ -1,28 +1,29 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
 import { canAppendAction, canPlaceActions, canonicalType, completionFor } from "../shared/action-bindings";
-import { bindShortcut, shortcutIdFor, shortcutIssue, type ActionTemplate } from "../shared/action-templates";
-import type { HookEvent } from "../shared/event-catalog";
-import { newHookAction, type HookAction, type Target } from "../shared/hook-actions";
+import { bindShortcut, shortcutIdFor, shortcutIssue, templateTimings, type ActionTemplate } from "../shared/action-templates";
+import { eventNames, type HookEvent } from "../shared/event-catalog";
+import { newHookAction, supportsAction, type HookAction, type Target } from "../shared/hook-actions";
 import { newAction, newStepId, stepIdentity } from "../shared/rules";
 import { actionLabels } from "./action-parameters";
 import { stepIssue } from "./hook-draft";
 import { RuleButton, RuleCard } from "./rule-form";
 import { RuleSelect } from "./rule-select";
 import { shortcutSummary } from "./shortcut-summary";
+import { actionChoice } from "./select-copy";
 
 type Timing = HookEvent | "failed";
-type Choice = { value: string; label: string; action: HookAction; template?: ActionTemplate };
+type Choice = { value: string; label: string; description: string; action: HookAction; template?: ActionTemplate };
 
 function systemActions(event: Timing): Choice[] {
   return [
-    { value: "system:compact", label: "系统 · 压缩上下文 /compact", action: newAction("command") },
-    { value: "system:continue", label: "系统 · 继续当前任务", action: event === "failed" ? newAction("continue") : newHookAction("continue") },
-    { value: "system:note", label: "系统 · 写入事件备注", action: newHookAction("note") },
-    { value: "system:instruction", label: "系统 · 添加工作区启动说明", action: newHookAction("instruction") },
-    { value: "system:tool", label: "系统 · 启用会话信息工具", action: newHookAction("tool") },
-    { value: "system:deny", label: "系统 · 拒绝权限请求", action: newHookAction("permission") },
-  ];
+    { value: "system:compact", label: "内置 · 压缩上下文", action: newAction("command") },
+    { value: "system:continue", label: "内置 · 发送接续提示", action: event === "failed" ? newAction("continue") : newHookAction("continue") },
+    { value: "system:note", label: "内置 · 添加时间线备注", action: newHookAction("note") },
+    { value: "system:instruction", label: "内置 · 追加启动说明", action: newHookAction("instruction") },
+    { value: "system:tool", label: "内置 · 添加会话信息工具", action: newHookAction("tool") },
+    { value: "system:deny", label: "内置 · 拒绝工具权限", action: newHookAction("permission") },
+  ].map(choice => ({ ...choice, description: (choice.value === "system:deny" ? "以拒绝应答当前工具权限请求。" : "") + actionChoice(choice.action.type).description }));
 }
 
 // Only the fixed, scalar system defaults can be identified by their exact parameters.
@@ -48,7 +49,7 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
   const issues = stored.map((step, index) => {
     if (step.shortcutId) {
       const entry = library.get(step.shortcutId);
-      if (!entry) return "引用的快捷动作已不可用，请重新选择。";
+      if (!entry) return "引用的已保存动作已不可用，请重新选择。";
       const issue = shortcutIssue(entry, targets);
       if (issue) return issue;
     }
@@ -58,6 +59,8 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
   const choices: Choice[] = [
     ...templates.filter(entry => !shortcutIssue(entry, targets)).map(template => ({
       value: "user:" + shortcutIdFor(template), label: template.name, action: template.action, template,
+      description: "已保存动作 · " + actionChoice(template.action.type).label + "。" + actionChoice(template.action.type).description +
+        " 适用时机：" + templateTimings.filter(timing => supportsAction(timing, template.action)).map(timing => eventNames[timing]).join("、") + "。",
     })),
     ...systems,
   ].filter(choice => !stepIssue(event, choice.action));
@@ -84,7 +87,7 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
       const entry = step.shortcutId && library.get(step.shortcutId);
       const system = !step.shortcutId && systems.find(choice => systemSignature(choice.action) === systemSignature(action));
       const selected = step.shortcutId ? "user:" + step.shortcutId : system ? system.value : "";
-      const display = entry ? entry.name : step.shortcutId ? "快捷动作已不可用" :
+      const display = entry ? entry.name : step.shortcutId ? "已保存动作已不可用" :
         system ? system.label : "当前配置 · " + (actionLabels[canonicalType(action)] ?? action.type);
       const options = replacements(i);
       return <RuleCard theme={theme} key={step.stepId}>
@@ -93,7 +96,7 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>{i + 1}</Text>
           </View>
           <View style={{ flex: 1, minWidth: 150 }}>
-            <RuleSelect label="执行动作" value={selected} displayValue={display} options={options} disabled={disabled || !options.length} theme={theme}
+            <RuleSelect label="执行动作" value={selected} displayValue={display} description={actionChoice(action.type).description} options={options} disabled={disabled || !options.length} theme={theme}
               onSelect={id => {
                 if (id === selected) return;
                 const choice = options.find(item => item.value === id);

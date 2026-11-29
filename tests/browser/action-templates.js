@@ -6,7 +6,7 @@ async page => {
   const libraryKey = "paseo-action-templates-h5-preview-v1";
   const settingsKey = "paseo-recovery-h5-preview-v1";
   const read = key => page.evaluate(k => JSON.parse(localStorage.getItem(k)), key);
-  const table = page.getByRole("table", { name: "快捷动作列表" });
+  const table = page.getByRole("table", { name: "已保存动作列表" });
   const pick = async (root, label, name) => {
     const trigger = button(root, new RegExp("^" + label + "[:：]"));
     await trigger.first().click();
@@ -17,7 +17,7 @@ async page => {
     await edit.waitFor({ state: "hidden" });
   };
   const saveRules = async () => {
-    await button(page, "保存更改").click();
+    await button(page, "保存规则").click();
     await button(page, "编辑规则列表").waitFor();
   };
   const bind = async (rule, name) => {
@@ -26,7 +26,7 @@ async page => {
       await button(rule, "＋ 添加动作").click();
       await button(rule.getByTestId("rule-select-options"), name).click();
     }
-    if (await box(rule, "Prompt 文本").count() || await button(rule, /^完成条件[:：]/).count()) throw new Error("绑定步骤仍提供内置动作参数编辑");
+    if (await box(rule, "提示内容").count() || await button(rule, /^完成条件[:：]/).count()) throw new Error("绑定步骤仍提供内置动作参数编辑");
   };
   const name = "失败后复盘";
   const renamed = "失败复盘（团队）";
@@ -37,18 +37,18 @@ async page => {
     await page.setViewportSize({ width: 1080, height: 900 });
     await button(page, "新建动作").click();
     const create = dialog("新建动作");
-    await button(create, /^内置动作类型:/).click();
+    await button(create, /^动作类型:/).click();
     const kinds = create.getByTestId("rule-select-options");
-    for (const kind of ["command", "prompt", "continue", "note", "notify", "permission", "instruction", "env", "mcp", "tool", "metadata.set"]) {
-      await button(kinds, new RegExp("^" + kind.replace(".", "\\.") + " · ")).waitFor();
+    for (const kind of ["压缩上下文", "发送提示", "发送接续提示", "添加时间线备注", "发送通知", "应答工具权限", "追加启动说明", "设置环境变量", "添加 MCP 服务", "添加会话信息工具", "更新元数据"]) {
+      await button(kinds, kind).waitFor();
     }
-    await button(kinds, "prompt · 发送提示").click();
+    await button(kinds, "发送提示").click();
     await box(create, "动作名称").fill("未填写参数");
-    await box(create, "Prompt 文本").fill("");
+    await box(create, "提示内容").fill("");
     if (await button(create, "保存动作").isEnabled()) await button(create, "保存动作").click();
     if (!await create.isVisible() || (await read(libraryKey)).templates.some(t => t.name === "未填写参数")) throw new Error("缺参数的动作被保存");
     await box(create, "动作名称").fill(name);
-    await box(create, "Prompt 文本").fill("核查当前失败原因");
+    await box(create, "提示内容").fill("核查当前失败原因");
     await saveAction(create);
     await page.reload();
     const initial = (await read(libraryKey)).templates.find(t => t.name === name);
@@ -63,17 +63,17 @@ async page => {
     }
     await button(page, "新增规则").click();
     const add = dialog("新增规则");
-    await box(add, "规则 ID").fill(id);
-    await box(add, "目标值").fill("network");
+    await box(add, "规则标识").fill(id);
+    await box(add, "值").fill("network");
     await bind(add, name);
-    await button(add, "添加规则").click();
+    await button(add, "添加到草稿").click();
     await add.waitFor({ state: "hidden" });
     await saveRules();
     const binding = (await read(settingsKey)).rules.find(r => r.id === id)?.actions[0];
     if (!binding?.stepId || binding.shortcutId !== initial.id) throw new Error("规则未持久化动作引用");
     await button(row, "编辑动作 " + name).click();
     const edit = dialog("编辑动作");
-    await pick(edit, "内置动作类型", /^instruction · /);
+    await pick(edit, "动作类型", "追加启动说明");
     await box(edit, "启动说明").fill("仅用于启动");
     await button(edit, "保存动作").click();
     await edit.getByRole("alert").waitFor();
@@ -82,7 +82,7 @@ async page => {
     await button(edit, "取消").click();
     await button(row, "编辑动作 " + name).click();
     await box(edit, "动作名称").fill(renamed);
-    await box(edit, "Prompt 文本").fill("核查网络后重试");
+    await box(edit, "提示内容").fill("核查网络后重试");
     await saveAction(edit);
     await page.reload();
     const updated = (await read(libraryKey)).templates.find(t => t.name === renamed);
@@ -92,7 +92,7 @@ async page => {
     const reopen = dialog("编辑规则");
     await button(reopen, "执行动作: " + renamed).waitFor();
     await reopen.getByText(/核查网络后重试/).first().waitFor();
-    if (await box(reopen, "Prompt 文本").count()) throw new Error("规则仍能覆盖固定动作的 Prompt");
+    if (await box(reopen, "提示内容").count()) throw new Error("规则仍能覆盖固定动作的 Prompt");
     await button(reopen, "取消").click();
     await button(page, "取消").click();
     await button(page, "删除动作 " + renamed).click();
@@ -121,7 +121,7 @@ async page => {
     const targetDialog = dialog("通知目标和 MCP 服务");
     await button(targetDialog, "登记目标").click();
     await box(targetDialog, "目标标识").fill("team");
-    await box(targetDialog, "HTTP 地址").fill("https://example.test/team");
+    await box(targetDialog, "服务地址（HTTP/HTTPS）").fill("https://example.test/team");
     await button(targetDialog, "保存目标").click();
     await targetDialog.waitFor({ state: "hidden" });
     if (!(await read(settingsKey)).targets.some(t => t.id === "team" && t.kind === "webhook")) throw new Error("首个通知目标未保存");
