@@ -2,6 +2,8 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
+import { useSelectTooltip } from "./select-tooltip";
+import type { PointerCoordinates } from "./web";
 
 type Theme = PluginSurfaceProps["theme"];
 export type SelectOption<Value extends string = string> = { value: Value; label: string; subtitle?: string; description?: string };
@@ -13,6 +15,7 @@ const MenuContext = createContext<{
   active: View | undefined;
   toggle(menu: OpenSelect): void;
   close(anchor?: View): void;
+  tooltip: ReturnType<typeof useSelectTooltip>;
 } | null>(null);
 
 function useMenu() {
@@ -30,10 +33,15 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
 }) {
   const menu = useMenu();
   const anchor = useRef<View>(null);
+  const helpAnchor = useRef<View>(null);
   const open = !!anchor.current && menu.active === anchor.current;
   const selected = options.find(option => option.value === value);
   const help = selected?.description ?? description;
-  const [helpOpen, setHelpOpen] = useState(false);
+  const helpOpen = !!helpAnchor.current && menu.tooltip.owner === helpAnchor.current;
+  const showHelp = (source: "hover" | "focus" | "press") => {
+    if (help && helpAnchor.current) menu.tooltip.show(helpAnchor.current, help, "rule-select-help", undefined, source);
+  };
+  const hideHelp = (source: "hover" | "focus") => { if (helpAnchor.current) menu.tooltip.hide(helpAnchor.current, source); };
   const colors = theme.colors;
   const onChoose = useRef(onSelect);
   useLayoutEffect(() => { onChoose.current = onSelect; }, [onSelect]);
@@ -48,7 +56,7 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
     accessibilityLabel={buttonText ?? (label + ": " + (selected?.label ?? displayValue ?? value))} accessibilityHint={help}
     accessibilityState={{ disabled, expanded: open }} aria-expanded={open} disabled={disabled}
     onPress={() => {
-      setHelpOpen(false);
+      menu.tooltip.dismiss();
       if (anchor.current) menu.toggle({ anchor: anchor.current, options, value, choose: id => {
         const option = options.find(item => item.value === id);
         if (option) onChoose.current(option.value);
@@ -83,42 +91,45 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
       {!buttonText && showSelectedSubtitle && selected?.subtitle && <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>{selected.subtitle}</Text>}
     </View>
     </Pressable>
-    {help && <Pressable accessibilityRole="button" accessibilityLabel={label + "说明"} hitSlop={4}
-      accessibilityHint={helpOpen ? "收起当前选项的完整说明" : "查看当前选项的完整说明"}
+    {help && <Pressable ref={helpAnchor} collapsable={false} accessibilityRole="button" accessibilityLabel={label + "说明"} hitSlop={4}
+      accessibilityHint="查看当前选项的完整说明"
       accessibilityState={{ expanded: helpOpen }} aria-expanded={helpOpen}
-      onPress={() => { menu.close(); setHelpOpen(current => !current); }}
+      onHoverIn={() => showHelp("hover")} onHoverOut={() => hideHelp("hover")}
+      onFocus={() => showHelp("focus")} onBlur={() => hideHelp("focus")} onPress={() => showHelp("press")}
       style={({ pressed }) => ({ position: "absolute", right: 2, top: 2, ...(buttonText ? { bottom: 2, width: 38, minHeight: 40 } : { width: 28, height: 22 }),
         alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: pressed || helpOpen ? colors.surface2 : undefined })}>
       <Icon name="Info" size={buttonText ? 15 : 12} color={helpOpen ? colors.accent : colors.foregroundMuted} />
     </Pressable>}
     </View>
-    {helpOpen && help && <Text testID="rule-select-help" selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{help}</Text>}
   </View>;
 }
 
 function SelectOptions({ menu, placement, theme, close }: { menu: OpenSelect; placement: MenuPlacement; theme: Theme; close(): void }) {
   const colors = theme.colors;
+  const { tooltip } = useMenu();
+  const rows = useRef(new Map<string, View>());
   const [hovered, setHovered] = useState<string>();
   const [focused, setFocused] = useState<string>();
-  // Keep the last inspected help available when the pointer moves into its scroll area.
-  const [hintValue, setHintValue] = useState(menu.value);
-  const hintOption = menu.options.find(option => option.value === hintValue) ?? menu.options[0];
-  const hint = hintOption?.description;
-  // Reserve a full option row even in a short viewport. Long help remains scrollable.
-  // Size against all options, so moving between descriptions never shifts a click target.
-  const helpLines = Math.max(1, ...menu.options.map(option => Math.ceil(
-    (option.label.length + (option.description?.length ?? 0) + 1) * 12 / Math.max(1, placement.width - 24))));
-  const hintHeight = Math.max(20, Math.min(16 + helpLines * 16, 112, placement.maxHeight - optionHeight - 2, placement.maxHeight * 0.42));
+  const inspect = (option: SelectOption, point?: PointerCoordinates) => {
+    const row = rows.current.get(option.value);
+    if (row && option.description) tooltip.show(row, option.label + "：" + option.description, "rule-select-hint", point, point ? "hover" : "focus");
+    else tooltip.dismiss();
+  };
+  const leave = (value: string, source: "hover" | "focus") => { const row = rows.current.get(value); if (row) tooltip.hide(row, source); };
   return <View testID="rule-select-options" style={{
     position: "absolute", ...placement, zIndex: 1, elevation: 6,
     borderWidth: 1, borderColor: colors.border, borderRadius: 8, overflow: "hidden", backgroundColor: colors.surface0,
     boxShadow: "0 1px 3px rgba(0, 0, 0, 0.12), 0 4px 12px rgba(0, 0, 0, 0.14)",
   }}>
-    <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled bounces={false} style={{ minHeight: 0 }}>
-      {menu.options.map(option => <Pressable key={option.value} accessibilityRole="button" accessibilityLabel={option.label}
+    <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled bounces={false} style={{ minHeight: 0 }} onScrollBeginDrag={tooltip.dismiss}>
+      {menu.options.map(option => <Pressable key={option.value} ref={node => { if (node) rows.current.set(option.value, node); else rows.current.delete(option.value); }}
+        collapsable={false} accessibilityRole="button" accessibilityLabel={option.label}
         accessibilityHint={option.description} accessibilityState={{ selected: option.value === menu.value }}
-        onHoverIn={() => { setHovered(option.value); setFocused(undefined); setHintValue(option.value); }} onHoverOut={() => setHovered(undefined)}
-        onFocus={() => { setFocused(option.value); setHovered(undefined); setHintValue(option.value); }} onBlur={() => setFocused(undefined)}
+        onHoverIn={event => { setHovered(option.value); inspect(option, event.nativeEvent); }}
+        onHoverOut={() => { setHovered(undefined); leave(option.value, "hover"); }}
+        onPointerMove={event => { const row = rows.current.get(option.value); if (row) tooltip.move(row, event.nativeEvent); }}
+        onFocus={() => { setFocused(option.value); inspect(option); }}
+        onBlur={() => { setFocused(undefined); leave(option.value, "focus"); }}
         onPress={() => { close(); menu.choose(option.value); }}
         style={({ pressed }) => ({ minHeight: optionHeight, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 12,
           backgroundColor: pressed || hovered === option.value || focused === option.value || option.value === menu.value ? colors.surface1 : colors.surface0 })}>
@@ -129,21 +140,21 @@ function SelectOptions({ menu, placement, theme, close }: { menu: OpenSelect; pl
         {option.value === menu.value && <Text style={{ color: colors.accent }}>✓</Text>}
       </Pressable>)}
     </ScrollView>
-    {hint && <ScrollView key={hintOption.value} testID="rule-select-hint" keyboardShouldPersistTaps="handled" nestedScrollEnabled bounces={false}
-      style={{ height: hintHeight, flexGrow: 0, flexShrink: 0, borderTopWidth: 1, borderColor: colors.border }}
-      contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 8 }}>
-      <Text accessibilityLiveRegion="polite" selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{hintOption.label + "：" + hint}</Text>
-    </ScrollView>}
   </View>;
 }
 
 export function RuleEditorScroll({ theme, compact = false, children }: { theme: Theme; compact?: boolean; children: ReactNode }) {
   const viewport = useRef<View>(null);
+  const tooltip = useSelectTooltip(viewport, theme);
   const measureMenu = useRef<(() => void) | null>(null);
   const [openSelect, setOpenSelect] = useState<OpenSelect | null>(null);
   const [placement, setPlacement] = useState<MenuPlacement | null>(null);
-  const close = useCallback((anchor?: View) => setOpenSelect(current => !anchor || current?.anchor === anchor ? null : current), []);
+  const close = useCallback((anchor?: View) => {
+    tooltip.dismiss();
+    setOpenSelect(current => !anchor || current?.anchor === anchor ? null : current);
+  }, [tooltip.dismiss]);
   const toggle = (menu: OpenSelect) => {
+    tooltip.dismiss();
     setPlacement(null);
     setOpenSelect(current => current?.anchor === menu.anchor ? null : menu);
   };
@@ -183,16 +194,17 @@ export function RuleEditorScroll({ theme, compact = false, children }: { theme: 
     return () => { ++revision; measureMenu.current = null; };
   }, [openSelect]);
 
-  const updateMenuPosition = () => measureMenu.current?.();
-  return <MenuContext.Provider value={{ active: openSelect?.anchor, toggle, close }}>
+  const updateMenuPosition = () => { tooltip.dismiss(); measureMenu.current?.(); };
+  return <MenuContext.Provider value={{ active: openSelect?.anchor, toggle, close, tooltip }}>
     <View ref={viewport} collapsable={false} onLayout={updateMenuPosition} style={{ flex: 1, minHeight: 0, position: "relative" }}>
       <ScrollView testID="rule-editor-scroll" style={{ flex: 1 }} contentContainerStyle={{ padding: compact ? 16 : 24 }}
-        keyboardShouldPersistTaps="handled" scrollEventThrottle={16} onContentSizeChange={updateMenuPosition} onScroll={openSelect ? updateMenuPosition : undefined}>
+        keyboardShouldPersistTaps="handled" scrollEventThrottle={16} onContentSizeChange={updateMenuPosition} onScroll={updateMenuPosition}>
         <View style={{ gap: 16 }} onStartShouldSetResponder={() => !!openSelect} onResponderRelease={() => close()}>
           {children}
         </View>
       </ScrollView>
       {openSelect && placement && <SelectOptions menu={openSelect} placement={placement} theme={theme} close={close} />}
+      {tooltip.overlay}
     </View>
   </MenuContext.Provider>;
 }

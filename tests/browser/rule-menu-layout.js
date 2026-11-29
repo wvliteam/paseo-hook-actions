@@ -80,7 +80,7 @@ async page => {
       Math.abs(triggerBox.y + triggerBox.height - menuBox.y) > 8 || menuBox.height > 281) throw new Error("Hook 菜单应限高并浮在原表单上方");
     const success = menu.getByRole("button", { name: "轮次成功后", exact: true });
     await success.hover();
-    await menu.getByText(/\/hook-input 发起任务并指定工作区/).waitFor({ state: "visible" });
+    await editor.getByTestId("rule-select-hint").getByText(/\/hook-input 发起任务并指定工作区/).waitFor({ state: "visible" });
     await menu.getByRole("button", { name: "会话归档后", exact: true }).click();
     await editor.getByRole("button", { name: "触发时机: 会话归档后" }).waitFor();
     await timing.click();

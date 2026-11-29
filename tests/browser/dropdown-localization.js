@@ -16,6 +16,7 @@ async page => {
   const passed = name => results.push({ name, status: "passed" });
   let touch;
   try {
+    await page.goto(preview);
     await button(page, "重置演示").click();
     await page.evaluate(([key, libraryKey]) => {
       const config = JSON.parse(localStorage.getItem(key));
@@ -36,18 +37,42 @@ async page => {
     assert(await menu.getByRole("button").count() === 17, "触发时机数量改变");
     const rows = await menu.getByRole("button").allTextContents();
     assert(rows.every(text => !/agent\.|slowTurn|contextHigh/.test(text)), "技术路径仍占据菜单主行");
+    assert(await create.getByTestId("rule-select-hint").count() === 0, "菜单尚未悬停就出现说明");
     const before = await menu.boundingBox();
-    await button(menu, "轮次成功后").hover();
-    await menu.getByTestId("rule-select-hint").getByText(/agent.turn.after/).waitFor();
+    await button(menu, "轮次成功后").hover({ position: { x: 36, y: 18 } });
+    await create.getByTestId("rule-select-hint").getByText(/agent.turn.after/).waitFor();
+    const firstHint = await create.getByTestId("rule-select-hint").boundingBox();
+    await button(menu, "轮次成功后").hover({ position: { x: 86, y: 18 } });
+    await page.waitForFunction(x => {
+      const hint = document.querySelector('[data-testid="rule-select-hint"]');
+      return hint && Math.abs(hint.getBoundingClientRect().x - x - 50) < 2;
+    }, firstHint.x);
+    assert(await menu.getByTestId("rule-select-hint").count() === 0, "说明仍在菜单内部占用空间");
     // Keyboard focus must take over help even while the pointer rests on another row.
     await button(menu, "新会话启动前").focus();
-    await menu.getByTestId("rule-select-hint").getByText(/agent.open.before/).waitFor();
+    await create.getByTestId("rule-select-hint").getByText(/agent.open.before/).waitFor();
     const after = await menu.boundingBox();
     assert(Math.abs(before.height - after.height) <= 1, "不同说明长度改变了菜单高度");
     await page.screenshot({ path: "/tmp/opencode/localization-wide.png" });
     await button(menu, "新会话启动前").press("Enter");
     await button(create, "触发时机: 新会话启动前").waitFor();
-    passed("Hook 中文主行、悬停与键盘说明、稳定菜单高度");
+    await create.getByTestId("rule-select-hint").waitFor({ state: "hidden" });
+    passed("Hook 中文主行、跟随鼠标的独立悬浮说明、键盘说明和稳定菜单高度");
+    const info = button(create, "触发时机说明");
+    const infoBefore = await info.boundingBox();
+    await info.hover();
+    const help = create.getByTestId("rule-select-help");
+    await help.getByText(/agent.open.before/).waitFor();
+    const infoAfter = await info.boundingBox();
+    const helpBox = await help.boundingBox();
+    assert(Math.abs(infoBefore.y - infoAfter.y) < 1 && Math.abs(helpBox.y - (infoAfter.y + infoAfter.height)) < 20, "图标说明未贴近图标或移动了表单");
+    await page.keyboard.press("Escape");
+    await help.waitFor({ state: "hidden" });
+    await info.focus();
+    await help.waitFor();
+    await button(create, "触发时机: 新会话启动前").focus();
+    await help.waitFor({ state: "hidden" });
+    passed("信息图标悬停与聚焦显示旁侧说明，Escape 和移焦关闭");
     await button(create, "取消").click();
 
     await button(page, "新建动作").click();
@@ -57,7 +82,7 @@ async page => {
     await types.waitFor();
     assert(await types.getByRole("button").count() === 11, "动作类型数量改变");
     await button(types, "添加会话信息工具").hover();
-    await types.getByTestId("rule-select-hint").getByText(/固定的会话信息工具/).waitFor();
+    await action.getByTestId("rule-select-hint").getByText(/固定的会话信息工具/).waitFor();
     await button(types, "发送通知").click();
     await button(action, /^通知目标:/).click();
     await button(action.getByTestId("rule-select-options"), "Team-Webhook_EN").hover();
@@ -74,9 +99,9 @@ async page => {
     await button(editor, /^条件值:/).first().click();
     const values = editor.getByTestId("rule-select-options");
     await button(values, "计划确认").hover();
-    await values.getByTestId("rule-select-hint").getByText(/原始值：plan/).waitFor();
+    await editor.getByTestId("rule-select-hint").getByText(/原始值：plan/).waitFor();
     await button(values, "其他请求").focus();
-    await values.getByTestId("rule-select-hint").getByText(/原始值：other/).waitFor();
+    await editor.getByTestId("rule-select-hint").getByText(/原始值：other/).waitFor();
     await button(values, "提问").click();
     await pick(editor, "比较方式", "是其中之一");
     await editor.getByRole("checkbox", { name: "工具权限", exact: true }).click();
@@ -145,47 +170,64 @@ async page => {
 
     await page.reload();
     await page.setViewportSize({ width: 375, height: 340 });
+    await button(page, "切换配色").click();
     await button(page, "新增规则").click();
     await button(create, /^触发时机:/).click();
     await menu.waitFor();
     await page.screenshot({ path: "/tmp/opencode/localization-short.png" });
     const small = await menu.boundingBox();
-    const hint = menu.getByTestId("rule-select-hint");
-    const hintBox = await hint.boundingBox();
-    assert(small.height < 132 && hintBox.height >= 20, "短视口未覆盖低于 132px 的说明区");
+    const hint = create.getByTestId("rule-select-hint");
+    assert(await hint.count() === 0, "短视口仍显示固定说明区");
     const option = await button(menu, "轮次失败后").boundingBox();
-    assert(option.height >= 44 && option.y + option.height <= hintBox.y + 1, "说明区挤掉了首个选项");
+    assert(option.height >= 44 && option.y + option.height <= small.y + small.height + 1, "短视口首个选项被挤掉");
     await button(menu, "轮次成功后").hover();
     await hint.getByText(/^轮次成功后：/).waitFor();
     const successHint = await hint.innerText();
-    const helpSize = await hint.evaluate(el => ({ viewport: el.clientHeight, content: el.scrollHeight }));
-    assert(helpSize.content > helpSize.viewport, "短视口未产生需要滚动的长说明");
+    const hintBox = await hint.boundingBox();
+    assert(hintBox.x >= 0 && hintBox.y >= 0 && hintBox.x + hintBox.width <= 375 && hintBox.y + hintBox.height <= 340, "悬浮说明超出短视口");
+    const shortSuccess = button(menu, "轮次成功后");
+    const successBox = await shortSuccess.boundingBox();
+    // The pointer stays on the hovered row: no Escape or detour before clicking.
+    await page.mouse.click(successBox.x + successBox.width / 2, successBox.y + successBox.height / 2);
+    await menu.waitFor({ state: "hidden" });
+    await button(create, "触发时机: 轮次成功后").waitFor();
+    passed("短视口悬停后原地点击直接选中，未移开鼠标或先按 Escape");
+    await button(create, /^触发时机:/).click();
+    await shortSuccess.focus();
+    await hint.getByText(/^轮次成功后：/).waitFor();
+    const helpScroll = hint.locator(':scope > div').first();
+    const helpSize = await helpScroll.evaluate(el => ({ viewport: el.clientHeight, content: el.scrollHeight }));
     await hint.hover();
     assert(await hint.innerText() === successHint, "移入说明区后切回已选项");
-    await page.mouse.wheel(0, 120);
-    await page.waitForFunction(() => {
-      const el = document.querySelector('[data-testid="rule-select-hint"]');
-      return el && el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 1;
-    });
+    if (helpSize.content > helpSize.viewport) {
+      await page.mouse.wheel(0, 120);
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[data-testid="rule-select-hint"] > div');
+        return el && el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 1;
+      });
+    }
     assert(await hint.innerText() === successHint, "滚轮阅读时说明项发生变化");
     await page.screenshot({ path: "/tmp/opencode/review-fix-hint-scrolled.png" });
-    passed("短视口移入说明区并滚轮到底仍保留未选中项的完整说明");
+    passed("深色短视口悬浮说明自动避让边界，移入后保持完整内容");
 
-    await button(menu, "轮次失败后").hover();
+    await button(menu, "轮次失败后").focus();
     await hint.getByText(/^轮次失败后：/).waitFor();
-    assert(await hint.evaluate(el => el.scrollTop) === 0, "切换说明后未从顶部开始");
+    assert(await hint.locator(':scope > div').evaluate(el => el.scrollTop) === 0, "切换说明后未从顶部开始");
     await button(menu, "轮次成功后").focus();
     await hint.getByText(/^轮次成功后：/).waitFor();
     await hint.hover();
     assert(await hint.innerText() === successHint, "焦点说明移入阅读区后未保持");
     const stable = await menu.boundingBox();
     assert(Math.abs(small.height - stable.height) <= 1, "切换或滚动说明改变了菜单高度");
-    await button(create, "触发时机: 轮次失败后").waitFor();
+    await button(create, "触发时机: 轮次成功后").waitFor();
     passed("切换说明回到顶部，焦点可接管说明且菜单和已选值保持稳定");
-    await button(menu, "轮次失败后").click();
+    await shortSuccess.press("Enter");
     await menu.waitFor({ state: "hidden" });
-    passed("低于 132px 的菜单仍有说明和可点击选项");
+    await hint.waitFor({ state: "hidden" });
+    passed("短菜单键盘选择后同步关闭悬浮说明");
     return results;
+  } catch (error) {
+    throw new Error("已完成检查：" + results.map(result => result.name).join("；") + "\n" + String(error));
   } finally {
     if (touch) await touch.close();
     await page.evaluate(({ keys, original }) => keys.forEach((key, index) => original[index] === null ? localStorage.removeItem(key) : localStorage.setItem(key, original[index])), { keys: [key, libraryKey], original });
