@@ -1,0 +1,349 @@
+# Hooks、Actions 与可配置参数参考
+
+核对日期：2026-11-28。本文依据当前工作区的设置界面、配置校验和执行代码，只整理能在配置界面直接选择、填写或引用，并可进入执行流程的能力。共 **17 个 Hook 时机、11 种 Action 类型**；failed 单独保存为失败规则，其余 16 个时机保存为事件规则。
+
+## 1. 配置入口与组织方式
+
+入口：Settings → Plugins → Paseo Hook Actions。
+
+| 配置区域 | 可操作内容 | 生效方式 |
+| --- | --- | --- |
+| 插件设置 | 启用自动规则 | 总开关控制自动规则 |
+| 自定义规则管理 | 新增、编辑、启停、删除、排序；选择 Hook、条件、工作区、步骤 | 确认弹窗后还需保存规则草稿 |
+| 动作管理 | 命名动作、选择内置类型、配置完整参数、编辑或删除 | 保存动作；引用规则使用最新参数 |
+| 管理通知目标和 MCP 服务 | 登记目标标识、种类及连接参数 | 保存相关设置后供动作引用 |
+| 事件规则 | 编辑事件规则及成功后提示次数上限 | 返回规则草稿后保存 |
+| 规则试跑 | 模拟事件字段，预览匹配及参数解析 | 仅预览，不发送动作 |
+
+规则步骤可选已保存的快捷动作或适用的系统预设。系统预设包括压缩上下文、继续任务、事件备注、启动说明、会话信息工具和拒绝权限请求。自定义参数在“动作管理”中修改；菜单按 Hook、参数引用字段、目标有效性和步骤位置筛选动作。
+
+快捷动作名称去除首尾空白后为 1–128 字符，不能重名。规则通过稳定标识引用动作，改名不破坏引用，修改参数影响所有引用规则；仍被规则或共享链引用时不能直接删除。命名动作不能嵌套引用另一个命名动作。
+
+## 2. Hook 时机与动作兼容表
+
+“额外字段”不含第 4 节通用会话字段。
+
+| 时机 ID | 界面 Hook / 来源 | 触发含义 | 可配置动作 | 额外字段 |
+| --- | --- | --- | --- | --- |
+| failed | agent.turn.after · failed | 实时轮次因错误结束 | command、prompt、continue、note、notify、metadata.set | 失败字段 |
+| completed | agent.turn.after · completed | 实时轮次成功结束 | note、notify、metadata.set、prompt、continue、command | turn.id、outcome.kind |
+| canceled | agent.turn.after · canceled | 实时轮次取消 | note、notify、metadata.set | turn.id、outcome.kind、cancel.reason |
+| started | agent.turn.before | 实时轮次开始 | note、notify、metadata.set | turn.id |
+| create | agent.open.before · create | 新建会话交互式启动前 | instruction、env、tool、mcp | 无 |
+| resume | agent.open.before · resume | 已有会话交互式恢复前 | instruction、env、tool、mcp | 无 |
+| refresh | agent.open.before · refresh | 已有会话交互式刷新前 | instruction、env、tool、mcp | 无 |
+| permission | agent.permission.before | 权限请求或提问进入待处理状态 | note、notify、metadata.set、permission | 请求字段 |
+| resolved | agent.permission.after | 请求已处理 | note、notify、metadata.set | 请求字段、处理结果字段 |
+| closed | agent.close.after | 运行实例关闭，会话记录保留 | note、notify | 无 |
+| archived | agent.archive.after | 归档状态已保存 | note、notify | archive.time |
+| tripped | 插件派生 | 自动恢复熔断，停止后续恢复 | note、notify | 恢复状态字段 |
+| uncertain | 插件派生 | 自动恢复结果无法确认 | note、notify | 恢复状态字段 |
+| slowTurn | 插件派生 | 达到等待阈值且原轮次仍在运行 | note、notify | turn.id、wait.minutes |
+| slowRequest | 插件派生 | 达到等待阈值且原请求仍待处理 | note、notify | 请求字段、wait.minutes |
+| toolFailed | 插件派生 | 时间线出现工具调用失败 | note、notify | 工具失败字段 |
+| contextHigh | 插件派生 | 上报的上下文占比达到阈值 | note、notify、command | context.percent |
+
+### 2.1 使用前提
+
+- 自动规则执行入口会跳过后台 agent。条件选择器虽提供 agent.background，不能据此让后台自动规则执行。
+- create/resume/refresh 只修改本次交互式启动请求；导入和非交互式打开跳过。启动规则必须选择至少一个工作区。
+- completed 的备注、通知、元数据更新可由普通输入触发，要求稳定的轮次标识；模型动作（command、prompt、continue）还需要通过 /hook-input 任务内容 确认用户输入来源，并指定至少一个工作区。插件自动轮次不会递归触发成功链。
+- permission 中只要含应答动作，整条规则隐含要求 request.kind equal tool；其他请求可继续匹配后面的反馈规则。
+- slowTurn/slowRequest 每个 OR 条件组都必须含 wait.minutes gte 正数，默认 5 分钟；contextHigh 每组必须含 context.percent gte 正数，默认 80，最大 100。
+- 超时升级可配置多条规则，如 5 分钟、10 分钟分别提醒；同一轮次/请求的每条规则最多触发一次，记录跨重载保留。权限等待期间延后轮次超时提醒，解除后仍按包含权限等待的墙上时间计算。
+- contextHigh 依赖 provider 上报用量，持续命中同一规则不重复触发；不再命中后重新进入可再次触发。
+- toolFailed 依赖 provider 时间线。tool.failures 按同一轮次、同一工具累计连续失败；工具成功、轮次切换或订阅资料重置会清除相应计数。
+
+## 3. 规则参数与条件
+
+| 界面配置 | 数据含义 | 约束或行为 |
+| --- | --- | --- |
+| 规则 ID | id | 1–64 字符；首字符为字母或数字，其余可含字母、数字、点、下划线、连字符；跨失败/事件规则也不能重复 |
+| 启用规则 | enabled | 新建事件规则默认停用，新建失败规则默认启用；还受插件总开关控制 |
+| Hook 时机 | event；失败规则单独保存 | 决定可选字段、操作符和动作 |
+| 工作区范围 | workspaceIds | 不限定表示全部；使用稳定 ID；启动规则和成功事件模型动作必须限定 |
+| Provider 条件 | 条件中的 provider | 新配置可通过条件限制；事件规则还保留 Provider 范围，非通配范围会显示逗号分隔编辑框；范围 * 表示全部 |
+| 条件组 | failed 为 conditions，其他为 tests | 组内 AND、组间 OR；失败规则 1–256 组，事件规则最多 32 组，每组 1–16 条；普通事件可不设条件 |
+| 执行步骤 | actions | 每条规则 1–8 步，按顺序执行；快捷动作参数到动作管理修改 |
+| 匹配优先级 | 列表顺序 | 数字越小越优先；普通事件取首条匹配规则，超时升级继续检查尚未触发的到期规则 |
+
+失败规则和事件规则各最多 20 条。条件只读取登记字段及自定义元数据选择器，不开放任意事件对象路径。
+
+### 3.1 操作符
+
+| 字段类型 | 比较操作 | 存在性 / null 操作 |
+| --- | --- | --- |
+| 普通字符串 | equal、not_equal、contains、wildcard、regex | exists、not_exists；允许 null 的字段另有 is_null、not_null |
+| 枚举 | equal、not_equal、in | 同上 |
+| 数字 | gte、lte、gt、lt、equal、not_equal | exists、not_exists |
+| 布尔 | equal、not_equal | exists、not_exists |
+| JSON | 无内容比较 | exists、not_exists、is_null、not_null |
+
+失败规则的 provider、error.code、error.message 特别保留五种字符串比较，不提供存在性操作。
+
+equal/not_equal 区分大小写；contains 忽略大小写；wildcard 仅把 * 解释为任意文本并匹配整个字符串；regex 使用 JavaScript 正则，保存时检查语法。失败错误码匹配还考虑结构化 code、JSON 包装和错误文本中的完整 token；缺失错误码不会命中 not_equal。
+
+普通比较遇到缺失、不可用、无效字段均不命中。not_exists 只匹配确认缺失；原权限请求未关联、类型错误或超限不等于不存在。exists 包含已提供的空字符串、0、false 和字段允许的 null。
+
+数字必须有限；除自定义数字元数据及 tool.exitCode 外，不接受负数；context.percent 条件值不超过 100。条件字符串最多 256 字符，in 接受 1–64 个有效枚举值。
+
+## 4. 可读取字段
+
+下列字段可用于条件，也可用于类型兼容的动作参数；agent.background 明确禁止参数绑定。实际有无值取决于事件和 provider 上报。
+
+### 4.1 通用会话字段
+
+| 字段 | 类型 | 范围与说明 |
+| --- | --- | --- |
+| provider | string | 所有时机，provider ID |
+| workspace.id | string / null | 所有时机，工作区 ID |
+| agent.title | string / null | 所有时机，会话标题 |
+| agent.id | string | 所有时机，当前 Agent ID |
+| agent.cwd | string | 所有时机，工作目录 |
+| agent.parentAgentId | string / null | failed、completed、started、canceled、permission、resolved、closed、archived；其他时机未登记 |
+| agent.background | boolean | 所有时机可作条件，不能绑定参数；后台执行仍会跳过 |
+| metadata.customStatus | string，可缺失 | 所有时机；读取 paseo-turn-limit-recovery.custom.status |
+
+### 4.2 轮次、错误及派生状态
+
+| 字段 | 类型 | 时机 / 含义 |
+| --- | --- | --- |
+| turn.id | string / null | failed、completed、started、canceled、slowTurn、toolFailed |
+| outcome.kind | enum | failed、completed、canceled；值为 failed/completed/canceled |
+| error.code | string，可缺失 | failed；归一化错误码 |
+| outcome.error.code | string，可缺失 | failed；原始结构化错误码 |
+| error.message | string | failed；错误文本 |
+| cancel.reason | string | canceled；取消原因 |
+| incident.id | string | tripped、uncertain；恢复故障标识 |
+| rule.id | string | tripped、uncertain；原恢复规则 ID |
+| recovery.reason | string | tripped、uncertain；停止或待确认原因 |
+| wait.minutes | number | slowTurn、slowRequest；已等待分钟数 |
+| context.percent | number | contextHigh；已用上下文 token / 最大 token × 100 |
+| archive.time | string | archived；归档时间 |
+
+### 4.3 请求字段
+
+适用于 permission、resolved、slowRequest。resolved 除请求 ID 外的请求资料依赖关联原请求，没有资料时不可用。
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| request.kind | enum | tool、plan、question、mode、other |
+| request.id | string | 当前请求 ID；权限动作自动绑定，不能另填目标请求 |
+| request.provider | string | 请求 provider |
+| request.name | string | 请求名称 |
+| request.title | string，可缺失 | 请求标题 |
+| request.description | string，可缺失 | 请求描述 |
+| tool.name | string | 请求为 tool 时的工具名 |
+| request.hasOptions | boolean | 是否提供选项 |
+| request.firstActionId | string，可缺失 | 第一个选项 ID |
+| request.firstActionLabel | string，可缺失 | 第一个选项文本 |
+| request.firstActionBehavior | enum，可缺失 | 第一个选项行为 allow/deny |
+| request.command | string，可缺失 | 规范化命令，兼容输入 command/cmd |
+| request.cwd | string，可缺失 | 工作目录，兼容 cwd/workdir |
+| request.path | string，可缺失 | 文件路径，兼容 file_path/filePath/path |
+| request.url | string，可缺失 | 可解析的 HTTP(S) URL |
+| request.domain | string，可缺失 | 请求域名 |
+| request.optionCount | number，可缺失 | 选项数量 |
+| request.optionIds | string，可缺失 | 选项 ID 数组的 JSON 文本 |
+| request.optionLabels | string，可缺失 | 选项文本数组的 JSON 文本 |
+| request.optionBehaviors | string，可缺失 | 选项行为数组的 JSON 文本 |
+
+详情优先读取规范化 detail，仅在高优先级字段确实缺失时回退；无效值不回退、不截断。单个请求文本及 JSON 选项摘要最多 65536 字符，最多 256 个选项。无效或超限请求字段会阻止自动权限应答。
+
+### 4.4 处理结果字段
+
+仅用于 resolved。
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| resolution | enum | 最终行为 allow/deny |
+| resolution.selectedActionId | string，可缺失 | 已选选项 ID |
+| resolution.message | string，可缺失 | deny 分支的拒绝原因 |
+| resolution.interrupt | boolean，可缺失 | deny 分支是否中断 |
+
+### 4.5 工具失败字段
+
+仅用于 toolFailed，另可读 turn.id。
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| tool.name | string | 工具名 |
+| tool.failures | number | 本轮该工具连续失败次数 |
+| tool.callId | string，可缺失 | 调用 ID |
+| tool.error.message | string，可缺失 | 错误消息 |
+| tool.error.code | string，可缺失 | 错误码 |
+| tool.exitCode | number，可缺失 | 退出码，可为负数 |
+| tool.command | string，可缺失 | 命令 |
+| tool.cwd | string，可缺失 | 工作目录 |
+| tool.path | string，可缺失 | 文件路径 |
+| tool.url | string，可缺失 | URL |
+| tool.inputSummary | string，可缺失 | 输入摘要 |
+
+诊断文本限制 4000 字符，不提供任意完整工具输入输出访问。
+
+### 4.6 自定义元数据
+
+所有时机可在字段选择器选择“自定义元数据字段…”，填写类型和键名。
+
+格式为 metadata.custom.<类型>.<键名>，读取 paseo-turn-limit-recovery.custom.<键名>。
+
+| 类型 | 示例 | 使用方式 |
+| --- | --- | --- |
+| string | metadata.custom.string.status | 字符串比较或绑定字符串/JSON 参数 |
+| number | metadata.custom.number.retryCount | 数字比较或绑定数字/JSON 参数 |
+| boolean | metadata.custom.boolean.ready | 布尔比较或绑定 JSON 参数；模板可转文本 |
+| json | metadata.custom.json.details | 存在性/null 判断或绑定 JSON 参数 |
+
+读取键名为 1–128 个字母、数字、点、下划线、连字符，不能以点开头；按点分段不能含 __proto__、constructor、prototype。点属于顶层键名，不遍历对象。类型不符不隐式转换。
+
+metadata.set 写入键校验仅要求 custom 前缀及非空后缀，比读取选择器更宽；需要跨 Hook 读取时应遵守上述较严格命名规则。
+
+## 5. Action 类型及参数
+
+“可绑定”表示可选择固定值、事件字段、文本模板；数字参数仅支持固定值或数字字段。
+
+| 类型 | 可配置参数 | 约束与执行行为 |
+| --- | --- | --- |
+| command | command 固定为 compact | 界面只读显示 /compact；等待 provider 压缩完成及结算，不能填任意命令 |
+| prompt | prompt：可绑定字符串；completion：完成条件 | 解析后非空、最多 4000 字符，去除首尾空白后不能以 / 开头；向原会话发送普通文本 |
+| continue | prompt：可绑定字符串；completion：完成条件 | 执行同 prompt，提供可修改的接续默认文本，不是独立 provider 恢复命令 |
+| note | text：可绑定字符串 | 非空、最多 4000 字符；追加插件时间线备注，不消耗模型轮次 |
+| notify | text：可绑定字符串；target：Webhook 目标；maxPerHour：可选、可绑定数字 | 正文非空、最多 4000 字符；次数为正整数；目标须已登记为 webhook |
+| metadata.set | patch：一个或多个自定义键及各自值来源；每键可选写入/替换或删除 | 支持 JSON、字段引用、文本模板；只写当前会话 custom 命名空间，不消耗模型轮次 |
+| instruction | text：可绑定字符串 | 非空、最多 4000 字符；追加本次启动系统说明，同文去重，不消耗模型轮次 |
+| env | key：变量名；value：可绑定字符串 | key 满足 [A-Za-z_][A-Za-z0-9_]*；value 最多 4000 字符，可为空；只修改本次启动环境 |
+| tool | name 固定为 session_context | 界面只读；附加“当前会话信息”工具，无输入参数，返回 id、workspaceId、provider |
+| mcp | target：已登记 MCP 服务 | 将服务加入本次启动请求，不在 Hook 触发时直接调用 MCP 工具 |
+| permission | decision：allow/deny/option；option：选项 ID；reason：可绑定拒绝理由 | 仅工具请求；option 模式必填当前选项 ID，最多 256 字符；deny 才能填 reason，最多 1000 字符；只可放末步 |
+
+通知次数按**规则 + 会话**共用最近一小时的记录，不是快捷动作全局预算或各步骤独立预算。同规则多个 notify 会消耗同份记录，达到上限会停止后继步骤；未填时不施加此动作的显式通知次数限制。
+
+权限 allow/deny 直接提交对应行为，option 采用指定选项的实际 allow/deny 行为。提交前重查完整请求快照、选项、工作区及规则；请求已处理或变化时不继续应答。
+
+### 5.1 值来源
+
+| 来源 | 配置方式 | 解析行为 |
+| --- | --- | --- |
+| 固定值 | 文本/数字输入；元数据用 JSON 编辑器 | 按目标参数类型保存 |
+| 事件字段 | 选择当前 Hook 登记且类型兼容的字段 | 保留原类型；缺失、不可用、无效时停止 |
+| 文本模板 | 固定文本与字段组合，如 会话 {{agent.id}} 等待 {{wait.minutes}} 分钟 | 替换一次；结果为字符串；数字/布尔转文本，JSON 序列化，null 不可插入 |
+
+可设值来源的参数：prompt.prompt、continue.prompt、note.text、notify.text、notify.maxPerHour、instruction.text、env.value、permission.reason，以及 metadata.set.patch 每个键的值。
+
+command、tool.name、target、环境变量名、权限 decision/option、completion 不支持事件字段绑定。maxPerHour 不接受文本模板。元数据模板结果是 JSON 字符串，不会再解析成对象。
+
+字符串参数直接接受 string/enum 字段；数字参数只接受 number 字段；JSON 参数可接受任意登记类型。跨类型转文本用模板。参数运行时解析后再次检查类型、长度、非空、正整数等约束。旧版不完整动作可显示在动作库，但不能被新规则选用。
+
+### 5.2 元数据删除语义
+
+填键名时界面自动加 paseo-turn-limit-recovery.custom. 前缀。值支持对象、数组、字符串、数字、布尔值及嵌套 JSON null。
+
+选择“删除此键”会提交顶层 null；JSON 框直接填顶层 null 提示改用删除操作。字段引用解析为顶层 null 会停止，不误删原键。“移除此项配置”只移除动作项，不删除已存元数据。
+
+例如 resolved 将 resolution 写入 status，后续 started 可按 metadata.custom.string.status equal deny 或兼容字段 metadata.customStatus 匹配。
+
+## 6. Webhook 与 MCP 连接参数
+
+最多 64 个目标；id 唯一，格式同规则 ID。动作选择目标 ID，不直接填写 URL。
+
+### 6.1 Webhook
+
+| 参数 | 类型 / 默认 | 约束 |
+| --- | --- | --- |
+| kind | webhook | 选择 Webhook |
+| id | string | 目标标识，1–64 字符 |
+| url | string，必填 | HTTP(S) URL |
+| headers | JSON 对象，可选 | 值为固定字符串或 {"env":"VARIABLE_NAME"} |
+| method | POST/PUT/PATCH，默认 POST | 请求方法 |
+| timeoutMs | integer，默认 10000 | 100–120000 毫秒 |
+| body | JSON，可选 | 留空使用默认信封；字符串值支持四个固定占位符 |
+
+默认信封含 text、event、agentId、deliveryId。自定义 body 字符串值只支持 {{text}}、{{event}}、{{agentId}}、{{deliveryId}}，递归处理对象/数组的值，只替换一次；这不是完整 Hook 字段模板。
+
+例如 body 可填 {"content":"{{text}}","source":{"agent":"{{agentId}}"}}。
+
+默认发送 JSON，设置 content-type: application/json，并自动附加 idempotency-key。Header 名称须有效，不能覆盖 Host、Content-Length、Connection、Idempotency-Key；值不能换行。不跟随 HTTP 重定向，非 2xx 视为失败；网络/超时造成送达不明时记录待确认，不自动重发。
+
+### 6.2 MCP
+
+| 参数 | 适用传输 | 类型 / 约束 |
+| --- | --- | --- |
+| kind | 全部 | mcp |
+| id | 全部 | 唯一标识，也作启动请求 MCP 服务键 |
+| transport | 全部 | http/sse/stdio，默认 http |
+| alwaysLoad | 全部 | true/false；未设置时界面显示 false，用于本次连接配置 |
+| url | http/sse | 必填 HTTP(S) URL |
+| headers | http/sse | JSON 对象，值为固定文本或环境引用 |
+| command | stdio | 必填，去首尾空白后 1–4096 字符 |
+| args | stdio | JSON 字符串数组，最多 128 项，每项最多 8192 字符 |
+| env | stdio | JSON 对象；变量名满足 [A-Za-z_][A-Za-z0-9_]*，值为固定文本或环境引用 |
+
+stdio 不接受 url/headers；http/sse 不接受 command/args/env。MCP 不接受 Webhook 的 method/body/timeoutMs。
+
+headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。环境引用从 daemon 机器读取，变量缺失会阻止执行；不是 Hook 字段替换，解析出的凭据不写回设置和执行历史。
+
+## 7. 顺序、完成条件及预算
+
+- 每步确认后才执行下一步。失败、取消、限频、结果不明、规则变更或外部输入导致停止时不继续；已提交动作仍可能在宿主运行。
+- prompt/continue 的 completion 默认 turn_finished，等待对应轮次成功结束；可选 accepted，SDK 接收即结束，只能放末步。
+- command 固定等待压缩结算；permission 以应答提交为完成边界且只可放末步。其他类型完成条件固定，不提供任意完成策略配置。
+- contextHigh 含 command 时必须单步；纯 note/notify 可组合最多 8 步。
+- 同启动规则内 env.key 和 MCP target 分别不能重复；任何启动参数或目标解析失败，整组修改不应用。
+- “成功后提示次数上限”可在事件规则编辑：1–20，默认每条规则、每个会话每小时 3 次；每条 prompt/continue 模型消息计一次。
+- failed 纯备注/通知/元数据链不使用恢复额度；含模型动作的链仍受恢复额度及执行占用保护。模型动作还要检查空闲状态、待处理权限及预算等运行条件。
+- 去重和提交凭据由插件管理，重复回调、重载或结果不明不会直接重发已记录提交。
+
+## 8. 可直接照配的示例
+
+### 8.1 工具权限等待 5 分钟通知
+
+登记 Webhook 目标，创建 notify 快捷动作：选择目标，正文设模板“会话 {{agent.id}} 的 {{request.name}} 已等待 {{wait.minutes}} 分钟”，按需填次数上限。
+
+新建 slowRequest 规则，同组条件为 wait.minutes gte 5 和 request.kind equal tool，步骤选通知动作，启用并保存。10 分钟再次提醒可增加另一条阈值 10 的规则。
+
+### 8.2 拒绝特定工具命令
+
+创建 permission 动作，decision 选 deny，填写理由。规则选 agent.permission.before、限定工作区，将 request.command equal git push 与 provider 等条件放同组，末步选择拒绝动作。
+
+命令只做字面比较，不进行 shell 解析；git push origin main 不等于 git push，应按实际投影值配置。
+
+### 8.3 启动配置组合
+
+分别保存 instruction、env、tool、mcp 动作；规则选 create/resume/refresh 中需要的时机并指定工作区，按顺序引用。env 变量名可填 PROJECT_MODE；tool 固定为 session_context；mcp 选已登记服务。
+
+### 8.4 成功后压缩并继续
+
+规则选 completed、指定工作区，步骤先选系统压缩动作，再选保存好的 continue 动作，completion 保持 turn_finished。使用 /hook-input 任务内容 发起任务，对应用户轮次成功后才有资格执行；仍需通过预算、空闲等检查。
+
+## 9. 排除范围
+
+以下实现内容不作为可直接配置能力展开：
+
+- 兼容 compact 别名、旧 trigger/errorCodes/messageContains、旧 substitute：新配置使用 command、条件构建器和值来源编辑器。
+- 共享动作链创建/修订接口：旧链可运行，当前没有独立新建入口；调整事件规则步骤会复制到当前规则。
+- definitionVersion、stepId、shortcutId、revision、快照、delivery/message ID、历史状态和内部 RPC 参数。
+- compactTimeoutMs、settleWindowMs、resumeObservationTimeoutMs、maxRecoveriesPerHourPerAgent、maxConcurrentCompactions：旧值保留生效，当前界面无编辑入口。
+- optionDenyReason：仅兼容旧 option 动作，旧值存在时可能显示，不是新建动作常规参数。
+- 未登记原始 payload、完整工具输入输出、任意命令/脚本、任意工具定义、跨会话元数据写入。
+
+## 10. 实现依据
+
+| 核对内容 | 主要代码 |
+| --- | --- |
+| Hook 注册及路由 | index.server.ts |
+| 时机、兼容动作、字段、操作符 | shared/event-catalog.ts |
+| Action/Hook schema、绑定校验及参数解析 | shared/hook-actions.ts、shared/rules.ts |
+| 失败条件差异 | shared/conditions.ts |
+| 值来源及类型规则 | shared/value-spec.ts |
+| 元数据及删除语义 | shared/metadata.ts、client/metadata-editor.tsx |
+| 快捷动作和引用 | shared/action-templates.ts、client/action-template-panel.tsx |
+| 参数编辑入口 | client/action-parameters.tsx、client/value-source.tsx |
+| 规则编辑入口 | client/settings.tsx、client/rule-builder.tsx、client/hook-settings.tsx |
+| 自定义字段入口 | client/event-field-picker.tsx |
+| 连接校验及编辑 | shared/targets.ts、client/target-connection-editor.tsx |
+| 启动、普通 Hook 和通知预算 | server/hook-runner.ts |
+| 超时、权限、工具失败、上下文越线 | server/event-runtime.ts |
+| 投递及连接解析 | server/feedback.ts、server/targets.ts |
+| 链约束及模型执行 | shared/action-bindings.ts、server/success-chain.ts、server/recovery.ts |
+
+本文属于静态实现分析，不代表已对所有 provider、Webhook、MCP 服务实际联调。

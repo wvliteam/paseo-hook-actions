@@ -44,6 +44,9 @@ Conditions match provider, error code, or error text using equality, inequality,
 
 ## Documents
 
+- [Hooks, actions, and configurable parameters (Chinese)](HOOKS-ACTIONS.zh-CN.md)
+- [Configuration UI naming and copy review (Chinese)](CONFIG-UI-COPY-REVIEW.zh-CN.md)
+- [Dropdown localization and option help: implemented design (Chinese)](DROPDOWN-LOCALIZATION.zh-CN.md)
 - [Detailed design (Chinese)](DESIGN.md)
 - [Implementation notes (Chinese)](IMPLEMENTATION.md)
 
