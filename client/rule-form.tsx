@@ -1,7 +1,7 @@
 import { useWorkspace, useWorkspaces, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useState, type ReactNode } from "react";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { useCloseRuleMenu } from "./rule-select";
 import { withAlpha } from "./ui-primitives";
 
@@ -71,15 +71,17 @@ function WorkspaceScope({ ids, theme, change }: ScopeProps) {
   </View>;
 }
 
-export function RuleInput({ label, value, onChange, theme, disabled = false, multiline = false, placeholder = label }: {
-  label: string; value: string; onChange(value: string): void; theme: Theme; disabled?: boolean; multiline?: boolean; placeholder?: string;
+export function RuleInput({ label, value, onChange, theme, disabled = false, multiline = false, placeholder = label, invalid = false, monospace = false }: {
+  label: string; value: string; onChange(value: string): void; theme: Theme; disabled?: boolean; multiline?: boolean; placeholder?: string; invalid?: boolean; monospace?: boolean;
 }) {
   const closeMenu = useCloseRuleMenu();
   const colors = theme.colors;
   return <TextInput accessibilityLabel={label} value={value} onFocus={() => closeMenu()} onChangeText={onChange} editable={!disabled}
     autoCapitalize="none" autoCorrect={false} multiline={multiline} placeholder={placeholder} placeholderTextColor={colors.foregroundMuted}
-    textAlignVertical={multiline ? "top" : "center"} style={{ width: "100%", minWidth: 0, minHeight: multiline ? 104 : 42,
-      paddingHorizontal: 12, paddingVertical: 9, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 13, lineHeight: 19 }} />;
+    {...(Platform.OS === "web" && invalid ? { "aria-invalid": true } : {})}
+    textAlignVertical={multiline ? "top" : "center"} style={{ width: "100%", minWidth: 0, minHeight: multiline ? (monospace ? 88 : 104) : 42,
+      paddingHorizontal: 12, paddingVertical: monospace ? 10 : 9, borderRadius: 8, borderWidth: 1, borderColor: invalid ? colors.statusDanger : colors.border,
+      backgroundColor: colors.surface0, color: colors.foreground, fontFamily: monospace ? "monospace" : undefined, fontSize: monospace ? 12 : 13, lineHeight: monospace ? 18 : 19 }} />;
 }
 
 export function RuleButton({ label, onPress, theme, disabled = false }: {
@@ -248,8 +250,8 @@ export function RuleForm({ id, enabled, workspaceIds, theme, disabled = false, o
   </View>;
 }
 
-export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme }: {
-  label: string; error: string; disabled: boolean; onCancel(): void; onConfirm(): void; theme: PluginSurfaceProps["theme"];
+export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme, tone = "accent" }: {
+  label: string; error: string; disabled: boolean; onCancel(): void; onConfirm(): void; theme: PluginSurfaceProps["theme"]; tone?: "accent" | "danger";
 }) {
   const colors = theme.colors;
   return <>
@@ -278,7 +280,7 @@ export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme 
             justifyContent: "center",
             paddingHorizontal: 16,
             borderRadius: 8,
-            backgroundColor: colors.accent,
+            backgroundColor: tone === "danger" ? colors.statusDanger : colors.accent,
             opacity: disabled ? 0.45 : state.pressed ? 0.85 : hovered ? 0.92 : 1,
           };
         }}>

@@ -106,11 +106,12 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
   const hookOnly = status?.phase === "idle" && status.hookActive;
   const tone = status ? phaseTone(hookOnly ? "checking" : status.phase, theme.colors) : null;
   const updatedText = status ? formatUpdatedAt(status.updatedAt) : "";
+  const showStatusLoading = useDelayedFlag(!status && !error, 300, 500, !!error);
   const heading = status
     ? hookOnly ? "自动动作执行中" : phaseLabels[status.phase]
     : error
       ? "无法读取恢复状态"
-      : "正在读取恢复状态…";
+      : showStatusLoading ? "正在读取恢复状态…" : "恢复状态";
 
   return <View style={{ padding: layout.compact ? 16 : 24, gap: 16, backgroundColor: theme.colors.surface0 }}>
     <View style={{ gap: 8 }}>
@@ -180,17 +181,19 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
   }, [agentId, load, revision]);
   const rows = history?.agentId === agentId ? history.rows : [];
   const error = errorState?.agentId === agentId ? errorState.message : "";
-  const currentAgentLoading = loading || loadedAgent.current !== agentId;
+  const currentAgentLoading = !error && (loading || loadedAgent.current !== agentId);
   const activeFilter = filter === "全部" || rows.some(row => row.event === filter) ? filter : "全部";
-  const showSkeleton = useDelayedFlag(currentAgentLoading && !rows.length && !error, 300, 500);
+  const showSkeleton = useDelayedFlag(currentAgentLoading && !rows.length && !error, 300, 500, !!error);
+  const holdingSkeleton = showSkeleton && !error;
   const visible = rows.filter(r => activeFilter === "全部" || r.event === activeFilter);
-  return <SettingsSection title="最近执行"><SettingsCard><View style={{ padding: 12, gap: 8 }}>
+  return <SettingsSection title="最近执行"><SettingsCard><View style={{ padding: 12, gap: 8 }} aria-busy={loading || refreshing || holdingSkeleton || undefined}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
       {["全部", ...new Set(rows.map(r => r.event))].map(f => <ActionButton key={f} label={(activeFilter === f ? "✓ " : "") + (eventNames[f as Execution["event"]] ?? f)} theme={theme} onPress={() => setFilter(f)} />)}
       <ActionButton label={refreshing ? "刷新中…" : "刷新记录"} disabled={loading || refreshing} theme={theme} onPress={() => setRevision(n => n + 1)} />
     </View>
     {!!error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{error}</Text>}
-    {currentAgentLoading && !rows.length && !error && (showSkeleton ? <SkeletonLines theme={theme} rows={2} /> : <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>正在读取执行记录…</Text>)}
+    {holdingSkeleton && <SkeletonLines theme={theme} rows={2} />}
+    {!holdingSkeleton && currentAgentLoading && !rows.length && !error && <View style={{ minHeight: 38 }} />}
     {visible.map(row => <View key={row.id} style={{ gap: 6 }}>
       <ActionButton label={formatUpdatedAt(row.startedAt) + " · " + row.ruleId + " · " + row.reason} theme={theme} onPress={() => setExpanded(id => id === row.id ? null : row.id)} />
       {expanded === row.id && <Text selectable style={{ color: theme.colors.foreground, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, padding: 10, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}>{[row.event + " · " + row.source,

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import type { Target } from "../shared/hook-actions";
+import { RuleInput } from "./rule-form";
 import { Field, Picker } from "./action-parameters";
 import { connectionChoice } from "./select-copy";
 type Theme = PluginSurfaceProps["theme"];
@@ -11,7 +12,8 @@ function JsonSetting({ label, value, theme, change }: { label: string; value: un
   useEffect(() => { if (!Object.is(last.current, value)) setDraft(value === undefined ? "" : JSON.stringify(value, null, 2)); last.current = value; }, [value]);
   const invalid = typeof value === "number" && Number.isNaN(value);
   return <View style={{ gap: 4 }}>
-    <Field label={label} value={draft} theme={theme} multi onChange={text => {
+    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{label}</Text>
+    <RuleInput label={label} value={draft} theme={theme} multiline monospace invalid={invalid} onChange={text => {
       setDraft(text); let next: unknown = undefined;
       if (text.trim()) { try { next = JSON.parse(text); } catch { next = NaN; } }
       last.current = next; change(next);

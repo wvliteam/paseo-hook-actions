@@ -122,21 +122,65 @@ function PreviewModalContent({ children, scrollable = true }: ModalContentProps)
 
 export const Modal = Object.assign(PreviewModal, { Content: PreviewModalContent });
 
-type ToastEntry = { id: number; message: string; variant: NonNullable<ToastOptions["variant"]> };
+type ToastEntry = {
+  id: number;
+  message: string;
+  variant: NonNullable<ToastOptions["variant"]>;
+  remainingMs: number;
+  startedAt: number | null;
+  hovered: boolean;
+  focusWithin: boolean;
+  timer?: number;
+};
 let nextToastId = 1;
 const toastListeners = new Set<(entries: ToastEntry[]) => void>();
 let toastEntries: ToastEntry[] = [];
 
+function notifyToasts() {
+  const snapshot = [...toastEntries];
+  for (const listener of toastListeners) listener(snapshot);
+}
+
+function dismissToast(id: number) {
+  const entry = toastEntries.find(item => item.id === id);
+  if (!entry) return;
+  if (entry.timer !== undefined) window.clearTimeout(entry.timer);
+  toastEntries = toastEntries.filter(item => item.id !== id);
+  notifyToasts();
+}
+
+function scheduleToast(entry: ToastEntry) {
+  if (entry.timer !== undefined) window.clearTimeout(entry.timer);
+  entry.startedAt = Date.now();
+  entry.timer = window.setTimeout(() => dismissToast(entry.id), Math.max(250, entry.remainingMs));
+}
+
+function setToastPause(id: number, source: "hovered" | "focusWithin", active: boolean) {
+  const entry = toastEntries.find(item => item.id === id);
+  if (!entry) return;
+  entry[source] = active;
+  if (entry.hovered || entry.focusWithin) {
+    if (entry.startedAt === null) return;
+    if (entry.timer !== undefined) window.clearTimeout(entry.timer);
+    entry.timer = undefined;
+    entry.remainingMs = Math.max(250, entry.remainingMs - (Date.now() - entry.startedAt));
+    entry.startedAt = null;
+  } else if (entry.startedAt === null) {
+    scheduleToast(entry);
+  }
+}
+
 function emitToast(message: string, options?: ToastOptions) {
   const id = nextToastId++;
   const variant = options?.variant ?? "default";
-  toastEntries = [...toastEntries.slice(-2), { id, message, variant }];
-  for (const listener of toastListeners) listener(toastEntries);
-  const duration = options?.durationMs ?? 2800;
-  window.setTimeout(() => {
-    toastEntries = toastEntries.filter(entry => entry.id !== id);
-    for (const listener of toastListeners) listener(toastEntries);
-  }, duration);
+  const remainingMs = options?.durationMs ?? 2800;
+  const entry: ToastEntry = { id, message, variant, remainingMs, startedAt: null, hovered: false, focusWithin: false };
+  for (const dropped of toastEntries.slice(0, Math.max(0, toastEntries.length - 2))) {
+    if (dropped.timer !== undefined) window.clearTimeout(dropped.timer);
+  }
+  toastEntries = [...toastEntries.slice(-2), entry];
+  scheduleToast(entry);
+  notifyToasts();
 }
 
 export function PreviewToastViewport() {
@@ -148,7 +192,22 @@ export function PreviewToastViewport() {
   const target = document.getElementById("preview-overlays");
   if (!entries.length || !target) return null;
   return createPortal(<div className="preview-toast-stack" aria-live="polite" aria-atomic="true">
-    {entries.map(entry => <div key={entry.id} role={entry.variant === "error" ? "alert" : "status"} className={`preview-toast preview-toast-${entry.variant}`}>{entry.message}</div>)}
+    {entries.map(entry => <div
+      key={entry.id}
+      role={entry.variant === "error" ? "alert" : "status"}
+      className={`preview-toast preview-toast-${entry.variant}`}
+      onMouseEnter={() => setToastPause(entry.id, "hovered", true)}
+      onMouseLeave={() => setToastPause(entry.id, "hovered", false)}
+      onFocus={() => setToastPause(entry.id, "focusWithin", true)}
+      onBlur={event => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setToastPause(entry.id, "focusWithin", false);
+        }
+      }}
+    >
+      <span className="preview-toast-message">{entry.message}</span>
+      <button type="button" className="preview-toast-close" aria-label="关闭提示" onClick={() => dismissToast(entry.id)}>×</button>
+    </div>)}
   </div>, target);
 }
 

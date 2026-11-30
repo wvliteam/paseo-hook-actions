@@ -195,25 +195,25 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     opacity: settings.saving ? 0.5 : 1,
   });
 
-  const showSettingsSkeleton = useDelayedFlag(settings.status === "loading", 300, 500);
+  const showSettingsSkeleton = useDelayedFlag(settings.status === "loading", 300, 500, settings.status === "error" || settings.status === "invalid");
 
-  if (settings.status !== "ready") {
+  if (settings.status !== "ready" || showSettingsSkeleton) {
     const isError = settings.status === "error" || settings.status === "invalid";
     return <View style={{ gap: 22 }}>
       <SettingsSection title="规则配置"><SettingsCard>
-        <View style={{ padding: layout.compact ? 16 : 20, gap: 12 }}>
-          {settings.status === "loading" && showSettingsSkeleton ? <SkeletonLines theme={theme} rows={3} /> : <Text accessibilityRole={isError ? "alert" : undefined} style={{ color: isError ? theme.colors.statusDanger : theme.colors.foregroundMuted, lineHeight: 20 }}>
-            {settings.status === "loading"
-              ? "正在读取设置…"
-              : settings.status === "invalid"
+        <View style={{ padding: layout.compact ? 16 : 20, gap: 12, minHeight: 84 }} aria-busy={!isError || undefined}>
+          {isError ? <>
+            <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, lineHeight: 20 }}>
+              {settings.status === "invalid"
                 ? `已保存的规则配置无效：${settings.error}`
                 : `无法读取规则设置：${settings.error || "请检查插件连接和日志。"}`}
-          </Text>}
-          {isError && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <Pressable accessibilityRole="button" onPress={() => void settings.reload()} style={buttonStyle(true)}>
-              <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>重试读取</Text>
-            </Pressable>
-          </View>}
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              <Pressable accessibilityRole="button" onPress={() => void settings.reload()} style={buttonStyle(true)}>
+                <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>重试读取</Text>
+              </Pressable>
+            </View>
+          </> : showSettingsSkeleton ? <SkeletonLines theme={theme} rows={3} /> : null}
         </View>
       </SettingsCard></SettingsSection>
     </View>;
@@ -488,8 +488,10 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     if (removedTarget) { setTargetError("已保存动作「" + removedTarget.name + "」正在使用此目标，请先更换该动作的目标。"); return; }
     const result = validateRuleSettings({ ...settings.values, targets: targetEdit.targets }, templates, settings.values);
     if (!result.values) { setTargetError(result.error); return; }
-    if (await settings.save(result.values, targetEdit.revision)) setTargetEdit(null);
-    else setTargetError("目标保存失败，请重新打开并核对当前配置。");
+    if (await settings.save(result.values, targetEdit.revision)) {
+      setTargetEdit(null);
+      toast.show("目标已保存", { variant: "success" });
+    } else setTargetError("目标保存失败，请重新打开并核对当前配置。");
   };
 
   return <View style={{ gap: 22 }}>
@@ -706,7 +708,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     </Modal>
     <Modal title="其他事件规则" open={editingEvents !== null} onOpenChange={open => { if (!open) setEditingEvents(null); }}>
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
-        {editingEvents && <RuleEditorScroll theme={theme} compact={layout.compact}>
+        {editingEvents && <RuleEditorScroll theme={theme} compact={layout.compact} testID={editingEvents.hookRules.length ? undefined : "compact-modal-viewport"}>
           <HookEditor templates={templates} compact={layout.compact} config={{ ...editingEvents, rules: rulesDraft }} theme={theme} change={patch => {
             setEventError(""); setEditingEvents({ ...editingEvents, ...patch });
           }} />

@@ -45,7 +45,7 @@ async page => {
     await button(menu, "轮次成功后").hover({ position: { x: 86, y: 18 } });
     await page.waitForFunction(x => {
       const hint = document.querySelector('[data-testid="rule-select-hint"]');
-      return hint && Math.abs(hint.getBoundingClientRect().x - x - 50) < 2;
+      return hint && Math.abs(hint.getBoundingClientRect().x - x) < 2;
     }, firstHint.x);
     assert(await menu.getByTestId("rule-select-hint").count() === 0, "说明仍在菜单内部占用空间");
     // Keyboard focus must take over help even while the pointer rests on another row.

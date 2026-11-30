@@ -1,11 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Text, TextInput, View } from "react-native";
+import { Text, View } from "react-native";
 import { CUSTOM_METADATA_PREFIX } from "../shared/plugin-id";
 import type { MetadataPatch } from "../shared/metadata";
 import type { ValueSpec } from "../shared/value-spec";
 import { RuleButton, RuleCard, RuleInput } from "./rule-form";
-import { useCloseRuleMenu } from "./rule-select";
 import { SegmentedControl } from "./ui-primitives";
 import { ValueSourceEditor } from "./value-source";
 
@@ -13,7 +12,6 @@ type Theme = PluginSurfaceProps["theme"];
 type Literal = Extract<ValueSpec, { kind: "literal" }>["value"];
 
 function JsonInput({ value, theme, change }: { value: Literal; theme: Theme; change(value: Literal): void }) {
-  const closeMenu = useCloseRuleMenu();
   const [draft, setDraft] = useState(() => JSON.stringify(value));
   const last = useRef(value);
   useEffect(() => {
@@ -24,12 +22,8 @@ function JsonInput({ value, theme, change }: { value: Literal; theme: Theme; cha
   const colors = theme.colors;
   return <View style={{ gap: 4 }}>
     <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>JSON 值（文本请加双引号）</Text>
-    <TextInput accessibilityLabel="JSON 值" value={draft} onFocus={() => closeMenu()} autoCapitalize="none" autoCorrect={false}
-      multiline placeholder="JSON 值" placeholderTextColor={colors.foregroundMuted} textAlignVertical="top"
-      style={{ width: "100%", minWidth: 0, minHeight: 88, paddingHorizontal: 12, paddingVertical: 10, borderRadius: 8, borderWidth: 1,
-        borderColor: invalid ? colors.statusDanger : colors.border, backgroundColor: colors.surface0,
-        color: colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}
-      onChangeText={text => {
+    <RuleInput label="JSON 值" value={draft} theme={theme} multiline monospace invalid={invalid}
+      onChange={text => {
         setDraft(text);
         // Keep incomplete JSON in the editor and make the enclosing rule invalid until corrected.
         let parsed: Literal = NaN;

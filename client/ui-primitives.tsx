@@ -157,6 +157,8 @@ export function SegmentedControl<Value extends string>({
         flexDirection: "row",
         flexWrap: "wrap",
         alignItems: "stretch",
+        alignSelf: "flex-start",
+        maxWidth: "100%",
         minHeight: 40,
         padding: 3,
         gap: 3,
@@ -360,11 +362,16 @@ export function AlertBanner({
   );
 }
 
-export function useDelayedFlag(active: boolean, delayMs = 300, minVisibleMs = 500) {
+export function useDelayedFlag(active: boolean, delayMs = 300, minVisibleMs = 500, cancel = false) {
   const [visible, setVisible] = useState(false);
   const shownAt = useRef<number | null>(null);
 
   useEffect(() => {
+    if (cancel) {
+      shownAt.current = null;
+      setVisible(false);
+      return;
+    }
     if (active) {
       if (visible) return;
       const timer = setTimeout(() => {
@@ -381,9 +388,9 @@ export function useDelayedFlag(active: boolean, delayMs = 300, minVisibleMs = 50
       setVisible(false);
     }, remaining);
     return () => clearTimeout(timer);
-  }, [active, delayMs, minVisibleMs, visible]);
+  }, [active, cancel, delayMs, minVisibleMs, visible]);
 
-  return visible;
+  return cancel ? false : visible;
 }
 
 export function SkeletonLines({
@@ -395,7 +402,13 @@ export function SkeletonLines({
 }) {
   const widths = ["78%", "92%", "64%", "85%"] as const;
   return (
-    <View accessibilityLabel="正在加载" style={{ gap: 10 }}>
+    <View
+      accessibilityLabel="正在加载"
+      accessibilityState={{ busy: true }}
+      aria-busy={true}
+      testID="skeleton-lines"
+      style={{ gap: 10 }}
+    >
       {Array.from({ length: rows }, (_, i) => (
         <View
           key={i}

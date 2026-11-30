@@ -1,102 +1,224 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import { ScrollView, Text, View } from "react-native";
-import { onEscape, pointerInWindow, type PointerCoordinates } from "./web";
+import { Platform, ScrollView, Text, View } from "react-native";
+import { onEscape } from "./web";
 
 type Source = "hover" | "focus" | "tooltip";
-type Target = { owner: View; text: string; testID: string; point?: { x: number; y: number } };
-type Hint = Target & { x: number; y: number; width: number; height: number; anchored: boolean };
+type AnchorBounds = { x: number; y: number; width: number; height: number };
+type Target = { owner: View; text: string; testID: string; container?: View | null };
+type Hint = Omit<Target, "container"> & {
+  anchor: AnchorBounds;
+  container?: AnchorBounds;
+  viewportWidth: number;
+  viewportHeight: number;
+};
+
+const HOVER_OPEN_DELAY_MS = 180;
+const HOVER_WARM_WINDOW_MS = 400;
+const HOVER_CLOSE_DELAY_MS = 200;
 
 // The tooltip shares the editor's overlay rather than the menu's clipped scroll area.
 export function useSelectTooltip(viewport: RefObject<View | null>, theme: PluginSurfaceProps["theme"]) {
   const [hint, setHint] = useState<Hint | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
-  const bounds = useRef({ x: 0, y: 0 });
   const activity = useRef<Record<Source, Target | null>>({ hover: null, focus: null, tooltip: null });
   const currentOwner = useRef<View | null>(null);
   const revision = useRef(0);
+  const openTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const keep = useCallback(() => { clearTimeout(hideTimer.current); }, []);
+  const lastShownAt = useRef(0);
+
+  const clearTimers = useCallback(() => {
+    clearTimeout(openTimer.current);
+    clearTimeout(hideTimer.current);
+  }, []);
+
   const dismiss = useCallback(() => {
-    keep();
+    clearTimers();
     ++revision.current;
     currentOwner.current = null;
     activity.current.hover = null;
     activity.current.focus = null;
     activity.current.tooltip = null;
     setHint(null);
-  }, [keep]);
+  }, [clearTimers]);
+
   const dismissForEscape = useCallback(() => {
     const focus = activity.current.focus;
     dismiss();
     activity.current.focus = focus;
   }, [dismiss]);
-  useEffect(() => () => { keep(); ++revision.current; }, [keep]);
+
+  useEffect(() => () => { clearTimers(); ++revision.current; }, [clearTimers]);
   const visible = !!hint;
   useEffect(() => visible ? onEscape(dismissForEscape) : undefined, [visible, dismissForEscape]);
 
   const present = useCallback((target: Target) => {
-    keep();
-    const { owner, point } = target;
+    clearTimers();
+    const { owner, container } = target;
     if (currentOwner.current !== owner) activity.current.tooltip = null;
     currentOwner.current = owner;
     const current = ++revision.current;
-    viewport.current?.measureInWindow((x, y, width, height) => {
-      if (current !== revision.current || width <= 0 || height <= 0) return;
-      bounds.current = { x, y };
-      const display = (px: number, py: number) => {
+    viewport.current?.measureInWindow((vx, vy, vw, vh) => {
+      if (current !== revision.current || vw <= 0 || vh <= 0) return;
+      owner.measureInWindow((ax, ay, aw, ah) => {
         if (current !== revision.current) return;
-        setSize({ width: 0, height: 0 });
-        setHint({ ...target, x: px - x, y: py - y, width, height, anchored: !point });
-      };
-      if (point) display(point.x, point.y);
-      else owner.measureInWindow((ax, ay, aw, ah) => display(ax + aw, ay + ah));
+        const anchor: AnchorBounds = { x: ax - vx, y: ay - vy, width: aw, height: ah };
+        const commit = (containerBounds?: AnchorBounds) => {
+          if (current !== revision.current) return;
+          lastShownAt.current = Date.now();
+          setSize({ width: 0, height: 0 });
+          setHint({ ...target, anchor, container: containerBounds, viewportWidth: vw, viewportHeight: vh });
+        };
+        if (container) {
+          container.measureInWindow((cx, cy, cw, ch) => {
+            commit(cw > 0 && ch > 0 ? { x: cx - vx, y: cy - vy, width: cw, height: ch } : undefined);
+          });
+        } else {
+          commit();
+        }
+      });
     });
-  }, [keep, viewport]);
-  const show = useCallback((owner: View, text: string, testID: string, point?: PointerCoordinates, source: "hover" | "focus" | "press" = "hover") => {
-    const target = { owner, text, testID, point: point && pointerInWindow(point) };
+  }, [clearTimers, viewport]);
+
+  const show = useCallback((
+    owner: View,
+    text: string,
+    testID: string,
+    source: "hover" | "focus" | "press" = "hover",
+    container?: View | null,
+  ) => {
+    const target: Target = { owner, text, testID, container };
     if (source !== "press") activity.current[source] = target;
-    present(target);
+    clearTimeout(hideTimer.current);
+    clearTimeout(openTimer.current);
+    const warm = !!currentOwner.current || Date.now() - lastShownAt.current < HOVER_WARM_WINDOW_MS;
+    if (source !== "hover" || warm) {
+      present(target);
+      return;
+    }
+    openTimer.current = setTimeout(() => {
+      if (activity.current.hover?.owner === owner) present(target);
+    }, HOVER_OPEN_DELAY_MS);
   }, [present]);
-  const move = useCallback((owner: View, point: PointerCoordinates) => {
-    const pointer = pointerInWindow(point);
-    if (activity.current.hover?.owner === owner) activity.current.hover.point = pointer;
-    const x = pointer.x - bounds.current.x;
-    const y = pointer.y - bounds.current.y;
-    setHint(current => current?.owner === owner && !current.anchored ? { ...current, x, y } : current);
-  }, []);
+
   const hide = useCallback((owner: View, source: Source = "hover") => {
     if (activity.current[source]?.owner === owner) activity.current[source] = null;
+    clearTimeout(openTimer.current);
     if (currentOwner.current !== owner) return;
-    keep();
+    clearTimeout(hideTimer.current);
     if (Object.values(activity.current).some(target => target?.owner === owner)) return;
     hideTimer.current = setTimeout(() => {
       if (currentOwner.current !== owner || Object.values(activity.current).some(target => target?.owner === owner)) return;
       const fallback = activity.current.focus ?? activity.current.hover;
       if (fallback) { present(fallback); return; }
       currentOwner.current = null;
+      lastShownAt.current = Date.now();
       ++revision.current;
       setHint(null);
-    }, 140);
-  }, [keep, present]);
+    }, HOVER_CLOSE_DELAY_MS);
+  }, [present]);
 
-  const width = hint ? Math.min(360, Math.max(0, hint.width - 16)) : 0;
-  const maxHeight = hint ? Math.min(240, Math.max(0, hint.height - 16)) : 0;
-  const height = Math.min(size.height || maxHeight, maxHeight);
-  const left = hint ? Math.max(8, Math.min(hint.x + 14 + width <= hint.width - 8 ? hint.x + 14 : hint.x - width - 14, hint.width - width - 8)) : 0;
-  const top = hint ? Math.max(8, Math.min(hint.y + 14 + height <= hint.height - 8 ? hint.y + 14 : hint.y - height - 14, hint.height - height - 8)) : 0;
+  const pad = 8;
+  const gap = 6;
+  const width = hint
+    ? Math.min(hint.container ? Math.max(360, hint.container.width) : 360, Math.max(0, hint.viewportWidth - pad * 2))
+    : 0;
+  const baseMaxHeight = hint ? Math.min(200, Math.max(0, hint.viewportHeight - pad * 2)) : 0;
+  let effectiveMaxHeight = baseMaxHeight;
+  let height = Math.min(size.height || 72, effectiveMaxHeight);
+  let left = pad;
+  let top = pad;
+  let suppressed = false;
+
+  if (hint) {
+    if (hint.container) {
+      // Anchor option tooltips outside the dropdown menu (below first, then above) so options stay unobstructed.
+      const c = hint.container;
+      left = Math.max(pad, Math.min(c.x, hint.viewportWidth - width - pad));
+      const belowMenuSpace = hint.viewportHeight - (c.y + c.height + gap) - pad;
+      const aboveMenuSpace = c.y - gap - pad;
+      if (belowMenuSpace >= height) {
+        top = c.y + c.height + gap;
+        effectiveMaxHeight = Math.min(baseMaxHeight, belowMenuSpace);
+      } else if (aboveMenuSpace >= height) {
+        effectiveMaxHeight = Math.min(baseMaxHeight, aboveMenuSpace);
+        height = Math.min(size.height || 72, effectiveMaxHeight);
+        top = c.y - gap - height;
+      } else {
+        // On ultra-short viewports, clamp to the side of the hovered row with more room so the row stays clickable.
+        const belowRowSpace = hint.viewportHeight - (hint.anchor.y + hint.anchor.height + gap) - pad;
+        const aboveRowSpace = hint.anchor.y - gap - pad;
+        const useBelow = belowRowSpace >= aboveRowSpace;
+        const sideSpace = useBelow ? belowRowSpace : aboveRowSpace;
+        if (sideSpace < 36) {
+          suppressed = true;
+        } else {
+          effectiveMaxHeight = Math.min(baseMaxHeight, sideSpace);
+          height = Math.min(size.height || effectiveMaxHeight, effectiveMaxHeight);
+          top = useBelow
+            ? hint.anchor.y + hint.anchor.height + gap
+            : Math.max(pad, hint.anchor.y - gap - height);
+        }
+      }
+    } else {
+      const a = hint.anchor;
+      left = Math.max(pad, Math.min(a.x + a.width - width, hint.viewportWidth - width - pad));
+      const below = a.y + a.height + gap;
+      const above = a.y - gap - height;
+      top = below + height <= hint.viewportHeight - pad
+        ? below
+        : above >= pad
+          ? above
+          : Math.max(pad, Math.min(below, hint.viewportHeight - height - pad));
+    }
+  }
+
   const colors = theme.colors;
-  const overlay = hint && <View testID={hint.testID} role="tooltip" accessibilityLiveRegion="polite"
-    onPointerEnter={() => { activity.current.tooltip = hint; keep(); }}
-    onPointerLeave={() => hide(hint.owner, "tooltip")} onAccessibilityEscape={dismissForEscape}
-    onLayout={event => { const { width, height } = event.nativeEvent.layout; setSize({ width, height }); }}
-    style={{ position: "absolute", left, top, width, maxHeight, zIndex: 2, elevation: 8,
-      borderWidth: 1, borderColor: colors.border, borderRadius: 8, overflow: "hidden", backgroundColor: colors.surface0,
-      boxShadow: "0 2px 8px rgba(0, 0, 0, 0.16)" }}>
-    <ScrollView key={hint.text} keyboardShouldPersistTaps="handled" nestedScrollEnabled bounces={false} style={{ maxHeight }}
-      contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 10 }}>
-      <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{hint.text}</Text>
-    </ScrollView>
-  </View>;
-  return { owner: hint?.owner, show, move, hide, dismiss, overlay };
+  const overlay = hint && !suppressed && (
+    <View
+      testID={hint.testID}
+      nativeID={hint.testID}
+      {...(Platform.OS === "web" ? { id: hint.testID } : {})}
+      role="tooltip"
+      accessibilityLiveRegion="polite"
+      onPointerEnter={() => { activity.current.tooltip = { owner: hint.owner, text: hint.text, testID: hint.testID }; clearTimeout(hideTimer.current); }}
+      onPointerLeave={() => hide(hint.owner, "tooltip")}
+      onAccessibilityEscape={dismissForEscape}
+      onLayout={event => {
+        const next = event.nativeEvent.layout;
+        setSize(prev => prev.width === next.width && prev.height === next.height ? prev : { width: next.width, height: next.height });
+      }}
+      style={{
+        position: "absolute",
+        left,
+        top,
+        width,
+        maxHeight: effectiveMaxHeight,
+        zIndex: 2,
+        elevation: 8,
+        borderWidth: 1,
+        borderColor: colors.border,
+        borderRadius: 8,
+        overflow: "hidden",
+        backgroundColor: colors.surface0,
+        boxShadow: "0 4px 14px rgba(15, 23, 42, 0.16)",
+      }}
+    >
+      <ScrollView
+        key={hint.text}
+        keyboardShouldPersistTaps="handled"
+        nestedScrollEnabled
+        bounces={false}
+        style={{ maxHeight: effectiveMaxHeight }}
+        contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 10 }}
+      >
+        <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+          {hint.text}
+        </Text>
+      </ScrollView>
+    </View>
+  );
+
+  return { owner: hint?.owner, show, hide, dismiss, overlay };
 }

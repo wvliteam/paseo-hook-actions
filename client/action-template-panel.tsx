@@ -35,14 +35,17 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
   const toast = useToast();
   const [expanded, setExpanded] = useState<string | null>(null);
   const saving = useRef(false);
-  const showSkeleton = useDelayedFlag(state.status === "loading", 300, 500);
+  const showSkeleton = useDelayedFlag(state.status === "loading", 300, 500, state.status === "error" || state.status === "invalid");
   const colors = theme.colors;
-  if (state.status !== "ready") return <SettingsSection title="动作管理"><SettingsCard><View style={{ padding: 16, gap: 10 }}>
-    {state.status === "loading" ? (showSkeleton ? <SkeletonLines theme={theme} rows={2} /> : <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>正在读取已保存动作…</Text>) : <>
-      <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 13 }}>{state.error}</Text>
-      <View style={{ flexDirection: "row" }}><RuleButton theme={theme} label="重新读取动作" onPress={() => void state.reload()} /></View>
-    </>}
-  </View></SettingsCard></SettingsSection>;
+  if (state.status !== "ready" || showSkeleton) {
+    const isError = state.status === "error" || state.status === "invalid";
+    return <SettingsSection title="动作管理"><SettingsCard><View style={{ padding: 16, gap: 10, minHeight: 68 }} aria-busy={!isError || undefined}>
+      {isError ? <>
+        <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 13 }}>{state.error}</Text>
+        <View style={{ flexDirection: "row" }}><RuleButton theme={theme} label="重新读取动作" onPress={() => void state.reload()} /></View>
+      </> : showSkeleton ? <SkeletonLines theme={theme} rows={2} /> : null}
+    </View></SettingsCard></SettingsSection>;
+  }
 
   const { templates } = state.values;
   const table = settingsTableStyles(theme, state.saving);
@@ -187,7 +190,7 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
       {edit?.mode === "delete" ? <Modal.Content>
         <View style={{ gap: 16 }}>
           <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 20 }}>删除已保存动作「{edit.draft.name}」？</Text>
-          <RuleFooter label="确认删除" theme={theme} disabled={state.saving}
+          <RuleFooter label="确认删除" tone="danger" theme={theme} disabled={state.saving}
             error={[error, error && state.saveError].filter(Boolean).join("\n")} onCancel={close} onConfirm={() => void submit()} />
         </View>
       </Modal.Content> : <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
