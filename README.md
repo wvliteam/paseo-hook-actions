@@ -10,46 +10,59 @@ The plugin does not fork or create a new session. A completed compaction event d
 
 ## Install
 
-Requires Paseo daemon 0.17.4+, with plugins enabled. After installing dependencies, run `paseo plugin install /absolute/path/to/paseo-hook-actions`.
+Requires Paseo daemon `>=0.17.4` with plugins enabled.
 
-The package and repository are named `paseo-hook-actions`. The runtime plugin ID remains `paseo-turn-limit-recovery` to preserve existing settings and recovery journals.
+### From the Paseo plugin directory (recommended)
 
-## Development
+```sh
+paseo plugin add wvliteam/hook-actions
+```
+
+### From a local checkout (development)
 
 ```sh
 git clone https://github.com/wvliteam/paseo-hook-actions.git
 cd paseo-hook-actions
 npm ci
+paseo plugin install /absolute/path/to/paseo-hook-actions
 ```
 
 See [the browser preview guide](preview/README.md) for the standalone settings preview.
 
+The repository and package are named `paseo-hook-actions`, and the registry listing ID is `wvliteam/hook-actions`. The runtime plugin ID remains `paseo-turn-limit-recovery` to preserve existing settings and recovery journals.
+
 ## Controls
 
-- **Settings → Plugins → Paseo Hook Actions → 规则配置**: enable or disable automatic rules under **插件设置**, then configure matching conditions, action chains, and rule priority.
-- Agent panel **规则执行状态**: inspect the current incident, manually retry a confirmed limit error, or cancel pending automatic work.
-- Use `/hook-input <task>` to submit a task with a verifiable user-input ID. Its successful completion can trigger an ordered chain of feedback, compaction and workspace-scoped follow-up prompts. Ordinary completed turns with a stable turn ID can run feedback without this command; model follow-ups still require the verified input receipt.
-- In **动作管理**, create a named action and set its parameters. Each rule step selects a compatible action. Editing a named action updates its linked rules for future runs.
-- In **自定义规则管理 → 新增规则**, choose a hook, match fields using typed operators, and select an eligible action. The catalog includes lifecycle events, permission requests, timers, tool failures and context usage. Use **规则试跑** to preview a draft and **事件规则** to edit saved event rules and manage webhook or HTTP/SSE/stdio MCP destinations. Use **保存更改** to save the rules and their parameters. The agent panel shows the latest 20 executions. The recovery commands are `/turn-limit-status`, `/turn-limit-retry` and `/turn-limit-cancel`.
+The settings and status UI is currently in Simplified Chinese.
 
-The default rule handles provider ID codex; custom rules support other provider IDs and error conditions. The plugin skips background agents. An enabled permission rule can respond to a matching pending tool request. Permission fields fall back from canonical detail to input aliases only when the higher-priority field is absent. Invalid or oversized request data blocks automatic responses and never satisfies a missing-field condition; the same checks apply immediately before submission. It stores a minimal journal with mode-0600 files in the daemon's plugin-data/paseo-turn-limit-recovery/ directory; it stores the matched rule snapshot, including its configured prompt, but no full chat history, raw permission input objects, or resolved connection credentials. Selected request commands, paths, URLs and option labels are persisted as rule facts; avoid placing secrets in these business fields. If delivery is uncertain, it stops and asks you to inspect the original session rather than risk duplicate work.
+- **Settings -> Plugins -> Paseo Hook Actions -> 规则配置**: toggle **启用自动规则** under **插件设置**, manage reusable actions under **动作管理** and webhook/MCP targets under **管理通知目标和 MCP 服务**, edit **失败规则** and **其他事件规则**, and test drafts with **预览匹配**. Drag the row grip (or activate it via tap/keyboard) in edit mode to reorder priority, then select **保存更改** to apply.
+- **Agent panel (规则执行状态)**: inspect the current incident and latest 20 executions, manually retry a confirmed limit error, release uncertain workflow locks, or cancel pending automatic work.
+- **Slash commands**:
+  - `/hook-input <task>`: submit a task with a verifiable user-input receipt for success follow-up model prompts (pure feedback rules on completed turns work without this command).
+  - `/turn-limit-status`, `/turn-limit-retry`, `/turn-limit-cancel`: inspect, retry, or cancel recovery actions.
 
-Search and filter rules in the settings screen. Select **新增规则** (Add rule) to create a rule, or **编辑** (Edit) to modify, enable, disable, delete, or reorder existing rules. Changes take effect when you select **保存更改** (Save changes). **取消** (Cancel) discards the shared draft.
+## Safety and storage
 
-In edit mode, drag the grip at the end of a row to change its priority. On phones, hold the grip briefly before dragging. The highlighted drop position shows where the rule will move. Tap or keyboard-activate the grip to choose a position in the complete list, including rules hidden by filters. Only the first enabled matching rule runs, except timeout escalation: each matching timeout rule can fire once per turn/request, in priority order when due.
-
-Recovery timeouts and recovery frequency limits are internal safeguards. Success prompts have a separate configurable hourly limit per rule and agent. Notes use zero model turns. Their defaults remain a two-minute compact wait, a ten-minute prompt/continuation observation window, and three recovery attempts per session per hour. Previously saved values remain effective and are preserved when saving rules or toggling automatic rules.
-
-Conditions match provider, error code, or error text using equality, inequality, case-insensitive contains, wildcard, or JavaScript regex. Conditions within a group use AND; groups use OR. Each rule can contain up to eight ordered actions. The `command` action supports `/compact`. Both `prompt` and `continue` wait for the corresponding turn by default. A final message can finish on SDK acceptance. `continue` starts with a suggested continuation prompt. Each compact step acquires its own concurrency slot and releases it after compaction and the settling window; later prompts do not hold that slot. Existing v1 settings and legacy rule formats remain supported. The `metadata.set` action writes named JSON values under the plugin’s custom namespace. Later hooks can read typed `metadata.custom.<string|number|boolean|json>.<key>` selectors; `metadata.customStatus` remains compatible. See [rule configuration and examples](RULES.md).
+- Background agents are skipped. Only the first enabled matching rule runs per event, except timeout escalations (`slowTurn` / `slowRequest`), where each due rule can fire once per turn or request in priority order.
+- Permission auto-responses apply only to `tool` requests and re-validate the live request snapshot, options, workspace, and rule immediately before submission. Invalid or oversized request fields block automatic responses.
+- Journals, workflow locks, and execution history are stored under `$PASEO_HOME/plugin-data/paseo-turn-limit-recovery/` (mode `0700` directories, mode `0600` files). Matched rule snapshots and selected request facts (commands, paths, URLs, option labels) are persisted; full chat history, raw permission input objects, and resolved connection credentials are not written to disk.
+- Uncertain deliveries are never retried automatically. Internal recovery safeguards default to a 2-minute compact timeout, 10-minute resume observation window, 2 concurrent compactions, and 3 recoveries per session per hour.
 
 ## Documents
 
 - [Hooks, actions, and configurable parameters (Chinese)](HOOKS-ACTIONS.zh-CN.md)
-- [Configuration UI naming and copy review (Chinese)](CONFIG-UI-COPY-REVIEW.zh-CN.md)
-- [Dropdown localization and option help: implemented design (Chinese)](DROPDOWN-LOCALIZATION.zh-CN.md)
-- [Detailed design (Chinese)](DESIGN.md)
-- [Implementation notes (Chinese)](IMPLEMENTATION.md)
+- [Rule configuration, examples, and compatibility (Chinese)](RULES.md)
+- [Architecture and recovery design (Chinese)](DESIGN.md)
+- [Standalone H5 settings preview](preview/README.md)
 
 ## Validation
 
-Run `npm run typecheck`, `npm test`, `npm run build:preview`, and `npm run test:smoke`. The smoke test requires the `paseo` CLI, starts an isolated daemon and fake Codex app-server, and makes no provider network requests.
+```sh
+npm run typecheck
+npm test
+npm run build:preview
+npm run test:install
+npm run test:smoke
+```
+
+`test:install` verifies that a clean release checkout without `node_modules` builds and runs on an isolated Paseo daemon. `test:smoke` starts an isolated daemon and fake Codex app-server without external provider network requests. Both require the `paseo` CLI.
