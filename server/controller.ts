@@ -5,7 +5,7 @@ import { messageIds } from "./prompt-tracker";
 import { boundList, failureFields, renderActions, resolveFailure } from "../shared/hook-actions";
 import { runThresholdCompact } from "./compact";
 import { randomUUID } from "node:crypto";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./sdk-types";
 import type { RecoverySettings, RecoveryStatus } from "../shared/contracts";
 import { isCompactAction, isSessionUpdate, matchRecoveryRule, matchesRuleError, stepIdentity } from "../shared/rules";
 import { assertIdle, assertUsable, bounded, configHash, Inbox, inputTurnId, latestInput, runRecovery, stable, Stop, userSeq } from "./recovery";

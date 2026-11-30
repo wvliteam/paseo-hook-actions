@@ -2,7 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { EventRuntime } from "./server/event-runtime";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./server/sdk-types";
 import { Controller } from "./server/controller";
 import { sessionFor } from "./server/paseo-session";
 import { Store } from "./server/store";

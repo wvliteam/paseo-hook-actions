@@ -1,4 +1,4 @@
-import type { McpServerConfig } from "@getpaseo/protocol/agent-types";
+import type { McpServerConfig } from "./sdk-types";
 import type { Target } from "../shared/hook-actions";
 export function connectionValues(values: Target["headers"], header = false): Record<string, string> {
   return Object.fromEntries(Object.entries(values ?? {}).map(([key, value]) => {

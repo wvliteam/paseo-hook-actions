@@ -1,4 +1,4 @@
-import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import type { JsonValue } from "./sdk-types";
 import type { HookAction } from "../shared/hook-actions";
 import { metadataJsonValue, metadataKeySchema } from "../shared/metadata";
 import { bounded } from "./recovery";

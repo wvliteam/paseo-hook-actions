@@ -1,4 +1,4 @@
-import type { PaseoAgent, PaseoAgentHandle, PaseoAgentTimelineEvent } from "@getpaseo/client";
+import type { PaseoAgent, PaseoAgentHandle, PaseoAgentTimelineEvent } from "./sdk-types";
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
 export type TurnEvent = PluginHookEvents["agent.turn.after"];
 export type Page = Awaited<ReturnType<PaseoAgentHandle["timeline"]["refetch"]>>;

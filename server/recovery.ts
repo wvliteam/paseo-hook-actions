@@ -4,7 +4,7 @@ import { isCompactAction, isSessionUpdate, isFeedback, stepIdentity } from "../s
 import { deliverFeedback } from "./feedback";
 import { writeMetadata } from "./metadata";
 import { DeliveryUncertain } from "./types";
-import type { PaseoAgent } from "@getpaseo/client";
+import type { PaseoAgent } from "./sdk-types";
 import type { Phase, RecoverySettings } from "../shared/contracts";
 import { matchesRuleError, type RecoveryRule } from "../shared/rules";
 import { hash, type Journal, type Store } from "./store";

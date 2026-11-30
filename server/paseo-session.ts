@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./sdk-types";
 import { STATUS_KEY, type RecoveryStatus } from "../shared/contracts";
 import type { Session } from "./types";
 

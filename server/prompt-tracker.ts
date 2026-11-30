@@ -1,6 +1,6 @@
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./sdk-types";
 import type { RecoverySettings } from "../shared/contracts";
 import { executionSchema, type Execution } from "../shared/hook-actions";
 import { assertIdle, bounded, latestInput } from "./recovery";

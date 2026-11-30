@@ -23,6 +23,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit && tsc --noEmit -p preview/tsconfig.json",
     "test": "tsx --test tests/*.test.ts",
+    "test:install": "tsx tests/install-smoke.ts",
     "test:smoke": "tsx tests/daemon-smoke.ts",
     "preview:h5": "vite --config preview/vite.config.ts",
     "build:preview": "vite build --config preview/vite.config.ts"
