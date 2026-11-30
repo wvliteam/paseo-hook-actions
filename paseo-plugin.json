@@ -1,9 +1,15 @@
 {
   "id": "paseo-turn-limit-recovery",
+  "name": "Paseo Hook Actions",
+  "description": "Configure hook-triggered actions, error recovery chains, permission responses, notifications, and startup instructions for Paseo agents.",
   "icon": "assets/icon.png",
-  "media": [],
+  "media": ["assets/screenshot-settings.png"],
   "requirements": {
     "paseo": ">=0.17.4"
   },
-  "name": "Paseo Hook Actions"
+  "translations": {
+    "zh-CN": {
+      "description": "为 Paseo agent 配置基于 Hook 触发的自动化规则、错误恢复链、权限回应、通知与启动配置。"
+    }
+  }
 }
