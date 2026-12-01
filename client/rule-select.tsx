@@ -3,6 +3,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { useSelectTooltip } from "./select-tooltip";
+import { isHovered, withAlpha } from "./ui-primitives";
 import { onEscape } from "./web";
 
 type Theme = PluginSurfaceProps["theme"];
@@ -91,7 +92,7 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
     {...triggerKeyProps}
     onPress={() => openMenu(false)}
     style={state => {
-      const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+      const hovered = isHovered(state);
       return {
         width: "100%",
         minWidth: 0,
@@ -168,7 +169,7 @@ function SelectOptions({ menu, placement, theme, close }: { menu: OpenSelect; pl
   return <View ref={menuRef} collapsable={false} testID="rule-select-options" style={{
     position: "absolute", ...placement, zIndex: 1, elevation: 6,
     borderWidth: 1, borderColor: colors.border, borderRadius: 8, overflow: "hidden", backgroundColor: colors.surface0,
-    boxShadow: "0 1px 3px rgba(0, 0, 0, 0.12), 0 4px 12px rgba(0, 0, 0, 0.14)",
+    boxShadow: `0 1px 3px ${withAlpha(colors.foreground, 0.12)}, 0 4px 12px ${withAlpha(colors.foreground, 0.14)}`,
   }}>
     <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled bounces={false} style={{ minHeight: 0 }} onScrollBeginDrag={tooltip.dismiss}>
       {menu.options.map((option, index) => <Pressable key={option.value} ref={node => { if (node) rows.current.set(option.value, node); else rows.current.delete(option.value); }}

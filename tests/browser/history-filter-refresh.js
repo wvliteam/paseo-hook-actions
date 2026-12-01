@@ -26,7 +26,7 @@ async page => {
     await button("刷新记录").click();
     await page.getByRole("button", { name: /permission-only/ }).waitFor();
     await page.getByRole("button", { name: /completed-only/ }).waitFor();
-    await page.getByRole("button", { name: /权限请求待处理/ }).click();
+    await page.getByRole("button", { name: /请求待处理时/ }).click();
     await page.getByRole("button", { name: /permission-only/ }).waitFor();
     if (await page.getByRole("button", { name: /completed-only/ }).count()) throw new Error("所选事件筛选未生效");
 

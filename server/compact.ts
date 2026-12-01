@@ -1,5 +1,6 @@
 import type { RecoverySettings } from "../shared/contracts";
-import { assertIdle, assertUsable, bounded, configHash, executeCompact, Inbox, timelineScanner } from "./recovery";
+import { isCompletePage } from "./prompt-tracker";
+import { assertIdle, assertUsable, bounded, executeCompact, Inbox, sessionConfigHash, timelineScanner } from "./recovery";
 import { DeliveryUncertain, type Live, type Session } from "./types";
 
 export async function runThresholdCompact(
@@ -9,7 +10,7 @@ export async function runThresholdCompact(
   const initial = await bounded(session.snapshot(), signal);
   assertUsable(initial, settings);
   assertIdle(initial);
-  const expectedConfig = configHash(initial);
+  const expectedConfig = sessionConfigHash(initial);
   let inbox: Inbox | undefined;
   const waiting: Live[] = [];
   let overflow = false;
@@ -22,8 +23,7 @@ export async function runThresholdCompact(
   try {
     await bounded(observation.ready, signal);
     const baseline = await bounded(session.page(), signal);
-    if (baseline.error || baseline.reset || baseline.gap || baseline.staleCursor || baseline.hasNewer ||
-        !baseline.epoch || !Number.isSafeInteger(baseline.window.maxSeq) || overflow) {
+    if (!isCompletePage(baseline) || !baseline.epoch || !Number.isSafeInteger(baseline.window.maxSeq) || overflow) {
       throw new Error("无法核对压缩前的时间线");
     }
     const state = { epoch: baseline.epoch, baselineSeq: baseline.window.maxSeq, failedTurnId: null,
@@ -39,7 +39,7 @@ export async function runThresholdCompact(
       active.guard();
       const current = await bounded(session.snapshot(), signal);
       assertUsable(current, settings);
-      if (current.workspaceId !== initial.workspaceId || configHash(current) !== expectedConfig) throw new Error("会话配置或工作区已变更");
+      if (current.workspaceId !== initial.workspaceId || sessionConfigHash(current) !== expectedConfig) throw new Error("会话配置或工作区已变更");
       await scan();
       active.guard();
       return current;

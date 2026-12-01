@@ -2,10 +2,10 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
 import { canAppendAction, canPlaceActions, canonicalType, completionFor } from "../shared/action-bindings";
 import { bindShortcut, shortcutIdFor, shortcutIssue, templateTimings, type ActionTemplate } from "../shared/action-templates";
-import { builtinTools } from "../shared/builtin-tools";
+import { builtinToolNames, builtinTools } from "../shared/builtin-tools";
 import { eventNames, type HookEvent } from "../shared/event-catalog";
 import { newHookAction, supportsAction, type HookAction, type Target } from "../shared/hook-actions";
-import { newAction, newStepId, stepIdentity } from "../shared/rules";
+import { isCompactAction, newAction, newStepId, stepIdentity } from "../shared/rules";
 import { actionLabels } from "./action-parameters";
 import { stepIssue } from "./hook-draft";
 import { RuleButton, RuleCard } from "./rule-form";
@@ -16,25 +16,36 @@ import { actionChoice } from "./select-copy";
 type Timing = HookEvent | "failed";
 type Choice = { value: string; label: string; description: string; action: HookAction; template?: ActionTemplate };
 
+const builtinToolMenuLabels: Record<typeof builtinToolNames[number], string> = {
+  session_context: "内置 · 添加会话信息工具",
+  hook_metadata_get: "内置 · 添加读取元数据工具",
+  hook_metadata_set: "内置 · 添加更新元数据工具",
+  hook_notify: "内置 · 添加 Webhook 通知工具",
+  hook_status: "内置 · 添加规则状态查询工具",
+};
+
 function systemActions(event: Timing): Choice[] {
-  return [
+  const toolChoices = builtinToolNames.map(name => ({
+    value: name === "session_context" ? "system:tool" : `system:tool:${name}`,
+    label: builtinToolMenuLabels[name],
+    action: { type: "tool" as const, name },
+    toolDescription: `${builtinTools[name].description} 工具名：${name}。`,
+  }));
+  const items: Array<{ value: string; label: string; action: HookAction; toolDescription?: string }> = [
     { value: "system:compact", label: "内置 · 压缩上下文", action: newAction("command") },
     { value: "system:continue", label: "内置 · 发送接续提示", action: event === "failed" ? newAction("continue") : newHookAction("continue") },
     { value: "system:note", label: "内置 · 添加时间线备注", action: newHookAction("note") },
     { value: "system:instruction", label: "内置 · 追加启动说明", action: newHookAction("instruction") },
-    { value: "system:tool", label: "内置 · 添加会话信息工具", action: { type: "tool" as const, name: "session_context" as const }, toolDescription: builtinTools.session_context.description + " 工具名：session_context。" },
-    { value: "system:tool:hook_metadata_get", label: "内置 · 添加读取元数据工具", action: { type: "tool" as const, name: "hook_metadata_get" as const }, toolDescription: builtinTools.hook_metadata_get.description + " 工具名：hook_metadata_get。" },
-    { value: "system:tool:hook_metadata_set", label: "内置 · 添加更新元数据工具", action: { type: "tool" as const, name: "hook_metadata_set" as const }, toolDescription: builtinTools.hook_metadata_set.description + " 工具名：hook_metadata_set。" },
-    { value: "system:tool:hook_notify", label: "内置 · 添加 Webhook 通知工具", action: { type: "tool" as const, name: "hook_notify" as const }, toolDescription: builtinTools.hook_notify.description + " 工具名：hook_notify。" },
-    { value: "system:tool:hook_status", label: "内置 · 添加规则状态查询工具", action: { type: "tool" as const, name: "hook_status" as const }, toolDescription: builtinTools.hook_status.description + " 工具名：hook_status。" },
+    ...toolChoices,
     { value: "system:deny", label: "内置 · 拒绝工具权限", action: newHookAction("permission") },
-  ].map(({ toolDescription, ...choice }) => ({ ...choice, description: toolDescription ?? ((choice.value === "system:deny" ? "以拒绝应答当前工具权限请求。" : "") + actionChoice(choice.action.type).description) }));
+  ];
+  return items.map(({ toolDescription, ...choice }) => ({ ...choice, description: toolDescription ?? ((choice.value === "system:deny" ? "以拒绝应答当前工具权限请求。" : "") + actionChoice(choice.action.type).description) }));
 }
 
 // Only the fixed, scalar system defaults can be identified by their exact parameters.
 // User shortcuts are always identified by their persisted ID.
 function systemSignature(action: HookAction) {
-  const normalized = action.type === "compact" ? { ...action, type: "command", command: "compact" } : action;
+  const normalized = isCompactAction(action) ? { ...action, type: "command", command: "compact" } : action;
   const params = Object.entries(normalized).filter(([key, value]) => key !== "stepId" && value !== undefined &&
     !(key === "completion" && value === "turn_finished"));
   return JSON.stringify(params.sort(([left], [right]) => left.localeCompare(right)));

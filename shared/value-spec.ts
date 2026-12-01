@@ -69,6 +69,7 @@ export function resolveValueSpec(spec: ValueSpec, event: Event, facts: Facts, ex
     if (part.kind === "text") return part.value;
     const value = read(part.fieldId);
     if (value === null) throw new Error("缺少字段 " + part.fieldId + " 的模板值");
+    if (part.fieldId === "wait.minutes" && typeof value === "number") return String(Number(value.toFixed(1)));
     return typeof value === "object" ? JSON.stringify(value) : String(value);
   }).join("");
 }

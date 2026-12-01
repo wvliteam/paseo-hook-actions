@@ -3,7 +3,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useState, type ReactNode } from "react";
 import { Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { useCloseRuleMenu } from "./rule-select";
-import { withAlpha } from "./ui-primitives";
+import { isHovered, UiButton, withAlpha } from "./ui-primitives";
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -23,7 +23,7 @@ function WorkspaceScope({ ids, theme, change }: ScopeProps) {
   const row = (checked: boolean, name: ReactNode, onPress: () => void, key?: string) =>
     <Pressable key={key} accessibilityRole="checkbox" accessibilityState={{ checked }} aria-checked={checked} onPress={onPress}
       style={state => {
-        const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+        const hovered = isHovered(state);
         return {
           minHeight: 42,
           flexDirection: "row",
@@ -43,7 +43,7 @@ function WorkspaceScope({ ids, theme, change }: ScopeProps) {
     <Pressable accessibilityRole="button" accessibilityLabel="工作区范围" accessibilityState={{ expanded: open }} aria-expanded={open}
       onPress={() => { closeMenu(); setOpen(!open); }}
       style={state => {
-        const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+        const hovered = isHovered(state);
         return {
           minHeight: 44,
           flexDirection: "row",
@@ -84,27 +84,8 @@ export function RuleInput({ label, value, onChange, theme, disabled = false, mul
       backgroundColor: colors.surface0, color: colors.foreground, fontFamily: monospace ? "monospace" : undefined, fontSize: monospace ? 12 : 13, lineHeight: monospace ? 18 : 19 }} />;
 }
 
-export function RuleButton({ label, onPress, theme, disabled = false }: {
-  label: string; onPress(): void; theme: Theme; disabled?: boolean;
-}) {
-  const closeMenu = useCloseRuleMenu();
-  const colors = theme.colors;
-  return <Pressable accessibilityRole="button" disabled={disabled} onPress={() => { closeMenu(); onPress(); }}
-    style={state => {
-      const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
-      return {
-        minHeight: 38,
-        justifyContent: "center",
-        paddingHorizontal: 12,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: hovered && !disabled ? withAlpha(colors.foregroundMuted, 0.45) : colors.border,
-        backgroundColor: state.pressed ? colors.surface2 : hovered ? colors.surface1 : colors.surface0,
-        opacity: disabled ? 0.45 : 1,
-      };
-    }}>
-    <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "500" }}>{label}</Text>
-  </Pressable>;
+export function RuleButton(props: { label: string; onPress(): void; theme: Theme; disabled?: boolean }) {
+  return <UiButton {...props} minHeight={38} />;
 }
 
 export function RuleCard({ theme, children }: { theme: Theme; children: ReactNode }) {
@@ -140,7 +121,7 @@ export function ConditionGroups<T>({ groups, theme, compact, disabled = false, a
               onDelete(groupIndex, conditionIndex);
             }}
             style={state => {
-              const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+              const hovered = isHovered(state);
               return {
                 flexGrow: 0,
                 flexShrink: 0,
@@ -203,7 +184,7 @@ export function RuleForm({ id, enabled, workspaceIds, theme, disabled = false, o
     <Pressable accessibilityRole="checkbox" accessibilityLabel="启用规则" accessibilityState={{ checked: enabled, disabled }} aria-checked={enabled} disabled={disabled}
       onPress={() => { closeMenu(); onEnabled(!enabled); }}
       style={state => {
-        const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+        const hovered = isHovered(state);
         return {
           minHeight: 46,
           flexDirection: "row",
@@ -259,7 +240,7 @@ export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme,
     <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8, paddingTop: 14, borderTopWidth: 1, borderColor: colors.border }}>
       <Pressable accessibilityRole="button" onPress={onCancel}
         style={state => {
-          const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+          const hovered = isHovered(state);
           return {
             minHeight: 38,
             justifyContent: "center",
@@ -274,7 +255,7 @@ export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme,
       </Pressable>
       <Pressable accessibilityRole="button" disabled={disabled} onPress={onConfirm}
         style={state => {
-          const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+          const hovered = isHovered(state);
           return {
             minHeight: 38,
             justifyContent: "center",

@@ -1,12 +1,12 @@
 import { chainIssue } from "../shared/action-bindings";
-import { boundList, failureFields } from "../shared/hook-actions";
-import { isCompactAction, isSessionUpdate, isFeedback, stepIdentity } from "../shared/rules";
-import { deliverFeedback } from "./feedback";
-import { writeMetadata } from "./metadata";
+import type { Facts } from "../shared/event-catalog";
+import { boundList, failureFields, type ActionList } from "../shared/hook-actions";
+import { evaluateRecoveryRule, isCompactAction, isSessionUpdate, matchesRuleError, stepIdentity, type RecoveryRule, type RuleError } from "../shared/rules";
+import { NOTIFY_QUOTA_EXCEEDED, performSessionUpdate } from "./feedback";
+import { isCompletePage } from "./prompt-tracker";
 import { DeliveryUncertain } from "./types";
 import type { PaseoAgent } from "./sdk-types";
 import type { Phase, RecoverySettings } from "../shared/contracts";
-import { matchesRuleError, type RecoveryRule } from "../shared/rules";
 import { hash, type Journal, type Store } from "./store";
 import type { Entry, Live, Session, TurnEvent } from "./types";
 
@@ -21,8 +21,24 @@ export function stable(value: unknown): string {
   }
   return JSON.stringify(value) ?? "null";
 }
-export function configHash(agent: PaseoAgent) {
+export function sessionConfigHash(agent: PaseoAgent) {
   return hash(stable([agent.provider, agent.cwd, agent.model, agent.currentModeId, agent.thinkingOptionId, agent.options, agent.persistence]));
+}
+export function ruleVersion(rule: { actionListId?: string }, actionLists: ActionList[]) {
+  return hash(stable([rule, boundList(rule, actionLists)]));
+}
+export function matchRecoveryRule(
+  rules: RecoveryRule[], provider: string, error: RuleError | readonly RuleError[], workspaceId?: string | null, facts?: Facts,
+): RecoveryRule | undefined {
+  const errors = "message" in error ? [error] : error;
+  return rules.find(rule => evaluateRecoveryRule(rule, provider, errors, workspaceId, facts ?? { "workspace.id": workspaceId, "outcome.kind": "failed", "outcome.error.code": errors[0]?.code }).matches);
+}
+export function hasUnconfirmedSubmission(record: Pick<Journal, "phase" | "compactSentAt" | "resumeSentAt" | "steps">): boolean {
+  if (record.steps?.length) return record.steps.some(step => step.submission !== undefined && step.state !== "已完成");
+  return Boolean(
+    (record.compactSentAt && ["compact_dispatching", "compact_waiting", "settling"].includes(record.phase)) ||
+    (record.resumeSentAt && ["resume_dispatching", "resume_waiting", "awaiting_permission"].includes(record.phase)),
+  );
 }
 export const userSeq = (entries: Entry[]) => Math.max(-1, ...entries.filter(e => e.item.type === "user_message").map(e => e.seqEnd));
 export const latestInput = (entries: Entry[]) => entries.filter(e =>
@@ -168,7 +184,7 @@ export function timelineScanner(session: Session, inbox: Inbox, signal: AbortSig
   return async () => {
     for (let pages = 0; pages < 20; pages++) {
       const page = await bounded(session.after(epoch, cursor), signal);
-      if (page.error || page.epoch !== epoch || page.reset || page.staleCursor || page.gap ||
+      if (!isCompletePage(page, { allowNewer: true }) || page.epoch !== epoch ||
           (page.endCursor && (page.endCursor.epoch !== epoch || !Number.isSafeInteger(page.endCursor.seq)))) {
         throw new Stop("uncertain", "时间线窗口已失效，未继续发送消息");
       }
@@ -245,7 +261,7 @@ export async function runRecovery(
     const settings = await readSettings();
     if (!settings.enabled) throw new Stop("paused", "自动恢复已关闭");
     const currentRule = settings.rules.find(value => value.id === rule.id);
-    if (!currentRule || !currentRule.enabled || (record.ruleConfigHash ? hash(stable([currentRule, boundList(currentRule, settings.actionLists)])) !== record.ruleConfigHash : stable(currentRule) !== stable(rule))) {
+    if (!currentRule || !currentRule.enabled || (record.ruleConfigHash ? ruleVersion(currentRule, settings.actionLists) !== record.ruleConfigHash : stable(currentRule) !== stable(rule))) {
       throw new Stop("paused", "恢复规则发生变化，已停止后续自动动作");
     }
     if (signal.aborted) throw new Stop("paused", "自动恢复已取消");
@@ -274,7 +290,7 @@ export async function runRecovery(
     const agent = await read(session.snapshot());
     assertUsable(agent, settings);
     if (rule.workspaceIds && !rule.workspaceIds.includes(agent.workspaceId ?? "")) throw new Stop("paused", "会话工作区发生变化");
-    if (configHash(agent) !== record.configHash) throw new Stop("paused", "会话配置发生变化，已暂停自动续执行");
+    if (sessionConfigHash(agent) !== record.configHash) throw new Stop("paused", "会话配置发生变化，已暂停自动续执行");
     await scan(); inbox.guard();
     return agent;
   };
@@ -305,7 +321,7 @@ export async function runRecovery(
         const agent = await fence();
         const current = await checkSettings();
         if (action.type === "notify" && action.maxPerHour !== undefined &&
-            (!options.reserveNotification || !await options.reserveNotification(action.maxPerHour))) throw new Stop("paused", "通知已达到此规则每小时上限");
+            (!options.reserveNotification || !await options.reserveNotification(action.maxPerHour))) throw new Stop("paused", NOTIFY_QUOTA_EXCEEDED);
         const status = record.steps?.[actionIndex];
         const delivery = "tlr-feedback-" + record.incidentId + "-" + stepIdentity(action, actionIndex);
         if (status) { status.deliveryId = delivery; status.submission = "unknown"; status.state = "反馈提交结果待确认"; }
@@ -313,10 +329,15 @@ export async function runRecovery(
         try {
           await fence();
           if (signal.aborted) throw new Stop("paused", "自动恢复已取消");
-          if (action.type === "metadata.set") await writeMetadata(session, action, signal, agent.workspaceId ?? null);
-          else if (isFeedback(action)) await deliverFeedback(action, delivery, current, signal, "failed", session.id, (id, text) => session.appendNote(id, text));
+          await performSessionUpdate(action, {
+            session, delivery, config: current, signal, event: "failed", agentId: session.id,
+            workspaceId: agent.workspaceId ?? null, append: (id, text) => session.appendNote(id, text),
+          });
         } catch (error) {
-          if (status) status.state = error instanceof Error ? error.message : "反馈失败";
+          if (status) {
+            status.state = error instanceof Error ? error.message : "反馈失败";
+            if (!(error instanceof DeliveryUncertain)) delete status.submission;
+          }
           if (error instanceof DeliveryUncertain) throw new Stop("uncertain", error.message);
           throw error;
         }
@@ -387,7 +408,18 @@ export async function runRecovery(
                 messageHash: hash(outcome.error.message), code: outcome.error.code,
               };
             }
-            if (outcome.kind === "failed" && matchesRuleError(rule, outcome.error, record.provider, failureFields({ ...agent, turnId: record.resumeTurnId, error: outcome.error }))) throw new Stop("tripped", "续执行仍命中此恢复规则，已停止自动循环");
+            if (outcome.kind === "failed") {
+              const errorCandidates = [outcome.error];
+              if (agent.lastError && outcome.error.message &&
+                  (agent.lastError.includes(outcome.error.message) || outcome.error.message.includes(agent.lastError))) {
+                errorCandidates.push({ message: agent.lastError });
+              }
+              const facts = failureFields({ ...agent, turnId: record.resumeTurnId,
+                error: { ...outcome.error, message: errorCandidates.at(-1)!.message } });
+              if (errorCandidates.some(candidate => matchesRuleError(rule, candidate, record.provider, facts))) {
+                throw new Stop("tripped", "续执行仍命中此恢复规则，已停止自动循环");
+              }
+            }
             throw new Stop("paused", outcome.kind === "canceled" ? "续执行已被取消" : "续执行出现其他错误，未自动重试");
           }
         }
@@ -401,8 +433,14 @@ export async function runRecovery(
     }
     await step("recovered");
   } catch (error) {
-    const phase = error instanceof Stop ? error.phase : (record.compactSentAt || record.resumeSentAt) ? "uncertain" : "paused";
-    const reason = error instanceof Stop ? error.message : "恢复操作无法确认完成，未自动重发；请检查插件日志和会话状态";
+    const unconfirmed = hasUnconfirmedSubmission(record);
+    const abortedOrDisabled = signal.aborted || (error instanceof Stop && error.message === "自动恢复已关闭");
+    const phase = error instanceof Stop
+      ? (error.phase === "paused" && unconfirmed && abortedOrDisabled ? "uncertain" : error.phase)
+      : (unconfirmed ? "uncertain" : "paused");
+    const reason = error instanceof Stop
+      ? (phase === "uncertain" && error.phase === "paused" ? "已停止自动续执行，但已提交的操作结果待确认，请核对原会话" : error.message)
+      : "恢复操作无法确认完成，未自动重发；请检查插件日志和会话状态";
     await step(phase, reason);
     if (!(error instanceof Stop)) console.error("Recovery operation failed", { agentId: record.agentId, phase });
   } finally { unsubscribe?.(); }

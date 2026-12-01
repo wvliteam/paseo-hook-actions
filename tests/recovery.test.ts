@@ -11,7 +11,8 @@ import { RESUME_PROMPT } from "../server/recovery";
 import type { Entry, Live, Page, Session, TurnEvent } from "../server/types";
 import { migratePreferences, settingsSchema, type RecoverySettings, type RecoveryStatus } from "../shared/contracts";
 import { isTurnLimit, LIMIT_CODE } from "../shared/error";
-import { DEFAULT_RECOVERY_RULES, matchRecoveryRule, recoveryRulesSchema } from "../shared/rules";
+import { DEFAULT_RECOVERY_RULES, recoveryRulesSchema } from "../shared/rules";
+import { matchRecoveryRule } from "../server/recovery";
 
 const failure = JSON.stringify({ error: { code: LIMIT_CODE, message: "limit" } });
 class FakeSession implements Session {
@@ -152,6 +153,16 @@ test("migration preserves all previously accepted provider values and global set
   assert.deepEqual(migrated.rules[0].providers, providers);
   assert.deepEqual({ ...migrated, rules: undefined }, { ...settingsSchema.parse(original), rules: undefined });
   assert.equal(matchRecoveryRule(migrated.rules, " codex ", { message: failure })?.id, "codex-turn-limit");
+});
+test("version 8 raises only the previous default compaction timeout", () => {
+  const timeout = (values: unknown, fromVersion: number) => settingsSchema.parse(migratePreferences(values, fromVersion)).compactTimeoutMs;
+  const stored = { ...settingsSchema.parse({}), compactTimeoutMs: 120000 };
+  assert.equal(settingsSchema.parse({}).compactTimeoutMs, 600000);
+  assert.equal(timeout(stored, 7), 600000);
+  assert.equal(timeout({ rules: [], compactTimeoutMs: 120000 }, 4), 600000);
+  assert.equal(timeout({}, 1), 600000);
+  assert.equal(timeout({ ...stored, compactTimeoutMs: 300000 }, 7), 300000);
+  assert.equal(timeout(stored, 8), 120000);
 });
 test("same agent compact then exactly one correlated continuation", async t => {
   const { store, controller, session } = await setup(t);

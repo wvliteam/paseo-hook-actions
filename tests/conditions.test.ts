@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { conditionGroupsSchema, matchConditions } from "../shared/conditions";
-import { DEFAULT_RECOVERY_RULES, initialConditions, matchRecoveryRule, recoveryRulesSchema, ruleExpression, ruleProviderSummary } from "../shared/rules";
+import { DEFAULT_RECOVERY_RULES, initialConditions, recoveryRulesSchema, ruleExpression, ruleProviderSummary } from "../shared/rules";
+import { matchRecoveryRule } from "../server/recovery";
 
 test("groups use AND within a group and OR between groups", () => {
   const groups = conditionGroupsSchema.parse([

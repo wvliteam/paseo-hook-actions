@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fieldDefinition, fieldKeys, readField, projectFields, testPredicate, requestFieldKeys } from "../shared/event-catalog";
 import { eventFields, failureFields, renderActions, hookMatches } from "../shared/hook-actions";
-import { matchRecoveryRule, recoveryRuleSchema } from "../shared/rules";
+import { recoveryRuleSchema } from "../shared/rules";
+import { matchRecoveryRule } from "../server/recovery";
 import { CUSTOM_STATUS_KEY } from "../shared/plugin-id";
 
 test("registered hook paths handle literal metadata keys, branches and fixed indices", () => {

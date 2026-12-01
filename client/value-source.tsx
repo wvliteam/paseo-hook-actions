@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
-import { fields } from "../shared/event-catalog";
+import { fieldForKey } from "../shared/event-catalog";
 import { parameterFieldMatches, templateSpec, templateText, type ValueSpec, type ValueType } from "../shared/value-spec";
 import { RuleInput } from "./rule-form";
 import { RuleSelect } from "./rule-select";
@@ -37,7 +37,7 @@ export function ValueSourceEditor({ label, value, expectedType, fieldIds, theme,
     </View>}
     {value.kind === "literal" && literalControl}
     {value.kind === "field" && <EventFieldPicker label="选择字段" value={value.fieldId} expectedType={expectedType}
-      options={compatible.map(id => ({ value: id, label: fields[id].label }))}
+      options={compatible.map(id => ({ value: id, label: fieldForKey(id)?.label ?? id }))}
       theme={theme}
       onSelect={fieldId => change({ kind: "field", fieldId })} />}
     {value.kind === "template" && <>

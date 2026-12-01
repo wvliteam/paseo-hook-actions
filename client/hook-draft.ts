@@ -1,6 +1,6 @@
 import { conditionSchema, type RuleCondition } from "../shared/conditions";
 import { initialConditions, type RecoveryAction, type RecoveryRule } from "../shared/rules";
-import { chainIssue } from "../shared/action-bindings";
+import { canonicalType, chainIssue } from "../shared/action-bindings";
 import { actionParameterIssue, type HookAction, type HookRule, type ActionList } from "../shared/hook-actions";
 import { canonicalPredicate, conditionValueIssue, defaultTests, eventActions, fieldDefinition, operators, timings, type HookEvent, type Predicate } from "../shared/event-catalog";
 
@@ -10,7 +10,7 @@ export function conditionIssue(event: HookEvent, test: Predicate) {
 }
 
 export function stepIssue(event: HookEvent | "failed", action: HookAction) {
-  const type = action.type === "compact" ? "command" : action.type;
+  const type = canonicalType(action);
   if (!(eventActions[event] as readonly string[]).includes(type)) return `${timings[event].label} 不支持动作 ${type}，请更换或删除此步骤。`;
   return actionParameterIssue(action, event);
 }
@@ -59,7 +59,7 @@ export function eventFromRecovery(rule: RecoveryRule, event: HookEvent) {
 }
 
 function recoveryAction(action: HookAction): action is RecoveryAction {
-  return (eventActions.failed as readonly string[]).includes(action.type === "compact" ? "command" : action.type);
+  return (eventActions.failed as readonly string[]).includes(canonicalType(action));
 }
 
 export function recoveryDraftActions(rule: RecoveryRule, lists: ActionList[]) {

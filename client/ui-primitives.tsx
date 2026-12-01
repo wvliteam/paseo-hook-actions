@@ -10,8 +10,13 @@ export type ChoiceOption<Value extends string = string> = {
   description?: string;
 };
 
+export function isHovered(state: unknown): boolean {
+  return !!state && typeof state === "object" && "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+}
+
 /** Derives a translucent RGBA tint from a hex color token so components stay theme-agnostic. */
 export function withAlpha(color: string, alpha: number): string {
+  if (typeof color !== "string") return "";
   const hex = color.trim();
   if (!hex.startsWith("#")) return color;
   const raw = hex.slice(1);
@@ -27,6 +32,29 @@ export function withAlpha(color: string, alpha: number): string {
     if (!Number.isNaN(r + g + b)) return `rgba(${r}, ${g}, ${b}, ${alpha})`;
   }
   return color;
+}
+
+export function UiButton({ label, onPress, theme, disabled = false, minHeight = 36 }: {
+  label: string; onPress(): void; theme: Theme; disabled?: boolean; minHeight?: number;
+}) {
+  const closeMenu = useCloseRuleMenu();
+  const colors = theme.colors;
+  return <Pressable accessibilityRole="button" disabled={disabled} onPress={() => { closeMenu(); onPress(); }}
+    style={state => {
+      const hovered = isHovered(state);
+      return {
+        minHeight,
+        justifyContent: "center",
+        paddingHorizontal: 12,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: hovered && !disabled ? withAlpha(colors.foregroundMuted, 0.45) : colors.border,
+        backgroundColor: state.pressed ? colors.surface2 : hovered ? colors.surface1 : colors.surface0,
+        opacity: disabled ? 0.45 : 1,
+      };
+    }}>
+    <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "500" }}>{label}</Text>
+  </Pressable>;
 }
 
 export function CountPill({ children, theme }: { children: ReactNode; theme: Theme }) {
@@ -185,7 +213,7 @@ export function SegmentedControl<Value extends string>({
               onValueChange(option.value);
             }}
             style={state => {
-              const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+              const hovered = isHovered(state);
               return {
                 minHeight: 32,
                 justifyContent: "center",
@@ -196,7 +224,7 @@ export function SegmentedControl<Value extends string>({
                 borderWidth: 1,
                 borderColor: selected ? colors.border : "transparent",
                 ...(selected && Platform.OS === "web"
-                  ? ({ boxShadow: "0 1px 2px rgba(15, 23, 42, 0.08)" } as ViewStyle)
+                  ? ({ boxShadow: `0 1px 2px ${withAlpha(colors.foreground, 0.08)}` } as ViewStyle)
                   : undefined),
               };
             }}
@@ -260,7 +288,7 @@ export function RadioGroup<Value extends string>({
                 onValueChange(option.value);
               }}
               style={state => {
-                const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+                const hovered = isHovered(state);
                 return {
                   minHeight: 44,
                   flexDirection: "row",

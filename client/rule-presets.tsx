@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { rulePresets, type RulePreset } from "../shared/rule-presets";
 import { useCloseRuleMenu } from "./rule-select";
-import { withAlpha } from "./ui-primitives";
+import { isHovered, withAlpha } from "./ui-primitives";
 
 export function RulePresetPicker({ selectedId, theme, compact, disabled = false, onApply }: {
   selectedId: string | null;
@@ -51,7 +51,7 @@ export function RulePresetPicker({ selectedId, theme, compact, disabled = false,
                 disabled={disabled}
                 onPress={() => { closeMenu(); onApply(preset); }}
                 style={state => {
-                  const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+                  const hovered = isHovered(state);
                   return {
                     flexGrow: 1,
                     flexBasis: compact ? "100%" : "47%",

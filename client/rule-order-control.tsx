@@ -3,6 +3,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PanResponder, Platform, Pressable, View, type ViewStyle } from "react-native";
 import { ruleDropTarget, type RuleFrame } from "./rule-order";
+import { isHovered, withAlpha } from "./ui-primitives";
 
 type Drag = { id: string; offset: number; targetId: string; after: boolean; frames: RuleFrame[] };
 type Session = { id: string; offset: number; frames: RuleFrame[] };
@@ -77,15 +78,16 @@ export function useRuleDrag(ids: string[], disabled: boolean, resetKey: string, 
       const target = ruleDropTarget(current.frames, current.id, current.offset);
       if (target.id !== current.id) latest.current.onMove(current.id, target.id);
     },
-    rowStyle(id: string): ViewStyle | undefined {
+    rowStyle(id: string, theme?: PluginSurfaceProps["theme"]): ViewStyle | undefined {
       const matchMedia = (globalThis as { matchMedia?: (query: string) => { matches: boolean } }).matchMedia;
       const reducedMotion = Platform.OS === "web" && !!matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
       if (!drag) return undefined;
       if (drag.id === id) {
+        const shadow = theme ? withAlpha(theme.colors.foreground, 0.16) : undefined;
         return {
           zIndex: 2, elevation: 6, opacity: 0.96,
           transform: [{ translateY: drag.offset }, ...(reducedMotion ? [] : [{ scale: 1.01 }])],
-          ...(Platform.OS === "web" ? { boxShadow: "0 10px 28px rgba(16, 24, 40, 0.16)" } as ViewStyle : undefined),
+          ...(Platform.OS === "web" && shadow ? { boxShadow: `0 10px 28px ${shadow}` } as ViewStyle : undefined),
         };
       }
       const frames = drag.frames;
@@ -197,7 +199,7 @@ export function RuleOrderHandle(props: HandleProps) {
         suppressClick.current = false;
       }}
       style={state => {
-        const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+        const hovered = isHovered(state);
         return {
           width: 36,
           height: 36,

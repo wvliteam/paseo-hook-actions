@@ -1,5 +1,6 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import type { PressableStateCallbackType } from "react-native";
+import { isHovered } from "./ui-primitives";
 
 export function settingsTableStyles({ colors }: PluginSurfaceProps["theme"], saving: boolean) {
   const row = { flexDirection: "row", alignItems: "center", paddingHorizontal: 14, gap: 14 } as const;
@@ -9,7 +10,7 @@ export function settingsTableStyles({ colors }: PluginSurfaceProps["theme"], sav
     heading: { color: colors.foregroundMuted, fontSize: 11, fontWeight: "600", letterSpacing: 0.3 },
     row: { ...row, minHeight: 62, paddingVertical: 10, backgroundColor: colors.surface0 },
     action: (state: PressableStateCallbackType) => {
-      const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+      const hovered = isHovered(state);
       return {
         width: 36,
         height: 36,

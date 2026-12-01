@@ -1,26 +1,27 @@
-import { writeMetadata } from "./metadata";
-import { isCompactAction, isFeedback } from "../shared/rules";
-import { deliverFeedback } from "./feedback";
+import { isCompactAction, isSessionUpdate, ruleInScope } from "../shared/rules";
+import { performSessionUpdate } from "./feedback";
 import { randomUUID } from "node:crypto";
-import { readFile, readdir, rm } from "node:fs/promises";
+import { readFile, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { types } from "node:util";
 import type { PaseoApi, PaseoAgent, AgentPermissionRequest, AgentPermissionResponse } from "./sdk-types";
 import type { PluginHookAgent, PluginHookEvents } from "@getpaseo/plugin/server";
 import type { RecoverySettings, RecoveryStatus } from "../shared/contracts";
-import { boundList, eventFields, hookActions, hookMatches } from "../shared/hook-actions";
-import { projectFields, requestFieldKeys, type HookEvent, type Facts } from "../shared/event-catalog";
+import { eventFields, hookActions, hookMatches } from "../shared/hook-actions";
+import { eventSpecificKeys, isObserverEvent, isRequestLaneEvent, projectFields, requestFieldKeys, type HookEvent, type Facts } from "../shared/event-catalog";
 import { failedToolDetails, PERMISSION_FIELDS_VERSION } from "../shared/event-projection";
 import type { Controller } from "./controller";
 import { requestLane, type HookRunner } from "./hook-runner";
+import { isCompletePage } from "./prompt-tracker";
 import { DeliveryUncertain } from "./types";
 import { sessionFor } from "./paseo-session";
-import { assertIdle, bounded, stable } from "./recovery";
+import { assertIdle, bounded, ruleVersion } from "./recovery";
 import { hash, writeAtomic, type Journal } from "./store";
 import type { Entry, Session } from "./types";
 
 type RequestEvent = PluginHookEvents["agent.permission.before"];
-type Reminder = { agent: PluginHookAgent; event: "slowRequest" | "slowTurn"; id: string; start: number; facts: Facts; fired?: string[] };
+type ReminderAgent = { id: string; background?: boolean };
+type Reminder = { agent: ReminderAgent; event: "slowRequest" | "slowTurn"; id: string; start: number; facts: Facts; fired?: string[] };
 type Observer = { close(): void; refresh(): void };
 function requestFacts(request: AgentPermissionRequest): Facts {
   return { ...projectFields({ request }, requestFieldKeys), "$requestFieldsVersion": PERMISSION_FIELDS_VERSION };
@@ -90,7 +91,7 @@ function permissionRuleVersion(settings: RecoverySettings, agent: PluginHookAgen
   if (!settings.enabled) return;
   const winner = settings.hookRules.find(rule => hookMatches(rule, "permission", agent.provider, agent.workspaceId,
     { ...eventFields(agent), ...facts }, settings.actionLists));
-  return winner && stable([winner, boundList(winner, settings.actionLists)]);
+  return winner && ruleVersion(winner, settings.actionLists);
 }
 function asHookAgent(agent: PaseoAgent): PluginHookAgent {
   return { id: agent.id, workspaceId: agent.workspaceId ?? null, title: agent.title, provider: agent.provider,
@@ -136,7 +137,7 @@ export class EventRuntime {
       for (const timer of this.timers.values()) clearTimeout(timer);
       this.timers.clear();
       await this.restore();
-      const rules = config.enabled ? config.hookRules.filter(r => r.enabled && ["contextHigh","toolFailed"].includes(r.event)) : [];
+      const rules = config.enabled ? config.hookRules.filter(r => r.enabled && isObserverEvent(r.event)) : [];
       if (!rules.length) {
         for (const observer of this.observers.values()) observer.close();
         this.observers.clear();
@@ -151,7 +152,20 @@ export class EventRuntime {
     }).catch(() => { if (!this.lifetime.signal.aborted) console.error("Unable to refresh event observers"); });
   }
   opened(agentId: string) { this.openIds.set(agentId, randomUUID()); }
+  private async pruneRequests() {
+    const dir = join(this.directory, "requests");
+    let names: string[];
+    try { names = await readdir(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return; }
+    const cutoff = Date.now() - 30 * 86400000;
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const path = join(dir, name);
+      const info = await stat(path).catch(() => null);
+      if (info && info.mtimeMs < cutoff) await rm(path, { force: true }).catch(() => {});
+    }
+  }
   private async restore() {
+    await this.pruneRequests();
     const dir = join(this.directory, "reminders");
     let names: string[];
     try { names = await readdir(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return; }
@@ -159,7 +173,7 @@ export class EventRuntime {
       const path = join(dir, name);
       const r = await readState<Reminder>(path);
       if (r) await this.enqueue(r.agent.id, signal => this.schedule(r, true, signal),
-        r.event === "slowRequest" ? requestLane(r.agent.id, r.id) : r.agent.id);
+        isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
     }
   }
   private reminderPath(agent: string, event: string, id: string) {
@@ -174,7 +188,7 @@ export class EventRuntime {
     if (r.agent.background || signal.aborted || this.lifetime.signal.aborted || this.timers.has(path)) return;
     const stored = await readState<Reminder>(path);
     if (existing && !stored) return;
-    const state = stored ?? r;
+    const state: Reminder = stored ?? { ...r, agent: { id: r.agent.id, background: r.agent.background } };
     const eligible = (config: RecoverySettings) => config.enabled ? config.hookRules.filter(rule => rule.enabled && rule.event === r.event && !state.fired?.includes(rule.id)) : [];
     const thresholds = (config: RecoverySettings) => eligible(config).flatMap(rule => rule.tests?.flatMap(group => group.filter(t => t.field === "wait.minutes" && t.op === "gte").map(t => Number(t.value))) ?? []);
     const config = await this.settings();
@@ -218,7 +232,7 @@ export class EventRuntime {
           if (due) arm(1);
           else if (next !== undefined) arm((next - minutes) * 60000);
           else await this.forget(path);
-        }, r.event === "slowRequest" ? requestLane(r.agent.id, r.id) : r.agent.id);
+        }, isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
       }, Math.min(2147483647, Math.max(1, Math.ceil(after))));
       timer.unref(); this.timers.set(path, timer);
     };
@@ -229,12 +243,14 @@ export class EventRuntime {
     let noteOrdinal = 0;
     return this.runner.dispatch(event, agent, identity, facts, async (action, delivery, config, signal, beforePermission) => {
       const sdk = this.api!.agents.ref(agent.id);
-      if (action.type === "metadata.set") return writeMetadata(sessionFor(this.api!, agent.id), action, signal, agent.workspaceId);
-      if (isFeedback(action)) return deliverFeedback(action, delivery, config, signal, event, agent.id, async (id, text) => {
-        const ordinal = noteOrdinal++;
-        const rowId = event === "permission" || event === "resolved"
-          ? "permission-" + hash(agent.id + "/" + identity) + (ordinal ? "-" + ordinal : "") : id;
-        await sdk.timeline.append({ type: "plugin", id: rowId, kind: "hook-note", version: 1, data: { text } });
+      if (isSessionUpdate(action)) return performSessionUpdate(action, {
+        session: sessionFor(this.api!, agent.id), delivery, config, signal, event, agentId: agent.id,
+        workspaceId: agent.workspaceId, append: async (id, text) => {
+          const ordinal = noteOrdinal++;
+          const rowId = event === "permission" || event === "resolved"
+            ? "permission-" + hash(agent.id + "/" + identity) + (ordinal ? "-" + ordinal : "") : id;
+          await sdk.timeline.append({ type: "plugin", id: rowId, kind: "hook-note", version: 1, data: { text } });
+        },
       });
       if (action.type === "permission") {
         const ruleVersion = permissionRuleVersion(config, agent, facts);
@@ -287,14 +303,14 @@ export class EventRuntime {
       }
       if (isCompactAction(action) && event === "contextHigh") {
         const session = sessionFor(this.api!, agent.id);
-        const winner = config.hookRules.find(r => hookMatches(r, event, agent.provider, agent.workspaceId, { ...eventFields(agent), ...facts }));
+        const winner = config.hookRules.find(r => hookMatches(r, event, agent.provider, agent.workspaceId, { ...eventFields(agent), ...facts }, config.actionLists));
         await this.controller.compact(session, delivery, signal, async () => {
           const now = await session.snapshot();
           const used = now.lastUsage?.contextWindowUsedTokens, max = now.lastUsage?.contextWindowMaxTokens;
           if (used === undefined || !max || now.workspaceId !== agent.workspaceId) return false;
           const next = await this.settings();
-          const current = next.hookRules.find(r => hookMatches(r, event, now.provider, now.workspaceId, { ...eventFields(now), "context.percent": 100 * used / max }));
-          return !!winner && !!current && next.enabled && stable([winner, hookActions(winner, config.actionLists)]) === stable([current, hookActions(current, next.actionLists)]);
+          const current = next.hookRules.find(r => hookMatches(r, event, now.provider, now.workspaceId, { ...eventFields(now), "context.percent": 100 * used / max }, next.actionLists));
+          return !!winner && !!current && next.enabled && ruleVersion(winner, config.actionLists) === ruleVersion(current, next.actionLists);
         });
         return "上下文已压缩";
       }
@@ -310,7 +326,7 @@ export class EventRuntime {
     return this.enqueue(safeEvent.agent.id, async signal => {
       const { agent } = safeEvent;
       const config = await this.settings();
-      if (agent.background || !config.enabled || !config.hookRules.some(r => r.enabled && ["permission", "resolved", "slowRequest"].includes(r.event))) return;
+      if (agent.background || !config.enabled || !config.hookRules.some(r => r.enabled && isRequestLaneEvent(r.event))) return;
       const path = this.requestPath(agent.id, requestId);
       if ((await readState<{ done: boolean }>(path))?.done) return;
       const facts = requestFacts(request);
@@ -328,13 +344,14 @@ export class EventRuntime {
       const old = await readState<{ facts?: Facts }>(path);
       if (!old) {
         const config = await this.settings();
-        if (agent.background || !config.enabled || !config.hookRules.some(r => r.enabled && ["resolved", "permission", "slowRequest"].includes(r.event))) return;
+        if (agent.background || !config.enabled || !config.hookRules.some(r => r.enabled && isRequestLaneEvent(r.event))) return;
       }
       await writeAtomic(path, { done: true, facts: old?.facts });
       await this.forget(this.reminderPath(agent.id, "slowRequest", requestId));
       await this.runner.resolved(agent.id, requestId, { behavior: resolution.behavior, selectedActionId: resolution.selectedActionId });
+      const resolutionKeys = eventSpecificKeys("resolved").filter(k => !requestFieldKeys.includes(k));
       await this.dispatch("resolved", agent, requestId, { ...old?.facts, "request.id": requestId,
-        ...projectFields({ resolution }, ["resolution", "resolution.selectedActionId", "resolution.message", "resolution.interrupt"]) }, signal);
+        ...projectFields({ resolution }, resolutionKeys) }, signal);
     }, requestLane(event.agent.id, event.requestId), true);
   }
   async started({ agent, turnId }: PluginHookEvents["agent.turn.before"]) {
@@ -351,7 +368,7 @@ export class EventRuntime {
       if (turnId) await this.forget(this.reminderPath(agent.id, "slowTurn", turnId));
       await this.watch(agent, signal);
       if (!signal.aborted) this.observers.get(agent.id)?.refresh();
-      if (turnId && outcome.kind === "canceled") await this.dispatch("canceled", agent, turnId, projectFields({ turnId, outcome }, ["turn.id", "cancel.reason", "outcome.kind"]), signal);
+      if (turnId && outcome.kind === "canceled") await this.dispatch("canceled", agent, turnId, projectFields({ turnId, outcome }, eventSpecificKeys("canceled")), signal);
     });
   }
   async recoveryStatus(status: RecoveryStatus & Partial<Pick<Journal, "steps" | "compactSentAt" | "resumeSentAt" | "rule">>, session: Session) {
@@ -394,8 +411,7 @@ export class EventRuntime {
   async watch(agent: PluginHookAgent, signal: AbortSignal = this.lifetime.signal) {
     if (this.observers.has(agent.id) || agent.background || this.lifetime.signal.aborted) return;
     const config = await this.settings();
-    if (!config.enabled || !config.hookRules.some(r => r.enabled && (r.event === "toolFailed" || r.event === "contextHigh") &&
-      (!r.workspaceIds || r.workspaceIds.includes(agent.workspaceId ?? "")) && (r.providers.includes("*") || r.providers.includes(agent.provider)))) return;
+    if (!config.enabled || !config.hookRules.some(r => r.enabled && isObserverEvent(r.event) && ruleInScope(r, agent.provider, agent.workspaceId))) return;
     if (signal.aborted || this.observers.has(agent.id) || this.lifetime.signal.aborted) return;
     const sdk = this.api!.agents.ref(agent.id);
     const session = sessionFor(this.api!, agent.id);
@@ -422,7 +438,7 @@ export class EventRuntime {
       if (used === undefined || !max || max <= 0) return;
       const facts = { ...eventFields(snapshot), "context.percent": 100 * used / max };
       const config = await this.settings();
-      const rule = config.enabled && config.hookRules.find(r => hookMatches(r, "contextHigh", snapshot.provider, snapshot.workspaceId, facts));
+      const rule = config.enabled && config.hookRules.find(r => hookMatches(r, "contextHigh", snapshot.provider, snapshot.workspaceId, facts, config.actionLists));
       if (!rule) {
         if (crossing) { await rm(crossingPath, { force: true }); crossing = undefined; }
         return;
@@ -452,7 +468,7 @@ export class EventRuntime {
           await item(e.item, e.turnId, signal); if (event.epoch) cursor = { epoch: event.epoch, seq: event.seq };
         } else if (e.type === "subscription_restored" && cursor) {
           let page = await session.after(cursor.epoch, cursor.seq);
-          while (!page.error && !page.reset && !page.gap && !page.staleCursor && page.epoch === cursor.epoch) {
+          while (isCompletePage(page, { allowNewer: true }) && page.epoch === cursor.epoch) {
             for (const entry of page.entries) await item(entry.item, entry.turnId ?? undefined, signal);
             if (!page.hasNewer && !page.endCursor) return;
             if (!page.endCursor || page.endCursor.seq <= cursor.seq) break;

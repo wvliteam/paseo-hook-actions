@@ -1,6 +1,6 @@
 import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
-import { definitionVersion, versionedCatalog } from "./catalog-version";
+import { DEFINITION_VERSION, definitionVersion, versionedCatalog } from "./catalog-version";
 import { migrateLegacyParameters } from "./value-spec";
 import { DEFAULT_RECOVERY_RULES, recoveryRulesSchema } from "./rules";
 
@@ -16,8 +16,12 @@ export type Phase = z.infer<typeof phaseSchema>;
 export const statusSchema = z.object({
   agentId: z.string(), incidentId: z.string(), phase: phaseSchema,
   updatedAt: z.number(), reason: z.string(), hookActive: z.boolean().optional(), workflowId: z.string().optional(),
+  workflowKind: z.enum(["prompt", "threshold", "recovery"]).optional(),
 });
 export type RecoveryStatus = z.infer<typeof statusSchema>;
+// Measured Codex /compact runs took up to about 7.5 minutes; the old 2-minute default gave up on compactions that later finished.
+const COMPACT_TIMEOUT_MS = 600000;
+const PREVIOUS_COMPACT_TIMEOUT_MS = 120000;
 export const settingsSchema = z.object({
   definitionVersion,
   enabled: z.boolean().default(true),
@@ -26,7 +30,7 @@ export const settingsSchema = z.object({
   actionLists: z.array(actionListSchema).max(40).default([]),
   targets: z.array(targetSchema).max(64).default([]),
   maxHookTurnsPerHour: z.number().int().min(1).max(20).default(3),
-  compactTimeoutMs: z.number().int().min(30000).max(600000).default(120000),
+  compactTimeoutMs: z.number().int().min(30000).max(600000).default(COMPACT_TIMEOUT_MS),
   settleWindowMs: z.number().int().min(500).max(5000).default(1000),
   resumeObservationTimeoutMs: z.number().int().min(30000).max(3600000).default(600000),
   maxRecoveriesPerHourPerAgent: z.number().int().min(1).max(20).default(3),
@@ -42,7 +46,23 @@ const legacySettingsSchema = z.object({
   maxRecoveriesPerHourPerAgent: z.number().int().min(1).max(20).default(3),
   maxConcurrentCompactions: z.number().int().min(1).max(8).default(2),
 });
+function isFrozenHigherVersion(values: unknown) {
+  if (!values || typeof values !== "object" || Array.isArray(values)) return false;
+  const version = (values as Record<string, unknown>).definitionVersion;
+  return Number.isSafeInteger(version) && Number(version) > DEFINITION_VERSION;
+}
 export function migratePreferences(values: unknown, fromVersion: number) {
+  if (isFrozenHigherVersion(values)) return values;
+  const migrated = migrateDocument(values, fromVersion);
+  return fromVersion < 8 ? raiseCompactTimeout(migrated) : migrated;
+}
+// Stored settings hold every default explicitly, so only the old default is raised; other saved timeouts stay as chosen.
+function raiseCompactTimeout(values: unknown) {
+  if (!values || typeof values !== "object" || Array.isArray(values) || isFrozenHigherVersion(values)) return values;
+  const stored = values as Record<string, unknown>;
+  return stored.compactTimeoutMs === PREVIOUS_COMPACT_TIMEOUT_MS ? { ...stored, compactTimeoutMs: COMPACT_TIMEOUT_MS } : values;
+}
+function migrateDocument(values: unknown, fromVersion: number) {
   if (fromVersion >= 2) return fromVersion < 7 ? migrateLegacyParameters(values) : values;
   const legacy = legacySettingsSchema.parse(values);
   return {
@@ -59,7 +79,7 @@ export const recoveryCatalog = versionedCatalog(settingsSchema, [
   { name: "rules", key: "id", limit: 20 }, { name: "hookRules", key: "id", limit: 20 }, { name: "actionLists", key: "id", limit: 40 },
 ]);
 export const viewRecovery = (data: Record<string, unknown>) => recoveryCatalog.view(data, { enabled: false, rules: [] });
-export const preferences = defineSettings({ id: "recovery", scope: "host", version: 7, schema: recoveryCatalog.schema, migrate: migratePreferences });
+export const preferences = defineSettings({ id: "recovery", scope: "host", version: 8, schema: recoveryCatalog.schema, migrate: migratePreferences });
 const input = z.object({ agentId: z.string().min(1).max(256) });
 export const inspectRpc = defineRpc({ name: "recovery.inspect", input, output: statusSchema });
 export const retryRpc = defineRpc({ name: "recovery.retry", input, output: statusSchema });

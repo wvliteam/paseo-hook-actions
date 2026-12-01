@@ -117,6 +117,16 @@ export const fields: Record<string, Field> = {
 export const agentFieldKeys = ["provider", "workspace.id", "agent.title", "agent.id", "agent.cwd", "agent.parentAgentId", "agent.background", "metadata.customStatus"];
 export const requestFieldKeys = ["request.kind", "request.id", "tool.name", "request.hasOptions", "request.provider", "request.name", "request.title", "request.description", "request.firstActionId",
   "request.firstActionLabel", "request.firstActionBehavior", "request.command", "request.cwd", "request.path", "request.url", "request.domain", "request.optionIds", "request.optionLabels", "request.optionBehaviors", "request.optionCount"];
+export const eventMeta: Record<EventTiming, { lane: "request" | "agent"; observer?: true }> = {
+  failed: { lane: "agent" }, completed: { lane: "agent" }, create: { lane: "agent" }, resume: { lane: "agent" },
+  refresh: { lane: "agent" }, started: { lane: "agent" }, canceled: { lane: "agent" },
+  permission: { lane: "request" }, resolved: { lane: "request" }, slowRequest: { lane: "request" },
+  uncertain: { lane: "agent" }, tripped: { lane: "agent" }, slowTurn: { lane: "agent" },
+  toolFailed: { lane: "agent", observer: true }, contextHigh: { lane: "agent", observer: true },
+  closed: { lane: "agent" }, archived: { lane: "agent" },
+};
+export function isRequestLaneEvent(event: EventTiming): boolean { return eventMeta[event].lane === "request"; }
+export function isObserverEvent(event: EventTiming): boolean { return eventMeta[event].observer === true; }
 const specific: Record<EventTiming, readonly string[]> = {
   failed: ["turn.id", "outcome.kind", "error.code", "error.message", "outcome.error.code"],
   completed: ["turn.id", "outcome.kind"], create: [], resume: [], refresh: [], started: ["turn.id"],
@@ -125,6 +135,7 @@ const specific: Record<EventTiming, readonly string[]> = {
   uncertain: ["incident.id", "rule.id", "recovery.reason"], tripped: ["incident.id", "rule.id", "recovery.reason"],
   slowTurn: ["turn.id", "wait.minutes"], slowRequest: [...requestFieldKeys, "wait.minutes"],
   toolFailed: ["turn.id", "tool.name", "tool.failures", "tool.callId", "tool.error.message", "tool.error.code", "tool.command", "tool.cwd", "tool.path", "tool.url", "tool.inputSummary", "tool.exitCode"], contextHigh: ["context.percent"], closed: [], archived: ["archive.time"] };
+export function eventSpecificKeys(event: EventTiming): readonly string[] { return specific[event]; }
 export type FieldDefinition = Field & { id: string; displayPath: string };
 function displayPath(segments: readonly (string | number)[]) {
   return segments.reduce<string>((path, part) => {
@@ -134,8 +145,8 @@ function displayPath(segments: readonly (string | number)[]) {
   }, "");
 }
 // SDK open, joined permission and timeline events have different payload shapes.
-function definitionFor(event: EventTiming, id: string): FieldDefinition {
-  const { source, pathSegments, resolverId, ...properties } = fields[id];
+function definitionFor(event: EventTiming, id: string, base: Field = fields[id]): FieldDefinition {
+  const { source, pathSegments, resolverId, ...properties } = base;
   if (event === "resolved" && properties.fromRequest) return { ...properties, id, displayPath: id, source: "derived", resolverId: "joinedRequest" };
   if (event === "toolFailed" && id === "tool.name") return { ...properties, id, displayPath: id, source: "derived", resolverId: "failedToolName" };
   if (source === "derived") return { ...properties, id, displayPath: id, source, resolverId };
@@ -153,7 +164,7 @@ function allows(field: FieldDefinition, usage: FieldUsage) {
   return usage === "condition" ? field.allowCondition : field.allowParameterBinding;
 }
 export function fieldKeys(event: EventTiming, usage: FieldUsage = "condition") {
-  return [...registeredFields.get(event)!.values(), ...Object.keys(fields).filter(key => key.startsWith("metadata.custom.")).map(key => fieldDefinition(event, key)!)].filter(field => allows(field, usage)).map(field => field.id);
+  return [...registeredFields.get(event)!.values()].filter(field => allows(field, usage)).map(field => field.id);
 }
 // Typed selectors address literal top-level custom keys, including keys containing dots.
 export function fieldForKey(key: string): Field | undefined {
@@ -162,13 +173,11 @@ export function fieldForKey(key: string): Field | undefined {
   if (!match || match[2].split(".").some(p => ["__proto__", "constructor", "prototype"].includes(p))) return;
   const [, type, name] = match;
   const typeLabel = { string: "文本", number: "数值", boolean: "是/否", json: "JSON 值" }[type];
-  const value = raw("自定义 " + name + " · " + typeLabel, ["agent", "metadata", CUSTOM_METADATA_PREFIX + name], { optional: true, nullable: type === "json", ...(type === "json" ? { json: true as const } : type === "number" ? { numeric: true as const } : type === "boolean" ? bool : {}) });
-  fields[key] = value;
-  return value;
+  return raw("自定义 " + name + " · " + typeLabel, ["agent", "metadata", CUSTOM_METADATA_PREFIX + name], { optional: true, nullable: type === "json", ...(type === "json" ? { json: true as const } : type === "number" ? { numeric: true as const } : type === "boolean" ? bool : {}) });
 }
 export function fieldDefinition(event: EventTiming, key: string, usage: FieldUsage = "condition") {
-  const custom = key.startsWith("metadata.custom.") && fieldForKey(key);
-  const field = custom ? definitionFor(event, key) : registeredFields.get(event)?.get(key);
+  const custom = key.startsWith("metadata.custom.") ? fieldForKey(key) : undefined;
+  const field = custom ? definitionFor(event, key, custom) : registeredFields.get(event)?.get(key);
   return field && allows(field, usage) ? field : undefined;
 }
 
@@ -190,12 +199,16 @@ function ownPath(root: unknown, segments: readonly (string | number)[]): unknown
   }
   return current;
 }
-function classify(field: Field, value: unknown): FieldRead {
+const MAX_REQUEST_TEXT = 65536;
+function classify(field: Field, value: unknown, key?: string): FieldRead {
   if (value === undefined) return { status: "missing" };
   if (value === null) return field.nullable ? { status: "value", value } : { status: "invalid" };
   if (field.json) { const parsed = z.json().safeParse(value); return parsed.success ? { status: "value", value: parsed.data } : { status: "invalid" }; }
   if (field.boolean && typeof value === "boolean" || field.numeric && typeof value === "number" && Number.isFinite(value)) return { status: "value", value };
-  if (!field.boolean && !field.numeric && typeof value === "string" && (!field.values || field.values.includes(value))) return { status: "value", value };
+  if (!field.boolean && !field.numeric && typeof value === "string" && (!field.values || field.values.includes(value))) {
+    if ((field.fromRequest || key === "request.id") && value.length > MAX_REQUEST_TEXT) return { status: "invalid" };
+    return { status: "value", value };
+  }
   return { status: "invalid" };
 }
 
@@ -227,8 +240,9 @@ function suppliedValue(payload: object, key: string, field: Field): unknown {
 export function projectFields(payload: object, keys: readonly string[]): Facts {
   const facts: Facts = {};
   for (const key of keys) {
-    if (!Object.hasOwn(fields, key)) continue;
-    const result = classify(fields[key], suppliedValue(payload, key, fields[key]));
+    const field = fieldForKey(key);
+    if (!field) continue;
+    const result = classify(field, suppliedValue(payload, key, field), key);
     if (result.status === "value") facts[key] = result.value;
     if (result.status === "invalid") facts[key] = malformed;
   }
@@ -248,7 +262,7 @@ export function readField(event: EventTiming, key: string, facts: object, usage:
     if (outcome !== undefined && outcome !== event) return { status: "unavailable" };
   }
   const value = suppliedValue(facts, key, field);
-  if (event === "resolved" && fields[key].resolverId === "permissionDetail" &&
+  if (event === "resolved" && fieldForKey(key)?.resolverId === "permissionDetail" &&
       Number(ownPath(facts, ["$requestFieldsVersion"]) ?? 0) < PERMISSION_FIELDS_VERSION) return { status: "unavailable" };
   if (field.boolean && field.fromRequest && value === undefined) return { status: "unavailable" };
   if (event === "resolved" && field.fromRequest && value === undefined &&
@@ -257,7 +271,7 @@ export function readField(event: EventTiming, key: string, facts: object, usage:
   if (event === "resolved" && field.fromRequest && value === undefined &&
       ["request.command", "request.cwd", "request.path", "request.url", "request.domain", "request.optionIds", "request.optionLabels", "request.optionBehaviors", "request.optionCount", "request.firstActionLabel", "request.firstActionBehavior"].includes(key) &&
       Number(ownPath(facts, ["$requestFieldsVersion"]) ?? 0) < 2) return { status: "unavailable" };
-  return classify(field, value);
+  return classify(field, value, key);
 }
 
 export const comparisons = {
@@ -329,22 +343,25 @@ export function testPredicate(test: Predicate, facts: Facts, event: EventTiming)
   if (test.op === "in") return Array.isArray(operand) && operand.includes(actual);
   if (typeof operand !== "string") return false;
   if (test.op === "contains") return actual.toLowerCase().includes(operand.toLowerCase());
-  if (test.op === "regex") return new RegExp(operand).test(actual.slice(0, 65536));
-  if (test.op === "wildcard") {
-    const parts = operand.split("*");
-    if (!actual.startsWith(parts[0])) return false;
-    if (parts.length === 1) return actual === operand;
-    const last = parts[parts.length - 1];
-    if (!actual.endsWith(last)) return false;
-    let position = parts[0].length;
-    for (const piece of parts.slice(1, -1)) {
-      const index = actual.indexOf(piece, position);
-      if (index === -1) return false;
-      position = index + piece.length;
-    }
-    return position <= actual.length - last.length;
-  }
+  if (test.op === "regex") return new RegExp(operand).test(actual);
+  if (test.op === "wildcard") return matchWildcard(actual, operand);
   return false;
+}
+export function matchWildcard(actual: string, pattern: string): boolean {
+  const parts = pattern.split("*");
+  if (parts.length === 1) return actual === pattern;
+  if (!actual.startsWith(parts[0])) return false;
+  const last = parts[parts.length - 1];
+  if (!actual.endsWith(last)) return false;
+  let position = parts[0].length;
+  const limit = actual.length - last.length;
+  if (position > limit) return false;
+  for (const piece of parts.slice(1, -1)) {
+    const index = actual.indexOf(piece, position);
+    if (index === -1 || index + piece.length > limit) return false;
+    position = index + piece.length;
+  }
+  return position <= limit;
 }
 export function thresholdField(event: HookEvent) {
   if (event === "slowTurn" || event === "slowRequest") return "wait.minutes";

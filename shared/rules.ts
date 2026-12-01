@@ -161,7 +161,24 @@ export function matchesRuleError(rule: RecoveryRule, error: { code?: string; mes
 export type RuleError = { code?: string; message: string };
 export type RuleSample = { provider: string; workspaceId?: string | null; title?: string | null; error: RuleError };
 
-function evaluateRule(rule: RecoveryRule, provider: string, errors: readonly RuleError[], workspaceId?: string | null, facts: Facts = {}) {
+export function ruleScopeSkipReason(
+  rule: { providers: readonly string[]; workspaceIds?: readonly string[] },
+  provider: string,
+  workspaceId?: string | null,
+): string | undefined {
+  if (!rule.providers.includes("*") && !rule.providers.includes(provider)) return "Provider 不匹配";
+  if (rule.workspaceIds && !rule.workspaceIds.includes(workspaceId ?? "")) return "工作区不匹配";
+}
+
+export function ruleInScope(
+  rule: { providers: readonly string[]; workspaceIds?: readonly string[] },
+  provider: string,
+  workspaceId?: string | null,
+): boolean {
+  return !ruleScopeSkipReason(rule, provider, workspaceId);
+}
+
+export function evaluateRecoveryRule(rule: RecoveryRule, provider: string, errors: readonly RuleError[], workspaceId?: string | null, facts: Facts = {}) {
   if (!rule.enabled) return { matches: false, reason: "已停用" };
   if (rule.workspaceIds && !rule.workspaceIds.includes(workspaceId ?? "")) return { matches: false, reason: "工作区不匹配" };
   if (rule.conditions) {
@@ -172,7 +189,8 @@ function evaluateRule(rule: RecoveryRule, provider: string, errors: readonly Rul
     }
     return { matches: false, reason: "没有条件组通过" };
   }
-  if (!rule.providers.includes("*") && !rule.providers.includes(provider)) return { matches: false, reason: "Provider 不匹配" };
+  const scopeReason = ruleScopeSkipReason(rule, provider, workspaceId);
+  if (scopeReason) return { matches: false, reason: scopeReason };
   const matches = errors.some(error => matchesRuleError(rule, error, provider));
   return { matches, reason: matches ? "Provider 和旧版错误条件通过" : "错误码或文本条件不匹配" };
 }
@@ -180,19 +198,12 @@ function evaluateRule(rule: RecoveryRule, provider: string, errors: readonly Rul
 export function explainRecoveryRules(rules: RecoveryRule[], sample: RuleSample, facts: Facts = { "workspace.id": sample.workspaceId, "agent.title": sample.title, "outcome.kind": "failed", "outcome.error.code": sample.error.code }) {
   let winner: RecoveryRule | undefined;
   const rows = rules.map(rule => {
-    const result = evaluateRule(rule, sample.provider, [sample.error], sample.workspaceId, facts);
+    const result = evaluateRecoveryRule(rule, sample.provider, [sample.error], sample.workspaceId, facts);
     const outcome = !result.matches ? "跳过" : winner ? "匹配，优先级较低" : "首条命中";
     if (result.matches && !winner) winner = rule;
     return { id: rule.id, outcome, reason: result.reason };
   });
   return { rows, winner };
-}
-
-export function matchRecoveryRule(
-  rules: RecoveryRule[], provider: string, error: RuleError | readonly RuleError[], workspaceId?: string | null, facts?: Facts,
-): RecoveryRule | undefined {
-  const errors = "message" in error ? [error] : error;
-  return rules.find(rule => evaluateRule(rule, provider, errors, workspaceId, facts ?? { "workspace.id": workspaceId, "outcome.kind": "failed", "outcome.error.code": errors[0]?.code }).matches);
 }
 
 export function isCompactAction(action: { type: string; command?: string }): boolean {

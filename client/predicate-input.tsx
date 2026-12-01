@@ -1,9 +1,10 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { fields, type Predicate } from "../shared/event-catalog";
+import { fieldForKey, type Predicate } from "../shared/event-catalog";
 import { RuleInput } from "./rule-form";
 import { RuleSelect, useCloseRuleMenu } from "./rule-select";
+import { isHovered } from "./ui-primitives";
 import { enumChoice } from "./select-copy";
 
 // Retain intermediate inputs such as "0." while the rule stores a typed number.
@@ -20,7 +21,7 @@ export function PredicateInput({ test, theme, change, label = "条件值", disab
   const [hovered, setHovered] = useState<string>();
   const [focused, setFocused] = useState<string>();
   const [inspected, setInspected] = useState<string>();
-  const field = Object.hasOwn(fields, test.field) ? fields[test.field] : undefined;
+  const field = fieldForKey(test.field);
   const set = (value: Predicate["value"]) => change({ ...test, value });
   if (field?.values) {
     if (test.op === "in") {
@@ -37,7 +38,7 @@ export function PredicateInput({ test, theme, change, label = "条件值", disab
             onFocus={() => { setFocused(value); setHovered(undefined); }} onBlur={() => setFocused(undefined)}
             onPress={() => { closeMenu(); setInspected(value); set(checked ? selected.filter(item => item !== value) : [...selected, value]); }}
             style={state => {
-              const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
+              const hovered = isHovered(state);
               return {
                 minHeight: 36,
                 justifyContent: "center",

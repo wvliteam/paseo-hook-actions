@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { canonicalPredicate, comparisons, conditionValueIssue, fieldDefinition, fieldKeys, fields, isPresence, operators, storedPredicate, testPredicate, type Facts, type Predicate } from "./event-catalog";
+import { canonicalPredicate, comparisons, conditionValueIssue, fieldDefinition, fieldKeys, fields, isPresence, matchWildcard, operators, storedPredicate, testPredicate, type Facts, type Predicate } from "./event-catalog";
 
 const legacyFields = ["provider", "error.code", "error.message"];
 const legacyOperators = ["equal", "not_equal", "contains", "wildcard", "regex"] as const;
@@ -53,7 +53,7 @@ export function matchConditions(groups: RuleCondition[][], provider: string, mes
         case "equal": return value === target;
         case "not_equal": return value !== target;
         case "contains": return value.toLocaleLowerCase().includes(target.toLocaleLowerCase());
-        case "wildcard": return new RegExp("^" + target.split("*").map(escapeRegex).join(".*") + "$", "s").test(value);
+        case "wildcard": return matchWildcard(value, target);
         case "regex": try { return new RegExp(target).test(value); } catch { return false; }
       }
     };

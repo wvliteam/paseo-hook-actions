@@ -1,3 +1,4 @@
+import { canonicalType } from "../shared/action-bindings";
 import { comparisons, eventNames, extraActionNames, fieldDefinition, fieldForKey, timings, type HookEvent, type Predicate } from "../shared/event-catalog";
 import { actionTypes } from "../shared/rules";
 import type { Target } from "../shared/hook-actions";
@@ -155,7 +156,7 @@ const actionDescription: Record<string, string> = {
   mcp: "把已登记的 MCP 服务加入本次前台启动，须指定工作区；此动作本身不调用 MCP 工具。",
 };
 export function actionChoice<Value extends string>(value: Value): SelectOption<Value> {
-  const kind = value === "compact" ? "command" : value;
+  const kind = canonicalType({ type: value });
   return { value, label: actionLabels[kind] ?? value, description: (actionDescription[kind] ?? "当前版本未识别此动作，请核对配置。") + " 动作 ID：" + value + "。" };
 }
 

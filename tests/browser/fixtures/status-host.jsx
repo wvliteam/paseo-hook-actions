@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RecoveryPanel } from "../../../client/status";
 
 const requests = [];
@@ -22,11 +23,28 @@ export function SettingsAction({ disabled, onPress, actionLabel }) {
 }
 
 const root = createRoot(document.getElementById("root"));
+const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+const defaultTheme = {
+  colors: {
+    surface0: "#ffffff",
+    surface1: "#f5f5f5",
+    surface2: "#e5e5e5",
+    border: "#d4d4d4",
+    foreground: "#171717",
+    foregroundMuted: "#737373",
+    accent: "#2563eb",
+    statusSuccess: "#16a34a",
+    statusWarning: "#d97706",
+    statusDanger: "#dc2626",
+  },
+};
+
 export const host = {
   requests,
   history: [],
   publish: null,
   open(agentId) {
-    root.render(<RecoveryPanel params={{ agentId }} theme={{ colors: {} }} layout={{ compact: false }} />);
+    queryClient.clear();
+    root.render(<QueryClientProvider client={queryClient}><RecoveryPanel params={{ agentId }} theme={defaultTheme} layout={{ compact: false }} /></QueryClientProvider>);
   },
 };

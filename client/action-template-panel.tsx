@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import type { PluginSurfaceProps, SettingsState } from "@getpaseo/plugin/client";
 import { Icon, Modal, SettingsCard, SettingsSection, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
+import { canonicalType } from "../shared/action-bindings";
 import { newShortcutId, shortcutIdFor, shortcutIssue, templateLibrarySchema, type ActionTemplate } from "../shared/action-templates";
 import { extraActionNames, type ActionKind } from "../shared/event-catalog";
 import { newHookAction, type Target } from "../shared/hook-actions";
@@ -11,7 +12,7 @@ import { RuleButton, RuleFooter } from "./rule-form";
 import { RuleEditorScroll, RuleSelect } from "./rule-select";
 import { settingsTableStyles } from "./settings-table";
 import { shortcutSummary } from "./shortcut-summary";
-import { CountPill, SkeletonLines, useDelayedFlag } from "./ui-primitives";
+import { CountPill, isHovered, SkeletonLines, useDelayedFlag } from "./ui-primitives";
 import { actionChoice } from "./select-copy";
 
 type Edit = { mode: "save" | "delete"; revision: string; originalId?: string; draft: ActionTemplate };
@@ -105,7 +106,7 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
               <RuleButton theme={theme} label="管理通知目标和 MCP 服务" disabled={targetsDisabled || state.saving} onPress={onManageTargets} />
               <Pressable accessibilityRole="button" accessibilityLabel="新建动作" disabled={state.saving} onPress={() => open()}
                 style={s => {
-                  const hovered = "hovered" in s && Boolean((s as { hovered?: boolean }).hovered);
+                  const hovered = isHovered(s);
                   return {
                     minHeight: 38,
                     justifyContent: "center",
@@ -130,7 +131,7 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
             </View>
             {templates.map((entry, index) => {
               const id = shortcutIdFor(entry);
-              const kind = entry.action.type === "compact" ? "command" : entry.action.type;
+              const kind = canonicalType(entry.action);
               const typeLabel = types.find(t => t.value === kind)?.label ?? kind;
               const issue = shortcutIssue(entry, targets);
               const summary = shortcutSummary(entry.action);
@@ -196,7 +197,7 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
       </Modal.Content> : <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         {edit && <RuleEditorScroll theme={theme} compact={compact}>
           <Field label="动作名称" value={edit.draft.name} onChange={name => update({ name })} theme={theme} />
-          <RuleSelect label="动作类型" value={edit.draft.action.type === "compact" ? "command" : edit.draft.action.type} options={types}
+          <RuleSelect label="动作类型" value={canonicalType(edit.draft.action) as ActionKind} options={types}
             theme={theme} onSelect={type => { if (type !== edit.draft.action.type) update({ action: newHookAction(type, targets) }); }} />
           <ActionParameters action={edit.draft.action} targets={targets} theme={theme} change={action => update({ action })} />
           <RuleFooter label="保存动作" theme={theme} disabled={state.saving}

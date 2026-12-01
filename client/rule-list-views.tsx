@@ -1,0 +1,141 @@
+import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { Icon, Modal } from "@getpaseo/plugin/client/ui";
+import { Pressable, Text, View } from "react-native";
+import type { RecoveryRule } from "../shared/rules";
+import { isHovered, SegmentedControl, StatusPill, withAlpha } from "./ui-primitives";
+
+const ruleStatusOptions = [
+  { value: "all", label: "全部状态" },
+  { value: "enabled", label: "仅启用" },
+  { value: "disabled", label: "仅停用" },
+] as const;
+
+export function RuleStatusFilter({ value, disabled, theme, onValueChange }: {
+  value: string;
+  disabled: boolean;
+  theme: PluginSurfaceProps["theme"];
+  onValueChange(value: string): void;
+}) {
+  return <SegmentedControl label="筛选规则状态" value={value} options={ruleStatusOptions} disabled={disabled} theme={theme} onValueChange={onValueChange} />;
+}
+
+export function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle }: {
+  rule: RecoveryRule;
+  isEditing: boolean;
+  disabled: boolean;
+  theme: PluginSurfaceProps["theme"];
+  onToggle(): void;
+}) {
+  if (!isEditing) {
+    return (
+      <StatusPill
+        label={rule.enabled ? "启用" : "停用"}
+        color={rule.enabled ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
+        muted={!rule.enabled}
+        theme={theme}
+      />
+    );
+  }
+  return <Pressable accessibilityRole="checkbox" accessibilityLabel={"启用规则 " + rule.id}
+    accessibilityState={{ checked: rule.enabled, disabled }} aria-checked={rule.enabled} disabled={disabled}
+    onPress={onToggle}
+    style={state => {
+      const hovered = isHovered(state);
+      return {
+        minHeight: 34,
+        flexDirection: "row",
+        alignItems: "center",
+        alignSelf: "flex-start",
+        gap: 7,
+        paddingHorizontal: 8,
+        borderRadius: 7,
+        borderWidth: 1,
+        borderColor: rule.enabled ? withAlpha(theme.colors.accent, 0.35) : theme.colors.border,
+        backgroundColor: state.pressed ? theme.colors.surface2 : hovered ? theme.colors.surface1 : rule.enabled ? withAlpha(theme.colors.accent, 0.06) : theme.colors.surface0,
+        opacity: disabled ? 0.5 : 1,
+      };
+    }}>
+    <View style={{ width: 16, height: 16, borderRadius: 4, borderWidth: 1.5, borderColor: rule.enabled ? theme.colors.accent : theme.colors.foregroundMuted, backgroundColor: rule.enabled ? theme.colors.accent : "transparent", alignItems: "center", justifyContent: "center" }}>
+      {rule.enabled && <Icon name="Check" size={11} color={theme.colors.accentForeground} />}
+    </View>
+    <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>{rule.enabled ? "启用" : "停用"}</Text>
+  </Pressable>;
+}
+
+export function ActionStepPills({ steps, theme, muted = false }: { steps: string[]; theme: PluginSurfaceProps["theme"]; muted?: boolean }) {
+  const colors = theme.colors;
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+      {steps.map((step, i) => {
+        const isCmd = step.startsWith("/");
+        return (
+          <View key={`${step}-${i}`} style={{ flexDirection: "row", alignItems: "center", gap: 4, maxWidth: "100%" }}>
+            {i > 0 && <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>→</Text>}
+            <View
+              style={{
+                maxWidth: "100%",
+                paddingHorizontal: 7,
+                paddingVertical: 3,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: muted ? colors.border : isCmd ? withAlpha(colors.accent, 0.28) : colors.border,
+                backgroundColor: muted ? colors.surface1 : isCmd ? withAlpha(colors.accent, 0.08) : colors.surface1,
+              }}
+            >
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: muted ? colors.foregroundMuted : isCmd ? colors.accent : colors.foreground,
+                  fontSize: 11.5,
+                  fontWeight: "500",
+                  fontFamily: isCmd ? "monospace" : undefined,
+                }}
+              >
+                {step}
+              </Text>
+            </View>
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
+export function RuleOrderModal({ orderingRuleId, rules, saving, theme, onClose, onMove }: {
+  orderingRuleId: string | null;
+  rules: RecoveryRule[];
+  saving: boolean;
+  theme: PluginSurfaceProps["theme"];
+  onClose(): void;
+  onMove(ruleId: string, index: number): void;
+}) {
+  return <Modal title="调整规则顺序" open={orderingRuleId !== null} onOpenChange={open => { if (!open) onClose(); }}>
+    <Modal.Content>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20, marginBottom: 6 }}>选择“{orderingRuleId}”在完整列表中的位置，点击“保存规则”后生效。</Text>
+      <View style={{ gap: 8 }}>
+        {rules.map((rule, index) => {
+          const current = rule.id === orderingRuleId;
+          return <Pressable key={rule.id} accessibilityRole="button" accessibilityLabel={`移至优先级 ${index + 1}`}
+            accessibilityState={{ selected: current, disabled: saving }} aria-selected={current} disabled={saving}
+            onPress={() => { if (orderingRuleId) onMove(orderingRuleId, index); onClose(); }}
+            style={s => {
+              const hovered = isHovered(s);
+              return {
+                minHeight: 48,
+                paddingHorizontal: 12,
+                paddingVertical: 10,
+                gap: 3,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: current ? theme.colors.accent : theme.colors.border,
+                backgroundColor: s.pressed ? theme.colors.surface2 : current ? withAlpha(theme.colors.accent, 0.08) : hovered ? theme.colors.surface1 : theme.colors.surface0,
+              };
+            }}>
+            <Text style={{ color: current ? theme.colors.accent : theme.colors.foreground, fontSize: 13, fontWeight: current ? "600" : "500", fontVariant: ["tabular-nums"] }}>第 {index + 1} 位{current ? " · 当前位置" : ""}</Text>
+            <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{rule.id}</Text>
+          </Pressable>;
+        })}
+      </View>
+    </Modal.Content>
+  </Modal>;
+}

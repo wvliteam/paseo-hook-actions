@@ -1,11 +1,10 @@
 import { completionFor } from "../shared/action-bindings";
 import type { RecoverySettings } from "../shared/contracts";
 import { type Execution, type HookAction } from "../shared/hook-actions";
-import { isCompactAction, isFeedback } from "../shared/rules";
-import { deliverFeedback } from "./feedback";
-import { writeMetadata } from "./metadata";
-import { messageIds, type Model, PromptTracker } from "./prompt-tracker";
-import { assertIdle, assertUsable, bounded, configHash, latestInput } from "./recovery";
+import { isCompactAction, isSessionUpdate } from "../shared/rules";
+import { performSessionUpdate } from "./feedback";
+import { isCompletePage, messageIds, type Model, PromptTracker } from "./prompt-tracker";
+import { assertIdle, assertUsable, bounded, latestInput, sessionConfigHash } from "./recovery";
 import type { Store } from "./store";
 import { DeliveryUncertain, type Session } from "./types";
 
@@ -38,10 +37,10 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
     if (signal.aborted || !current?.enabled) throw new Error("会话、预算或规则已变更");
     const snapshot = await bounded(session.snapshot(), signal);
     assertUsable(snapshot, current); assertIdle(snapshot);
-    if (snapshot.id !== agent || configHash(snapshot) !== c.sessionConfig || (snapshot.workspaceId ?? null) !== c.workspace) throw new Error("会话或工作区已变更");
+    if (snapshot.id !== agent || sessionConfigHash(snapshot) !== c.sessionConfig || (snapshot.workspaceId ?? null) !== c.workspace) throw new Error("会话或工作区已变更");
     const page = await bounded(session.page(), signal);
     const prior = new Set(row.steps.slice(0, index).map(step => step.deliveryId));
-    if (page.error || page.reset || page.gap || page.staleCursor || page.hasNewer || page.epoch !== c.origin.epoch ||
+    if (!isCompletePage(page) || page.epoch !== c.origin.epoch ||
         !page.entries.some(entry => entry.seqEnd === c.origin.seq && latestInput([entry])) ||
         page.entries.some(entry => entry.seqEnd > c.origin.seq && latestInput([entry]) && !messageIds(entry).some(id => prior.has(id)))) {
       throw new Error("已出现新的外部输入或时间线变化");
@@ -148,14 +147,11 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
           finally { await compactOwner?.(); }
         }));
         return;
-      } else if (action.type === "metadata.set") {
-        step.state = await writeMetadata(session, action, signal, c.workspace);
-        step.submission = "accepted";
-      } else if (isFeedback(action)) {
-        if (action.type === "notify" && action.maxPerHour !== undefined && !await c.reserveNotify(action.maxPerHour)) {
-          throw new Error("通知已达到此规则每小时上限");
-        }
-        step.state = await deliverFeedback(action, delivery, current, signal, "completed", agent, c.append);
+      } else if (isSessionUpdate(action)) {
+        step.state = await performSessionUpdate(action, {
+          session, delivery, config: current, signal, event: "completed", agentId: agent,
+          workspaceId: c.workspace, append: c.append, reserveNotify: c.reserveNotify,
+        });
         step.submission = "accepted";
       } else throw new Error("成功事件的动作无效");
 

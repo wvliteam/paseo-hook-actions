@@ -127,9 +127,9 @@ export function createBuiltinTools(deps: BuiltinToolDeps) {
       if (!exists) {
         return { isError: true, text: `未找到已登记的 Webhook 目标：${target}` };
       }
-      const allowed = await deps.reserveNotification(agent.id, `tool:hook_notify:${target}`, TOOL_NOTIFY_MAX_PER_HOUR);
+      const allowed = await deps.reserveNotification(agent.id, "tool:hook_notify", TOOL_NOTIFY_MAX_PER_HOUR);
       if (!allowed) {
-        return { isError: true, text: `当前会话对目标 ${target} 的通知已达到每小时上限（${TOOL_NOTIFY_MAX_PER_HOUR} 次）。` };
+        return { isError: true, text: `当前会话的 hook_notify 通知已达到每小时上限（${TOOL_NOTIFY_MAX_PER_HOUR} 次）。` };
       }
       const deliveryId = "tool-notify-" + randomUUID();
       try {
@@ -138,7 +138,7 @@ export function createBuiltinTools(deps: BuiltinToolDeps) {
           deliveryId,
           config,
           signal,
-          "started",
+          "tool.hook_notify",
           agent.id,
           async () => {},
         );

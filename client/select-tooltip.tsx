@@ -1,6 +1,7 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { Platform, ScrollView, Text, View } from "react-native";
+import { withAlpha } from "./ui-primitives";
 import { onEscape } from "./web";
 
 type Source = "hover" | "focus" | "tooltip";
@@ -202,7 +203,7 @@ export function useSelectTooltip(viewport: RefObject<View | null>, theme: Plugin
         borderRadius: 8,
         overflow: "hidden",
         backgroundColor: colors.surface0,
-        boxShadow: "0 4px 14px rgba(15, 23, 42, 0.16)",
+        boxShadow: `0 4px 14px ${withAlpha(colors.foreground, 0.16)}`,
       }}
     >
       <ScrollView

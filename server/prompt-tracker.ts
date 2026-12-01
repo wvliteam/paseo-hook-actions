@@ -20,9 +20,10 @@ export function messageIds(entry: Pick<Entry, "item">) {
   if (item.type === "tool_call" && item.agentMessage?.event === "message" && item.callId.startsWith("paseo-agent-message:")) return [item.callId.slice("paseo-agent-message:".length)];
   return [];
 }
-function usable(page?: Page): page is Page {
-  return !!page && !page.error && !page.reset && !page.gap && !page.staleCursor && !page.hasNewer;
+export function isCompletePage(page?: Page, { allowNewer = false }: { allowNewer?: boolean } = {}): page is Page {
+  return !!page && !page.error && !page.reset && !page.gap && !page.staleCursor && (allowNewer || !page.hasNewer);
 }
+const usable = (page?: Page): page is Page => isCompletePage(page);
 
 function activeStep(row: Execution) {
   return row.steps.find(step => step.deliveryId === row.deliveryId) ?? row.steps[0];

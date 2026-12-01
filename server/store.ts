@@ -1,10 +1,98 @@
 import { contractSnapshotSchema } from "../shared/execution-contract";
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { link, mkdir, open, readFile, readdir, rename, stat, unlink } from "node:fs/promises";
+import { uptime } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+const SELF_PROCESS_STARTED_AT = Math.round(Date.now() - process.uptime() * 1000);
+const RUNTIME_NAMES = new Set([basename(process.execPath).toLowerCase(), "node", "tsx", "bun", "deno", "paseo"]);
+const heldInProcess = new Set<string>();
+const inProcessQueue = new Map<string, Promise<void>>();
+
+async function serializeInProcess<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = inProcessQueue.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolve => { release = resolve; });
+  const tail = previous.catch(() => {}).then(() => current);
+  inProcessQueue.set(key, tail);
+  await previous.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (inProcessQueue.get(key) === tail) inProcessQueue.delete(key);
+  }
+}
+
+async function parseLockInfo(path: string, raw: string): Promise<{ pid: number; startedAt?: number; processStartedAt?: number }> {
+  let pid = Number(raw);
+  let startedAt: number | undefined;
+  let processStartedAt: number | undefined;
+  if (!Number.isInteger(pid) || pid <= 0) {
+    try {
+      const parsed = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown; processStartedAt?: unknown };
+      pid = Number(parsed?.pid);
+      if (typeof parsed?.startedAt === "number" && Number.isFinite(parsed.startedAt)) startedAt = parsed.startedAt;
+      if (typeof parsed?.processStartedAt === "number" && Number.isFinite(parsed.processStartedAt)) processStartedAt = parsed.processStartedAt;
+    } catch { pid = NaN; }
+  } else {
+    const info = await stat(path).catch(() => null);
+    if (info) startedAt = info.mtimeMs;
+  }
+  return { pid, startedAt, processStartedAt };
+}
+
+async function isLockStale(path: string, raw: string): Promise<boolean> {
+  const { pid, startedAt, processStartedAt } = await parseLockInfo(path, raw);
+  if (!Number.isInteger(pid) || pid <= 0) throw new Error("恢复锁不可读");
+  let alive = false;
+  try {
+    process.kill(pid, 0);
+    alive = true;
+  } catch (probe) {
+    const code = (probe as NodeJS.ErrnoException).code;
+    // ESRCH: dead process; EPERM: PID reused by another user (cannot own a 0700 lock dir).
+    if (code !== "ESRCH" && code !== "EPERM") throw probe;
+  }
+  return !alive || await isStaleLivePid(pid, startedAt, processStartedAt);
+}
+
+async function isStaleLivePid(pid: number, lockStartedAt?: number, lockProcessStartedAt?: number): Promise<boolean> {
+  const bootTime = Date.now() - uptime() * 1000;
+  if (typeof lockStartedAt === "number" && lockStartedAt < bootTime - 5000) return true;
+  if (pid === process.pid) {
+    if (typeof lockProcessStartedAt === "number") return Math.abs(lockProcessStartedAt - SELF_PROCESS_STARTED_AT) > 2000;
+    return typeof lockStartedAt === "number" && lockStartedAt < SELF_PROCESS_STARTED_AT - 5000;
+  }
+  if (process.platform === "win32") return false;
+  try {
+    const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "lstart=,comm="], {
+      timeout: 2000,
+      env: { ...process.env, LC_ALL: "C" },
+    });
+    const line = stdout.trim();
+    if (!line) return true;
+    // `lstart` under LC_ALL=C is 5 tokens (e.g. "Tue Dec  1 04:40:00 2026"), followed by `comm`.
+    const match = /^(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d+)\s+(.+)$/.exec(line);
+    if (!match) return false;
+    const liveStartMs = Date.parse(match[1]);
+    const comm = basename(match[2].trim()).toLowerCase();
+    if (comm && !RUNTIME_NAMES.has(comm)) return true;
+    if (Number.isFinite(liveStartMs)) {
+      if (typeof lockProcessStartedAt === "number" && Math.abs(liveStartMs - lockProcessStartedAt) > 10000) return true;
+      if (typeof lockStartedAt === "number" && liveStartMs > lockStartedAt + 2000) return true;
+    }
+  } catch {
+    // If `ps` fails or is unavailable, conservatively assume the live same-user PID still owns the lock.
+  }
+  return false;
+}
 import { z } from "zod";
 import { executionStepSchema, type Execution } from "../shared/hook-actions";
-import { statusSchema } from "../shared/contracts";
+import { phaseLabels, statusSchema } from "../shared/contracts";
 import { recoveryRuleSchema } from "../shared/rules";
 
 export const journalSchema = statusSchema.extend({
@@ -35,6 +123,102 @@ type WorkflowKind = "prompt" | "compact" | "recovery" | "inspectThreshold";
 async function readOptional(path: string) {
   try { return await readFile(path, "utf8"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+}
+
+const MAX_REAP_GENERATIONS = 16;
+
+/**
+ * Atomically publishes a complete, fsynced lock file via temp-file + hard link,
+ * so a process killed mid-creation never leaves a 0-byte lock or reap file behind.
+ */
+async function createExclusiveLockFile(target: string): Promise<{ content: string; release: () => Promise<void> }> {
+  const token = randomUUID();
+  const content = JSON.stringify({
+    pid: process.pid,
+    startedAt: Date.now(),
+    processStartedAt: SELF_PROCESS_STARTED_AT,
+    token,
+  });
+  const temporary = `${target}.${token}.tmp`;
+  try {
+    const file = await open(temporary, "wx", 0o600);
+    try {
+      await file.writeFile(content);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await link(temporary, target);
+  } finally {
+    await unlink(temporary).catch(() => {});
+  }
+  let released = false;
+  return {
+    content,
+    release: async () => {
+      if (released) return;
+      released = true;
+      const current = (await readOptional(target))?.trim();
+      if (current === content) await unlink(target).catch(() => {});
+    },
+  };
+}
+
+async function acquireReapClaim(lockPath: string, staleRaw: string): Promise<{
+  cleanup: (reapedStaleLock: boolean) => Promise<void>;
+} | null> {
+  const fingerprint = hash(staleRaw).slice(0, 16);
+  const dir = dirname(lockPath);
+  const prefix = `${basename(lockPath)}.reap.${fingerprint}.`;
+  const staleGenerations: string[] = [];
+  let startGen = 0;
+  const entries = await readdir(dir).catch(() => [] as string[]);
+  const existingGens: { gen: number; path: string }[] = [];
+  for (const name of entries) {
+    if (!name.startsWith(prefix)) continue;
+    const suffix = name.slice(prefix.length);
+    if (!/^\d+$/.test(suffix)) continue;
+    existingGens.push({ gen: Number(suffix), path: join(dir, name) });
+  }
+  existingGens.sort((a, b) => a.gen - b.gen);
+  for (const { gen, path: claimPath } of existingGens) {
+    const existing = await readOptional(claimPath);
+    if (existing === null) continue;
+    const trimmed = existing.trim();
+    if (trimmed) {
+      const stale = await isLockStale(claimPath, trimmed).catch(() => false);
+      if (!stale) throw new Error("另一个恢复任务持有会话锁");
+    }
+    staleGenerations.push(claimPath);
+    startGen = Math.max(startGen, gen + 1);
+  }
+  for (let offset = 0; offset < MAX_REAP_GENERATIONS; offset++) {
+    const claimPath = `${lockPath}.reap.${fingerprint}.${startGen + offset}`;
+    try {
+      const claim = await createExclusiveLockFile(claimPath);
+      return {
+        cleanup: async (reapedStaleLock: boolean) => {
+          await claim.release();
+          if (reapedStaleLock) {
+            await Promise.all(staleGenerations.map(p => unlink(p).catch(() => {})));
+          }
+        },
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const existing = await readOptional(claimPath);
+      if (existing === null) return null;
+      const trimmed = existing.trim();
+      if (trimmed) {
+        const stale = await isLockStale(claimPath, trimmed).catch(() => false);
+        if (!stale) throw new Error("另一个恢复任务持有会话锁");
+      }
+      // Never unlink a stale claim file to take over: advance to the next generation instead
+      // so concurrent reapers cannot delete each other's newly created live claim.
+      staleGenerations.push(claimPath);
+    }
+  }
+  throw new Error("无法取得恢复锁");
 }
 
 export class Store {
@@ -74,23 +258,59 @@ export class Store {
   async acquire(agentId: string): Promise<() => Promise<void>> {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     const path = `${this.path(agentId)}.lock`;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const file = await open(path, "wx", 0o600);
-        try { await file.writeFile(String(process.pid)); await file.sync(); } finally { await file.close(); }
-        return async () => { await unlink(path).catch(() => {}); };
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        const pid = Number(await readFile(path, "utf8"));
-        if (!Number.isInteger(pid) || pid <= 0) throw new Error("恢复锁不可读");
-        try { process.kill(pid, 0); throw new Error("另一个恢复任务持有会话锁"); }
-        catch (probe) {
-          if ((probe as NodeJS.ErrnoException).code !== "ESRCH") throw probe;
-          await unlink(path);
+    return serializeInProcess(path, async () => {
+      if (heldInProcess.has(path)) throw new Error("另一个恢复任务持有会话锁");
+      const createLock = async () => {
+        const lock = await createExclusiveLockFile(path);
+        heldInProcess.add(path);
+        let released = false;
+        return async () => {
+          if (released) return;
+          released = true;
+          try {
+            await lock.release();
+          } finally {
+            heldInProcess.delete(path);
+          }
+        };
+      };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          return await createLock();
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          const raw = (await readOptional(path))?.trim();
+          if (raw === undefined) continue;
+          if (!await isLockStale(path, raw)) throw new Error("另一个恢复任务持有会话锁");
+          // Serialize cross-process stale-lock replacement with generation-scoped claims
+          // so stale claims are never unlinked to take over and empty files are never published.
+          const claim = await acquireReapClaim(path, raw);
+          if (!claim) continue;
+          let reapedStaleLock = false;
+          try {
+            const latest = (await readOptional(path))?.trim();
+            if (latest !== undefined) {
+              if (latest !== raw) {
+                reapedStaleLock = true;
+                if (!await isLockStale(path, latest)) throw new Error("另一个恢复任务持有会话锁");
+                continue;
+              }
+              await unlink(path).catch(() => {});
+            }
+            reapedStaleLock = true;
+            try {
+              return await createLock();
+            } catch (createError) {
+              if ((createError as NodeJS.ErrnoException).code === "EEXIST") throw new Error("另一个恢复任务持有会话锁");
+              throw createError;
+            }
+          } finally {
+            await claim.cleanup(reapedStaleLock);
+          }
         }
       }
-    }
-    throw new Error("无法取得恢复锁");
+      throw new Error("无法取得恢复锁");
+    });
   }
   async read(agentId: string): Promise<Journal | null> {
     try {
@@ -130,7 +350,7 @@ export class Store {
     const entry: Execution = { schemaVersion: record.contract ? 3 : 2, contract: record.contract,
       cursor: { epoch: record.epoch, baselineSeq: record.baselineSeq, observedTurnId: record.resumeTurnId, inputSeq: record.resumeUserSeq }, id: record.incidentId, event: "failed", source: "unknown", turnId: record.failedTurnId,
       ruleId: record.rule?.id ?? "", configHash: record.ruleConfigHash ?? record.configHash, actionListId: record.actionListId,
-      revision: record.revision, steps: record.steps ?? [], state, reason: record.reason || phase,
+      revision: record.revision, steps: record.steps ?? [], state, reason: record.reason || phaseLabels[phase] || phase,
       startedAt: record.startedAt, updatedAt: record.updatedAt };
     await writeAtomic(path, entry);
   }

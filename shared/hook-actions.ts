@@ -4,10 +4,11 @@ import { definitionVersion } from "./catalog-version";
 import { z } from "zod";
 import { authoredParameterIssue, parameterBindings, parameterType, resolveValueSpec, templateSpec, valueSpecIssue } from "./value-spec";
 import { metadataFieldIssue, renderMetadataPatch } from "./metadata";
-import { chainIssue, needsWorkspace } from "./action-bindings";
-import { configId as id, stepIdSchema, validateStepIds, recoveryActionSchemaFor, recoveryRuleSchema, type RecoveryRule, type RuleSample } from "./rules";
+import { canonicalType, chainIssue, needsWorkspace } from "./action-bindings";
+import { configId as id, ruleScopeSkipReason, stepIdSchema, validateStepIds, recoveryActionSchemaFor, recoveryRuleSchema, type RecoveryRule, type RuleSample } from "./rules";
 
-import { eventActions, agentFieldKeys, fields, fieldDefinition, projectFields, fieldKeys, hookEvents, conditionValueIssue, permissionBinding, storedPredicate, canonicalPredicate, testPredicate, thresholdField, readField, requestFieldKeys, type Facts, type HookEvent, type ActionKind } from "./event-catalog";
+import { eventActions, agentFieldKeys, fieldForKey, fieldDefinition, projectFields, hookEvents, conditionValueIssue, permissionBinding, storedPredicate, canonicalPredicate, testPredicate, thresholdField, readField, requestFieldKeys, type Facts, type HookEvent, type ActionKind } from "./event-catalog";
+import { CUSTOM_METADATA_PREFIX } from "./plugin-id";
 import { builtinToolNames } from "./builtin-tools";
 import { targetSchema } from "./targets";
 export { targetSchema } from "./targets";
@@ -58,10 +59,67 @@ export type HookConfig = { rules: RecoveryRule[]; hookRules: HookRule[]; actionL
 export type EventFields = Facts;
 type AgentFields = { id?: string; agentId?: string; provider: string; title?: string | null; workspaceId?: string | null;
   parentAgentId?: string | null; cwd?: string; background?: boolean; metadata?: Readonly<Record<string, unknown>> };
+const customFieldTypes = ["string", "number", "boolean", "json"] as const;
 export function eventFields(agent: AgentFields): EventFields {
-  const facts = projectFields({ agent }, [...agentFieldKeys, ...Object.keys(fields).filter(key => key.startsWith("metadata.custom."))]);
+  const customKeys: string[] = [];
+  if (agent.metadata && typeof agent.metadata === "object") {
+    for (const entryKey of Object.keys(agent.metadata)) {
+      if (!entryKey.startsWith(CUSTOM_METADATA_PREFIX)) continue;
+      const name = entryKey.slice(CUSTOM_METADATA_PREFIX.length);
+      for (const type of customFieldTypes) {
+        const key = `metadata.custom.${type}.${name}`;
+        if (fieldForKey(key)) customKeys.push(key);
+      }
+    }
+  }
+  const facts = projectFields({ agent }, [...agentFieldKeys, ...customKeys]);
   if (facts["agent.id"] === undefined && agent.agentId !== undefined) facts["agent.id"] = agent.agentId;
   return facts;
+}
+
+function collectCustomFieldKeysFromSpec(spec: unknown, out: Set<string>) {
+  if (!spec || typeof spec !== "object") return;
+  const s = spec as { kind?: unknown; fieldId?: unknown; parts?: unknown };
+  if (s.kind === "field" && typeof s.fieldId === "string" && s.fieldId.startsWith("metadata.custom.") && fieldForKey(s.fieldId)) {
+    out.add(s.fieldId);
+  } else if (s.kind === "template" && Array.isArray(s.parts)) {
+    for (const part of s.parts) collectCustomFieldKeysFromSpec(part, out);
+  }
+}
+
+export function customFieldKeysFromActions(actions: readonly HookAction[]): string[] {
+  const out = new Set<string>();
+  for (const action of actions) {
+    if ("params" in action && action.params) {
+      for (const spec of Object.values(action.params)) collectCustomFieldKeysFromSpec(spec, out);
+    }
+    if (action.type === "metadata.set" && action.patch) {
+      for (const spec of Object.values(action.patch)) collectCustomFieldKeysFromSpec(spec, out);
+    }
+    if ("substitute" in action && action.substitute) {
+      collectCustomFieldKeysFromSpec(templateSpec(textOf(action)), out);
+    }
+  }
+  return [...out];
+}
+
+export function customFieldKeysFromConfig(config: Pick<HookConfig, "rules" | "hookRules" | "actionLists">): string[] {
+  const out = new Set<string>();
+  const addPredicateField = (field: string) => {
+    if (field.startsWith("metadata.custom.") && fieldForKey(field)) out.add(field);
+  };
+  for (const rule of config.rules) {
+    for (const group of rule.conditions ?? []) for (const cond of group) addPredicateField(cond.field);
+    for (const key of customFieldKeysFromActions(rule.actions)) out.add(key);
+  }
+  for (const rule of config.hookRules) {
+    for (const group of rule.tests ?? []) for (const test of group) addPredicateField(test.field);
+    for (const key of customFieldKeysFromActions(rule.actions)) out.add(key);
+  }
+  for (const list of config.actionLists) {
+    for (const key of customFieldKeysFromActions(list.actions)) out.add(key);
+  }
+  return [...out];
 }
 export function failureFields(sample: RuleSample & AgentFields & { turnId?: string | null }): EventFields {
   const turn = projectFields({ turnId: sample.turnId, outcome: { kind: "failed", error: sample.error } },
@@ -88,7 +146,7 @@ export function actionParameterIssue(action: HookAction, event: HookEvent | "fai
 
 export function supportsAction(event: HookEvent | "failed", action: HookAction) {
   const allowed: readonly string[] = eventActions[event];
-  return allowed.includes(action.type === "compact" ? "command" : action.type) && !actionParameterIssue(action, event);
+  return allowed.includes(canonicalType(action)) && !actionParameterIssue(action, event);
 }
 
 export function renderActions<T extends HookAction>(actions: T[], fields: EventFields, event: HookEvent | "failed" = "failed"): T[] {
@@ -135,8 +193,8 @@ export function hookActions(rule: HookRule, lists: ActionList[]) {
 export function hookSkipReason(rule: HookRule, event: HookRule["event"], provider: string, workspace?: string | null, facts: Facts = {}, lists: ActionList[] = []) {
   if (!rule.enabled) return "已停用";
   if (rule.event !== event) return "事件不匹配";
-  if (!rule.providers.includes("*") && !rule.providers.includes(provider)) return "Provider 不匹配";
-  if (rule.workspaceIds && !rule.workspaceIds.includes(workspace ?? "")) return "工作区不匹配";
+  const scopeReason = ruleScopeSkipReason(rule, provider, workspace);
+  if (scopeReason) return scopeReason;
   const values = { ...facts, provider, "workspace.id": workspace };
   if (event === "permission" && hookActions(rule, lists).some(a => a.type === "permission") &&
       !testPredicate(permissionBinding.condition, values, event)) return permissionBinding.description;

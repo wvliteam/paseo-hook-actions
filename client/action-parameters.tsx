@@ -1,10 +1,10 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
 import { builtinToolNames, builtinTools, type BuiltinToolName } from "../shared/builtin-tools";
-import { commandOptions } from "../shared/rules";
+import { commandOptions, isCompactAction } from "../shared/rules";
 import { templateTimings } from "../shared/action-templates";
 import { eventActions, eventNames, fieldKeys } from "../shared/event-catalog";
-import { supportsAction } from "../shared/hook-actions";
+import { customFieldKeysFromActions, supportsAction } from "../shared/hook-actions";
 import type { HookAction, Target } from "../shared/hook-actions";
 import { RuleInput } from "./rule-form";
 import { RuleSelect, type SelectOption } from "./rule-select";
@@ -41,9 +41,12 @@ function ReadOnlyField({ label, value, theme }: { label: string; value: string; 
 export function ActionParameters({ action, theme, targets, change }: { action: HookAction; theme: Theme; targets: Target[]; change(a: HookAction): void }) {
   const input = (label: string, value: string, edit: (s: string) => void, multi = false) =>
     <Field label={label} value={value} theme={theme} onChange={edit} multi={multi} />;
-  const keys = [...new Set(templateTimings
-    .filter(timing => (eventActions[timing] as readonly string[]).includes(action.type))
-    .flatMap(timing => fieldKeys(timing, "parameter")))];
+  const keys = [...new Set([
+    ...templateTimings
+      .filter(timing => (eventActions[timing] as readonly string[]).includes(action.type))
+      .flatMap(timing => fieldKeys(timing, "parameter")),
+    ...customFieldKeysFromActions([action]),
+  ])];
   function source(label: string, key: "prompt" | "text" | "reason" | "value" | "maxPerHour", raw: string | number | undefined, type: ValueType, multi = false) {
     const parameters = "params" in action ? action.params : undefined;
     const spec: ValueSpec = parameters?.[key] ?? (("substitute" in action && action.substitute && (key === "prompt" || key === "text"))
@@ -104,7 +107,7 @@ export function ActionParameters({ action, theme, targets, change }: { action: H
         return { value, label: tool?.label ?? value, description: (tool?.description ?? "") + " 工具名：" + value + "。" };
       }}
       change={name => change({ ...action, name: name as BuiltinToolName })} />}
-    {(action.type === "command" || action.type === "compact") && <ReadOnlyField label="命令" value={commandOptions[0]?.label ?? "/compact"} theme={theme} />}
+    {isCompactAction(action) && <ReadOnlyField label="命令" value={commandOptions[0]?.label ?? "/compact"} theme={theme} />}
     {action.type === "permission" && <>
       <Picker label="处理方式" theme={theme} value={action.decision} choices={["allow","deny","option"]} choice={value => connectionChoice("decision", value)}
         change={value => change({ type: "permission", decision: value as typeof action.decision })} />

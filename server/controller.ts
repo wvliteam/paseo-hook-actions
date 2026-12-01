@@ -1,14 +1,14 @@
 import { snapshotContract } from "../shared/execution-contract";
 import { completionFor } from "../shared/action-bindings";
 import { HookRunner } from "./hook-runner";
-import { messageIds } from "./prompt-tracker";
+import { isCompletePage, messageIds } from "./prompt-tracker";
 import { boundList, failureFields, renderActions, resolveFailure } from "../shared/hook-actions";
 import { runThresholdCompact } from "./compact";
 import { randomUUID } from "node:crypto";
 import type { PaseoApi } from "./sdk-types";
 import type { RecoverySettings, RecoveryStatus } from "../shared/contracts";
-import { isCompactAction, isSessionUpdate, matchRecoveryRule, matchesRuleError, stepIdentity } from "../shared/rules";
-import { assertIdle, assertUsable, bounded, configHash, Inbox, inputTurnId, latestInput, runRecovery, stable, Stop, userSeq } from "./recovery";
+import { isCompactAction, isSessionUpdate, matchesRuleError, stepIdentity } from "../shared/rules";
+import { assertIdle, assertUsable, bounded, hasUnconfirmedSubmission, Inbox, inputTurnId, latestInput, matchRecoveryRule, ruleVersion, runRecovery, sessionConfigHash, Stop, userSeq } from "./recovery";
 import { hash, Store, terminal, type Journal } from "./store";
 import { sessionFor } from "./paseo-session";
 import { DeliveryUncertain, type Session, type TurnEvent } from "./types";
@@ -87,7 +87,7 @@ export class Controller {
       const signal = new AbortController().signal;
       let page = await bounded(session.after(record.epoch, record.baselineSeq), signal);
       if (page.hasNewer) page = await bounded(session.page(), signal);
-      if (page.error || page.reset || page.gap || page.staleCursor || page.hasNewer || page.epoch !== record.epoch) throw new Error("时间线不完整，仍无法核对阈值压缩");
+      if (!isCompletePage(page) || page.epoch !== record.epoch) throw new Error("时间线不完整，仍无法核对阈值压缩");
       const entries = page.entries.filter(e => e.seqEnd > record.baselineSeq);
       const ownInput = entries.find(e => messageIds(e).includes(expectedId));
       const afterOwn = ownInput ? entries.filter(e => e.seqEnd > ownInput.seqEnd) : [];
@@ -118,14 +118,18 @@ export class Controller {
     await this.hooks.prompts.restore(session, agents);
     for (const record of await this.store.list()) {
       if (terminal.has(record.phase)) continue;
-      const release = await this.store.acquire(record.agentId);
       try {
-        record.phase = record.compactSentAt || record.resumeSentAt ? "uncertain" : "paused";
-        record.reason = "插件重新加载后已暂停，先核对原会话状态；未自动重发消息";
-        record.updatedAt = Date.now();
-        await this.store.write(record);
-        void session(record.agentId).publish(record).catch(() => {});
-      } finally { await release(); }
+        const release = await this.store.acquire(record.agentId);
+        try {
+          record.phase = hasUnconfirmedSubmission(record) ? "uncertain" : "paused";
+          record.reason = "插件重新加载后已暂停，先核对原会话状态；未自动重发消息";
+          record.updatedAt = Date.now();
+          await this.store.write(record);
+          void session(record.agentId).publish(record).catch(() => {});
+        } finally { await release(); }
+      } catch {
+        console.error("Skipped recovery journal during reconcile", { agentId: record.agentId });
+      }
     }
   }
   busy(agentId: string) {
@@ -149,13 +153,12 @@ export class Controller {
     const worker: Running = { abort: new AbortController(), done: Promise.resolve(), feedback: false, queued: [] };
     this.running.set(session.id, worker);
     const drain = async () => {
-      let next: { event: TurnEvent; session: Session } | undefined = { event, session };
+      let next: { event: TurnEvent; session: Session; manual: boolean } | undefined = { event, session, manual };
       while (next && !worker.abort.signal.aborted) {
         worker.feedback = false;
-        await this.execute(next.event, next.session, manual, worker);
-        // Feedback has no automatic turns to attribute to this worker. A distinct
-        // failure can arrive while its previous webhook is awaiting a response.
-        next = worker.feedback ? worker.queued.shift() : undefined;
+        await this.execute(next.event, next.session, next.manual, worker);
+        const queued = worker.queued.shift();
+        next = queued ? { ...queued, manual: false } : undefined;
       }
     };
     worker.done = drain()
@@ -203,7 +206,7 @@ export class Controller {
           (event.outcome.error.message === agent.lastError && matchesRuleError(rule, event.outcome.error, agent.provider, facts)))) return;
       }
       const page = await read(session.page());
-      if (page.error || page.reset || page.gap || page.staleCursor) throw new Stop("paused", "无法定位失败时间线");
+      if (!isCompletePage(page, { allowNewer: true })) throw new Stop("paused", "无法定位失败时间线");
       const lastUser = userSeq(page.entries);
       if (lastUser < 0) throw new Stop("paused", "无法定位失败前的用户输入");
       const input = latestInput(page.entries);
@@ -243,10 +246,10 @@ export class Controller {
       const record: Journal = {
         schemaVersion: 1, agentId: session.id, provider: agent.provider, incidentId, phase: "detected",
         failedTurnId: event.turnId, epoch: page.epoch, baselineSeq: page.window.maxSeq,
-        userSeq: lastUser, configHash: configHash(agent),
+        userSeq: lastUser, configHash: sessionConfigHash(agent),
         compactMessageId: `tlr-compact-${incidentId}`, resumeMessageId: `tlr-resume-${incidentId}`,
         contract: snapshotContract("failed", agent.id, event.turnId ?? key, matchedRule, configuredRule.actions, agent),
-        rule: configuredRule, ruleConfigHash: hash(stable([matchedRule, list])), actionListId: list?.id, revision: list?.revision,
+        rule: configuredRule, ruleConfigHash: ruleVersion(matchedRule, settings.actionLists), actionListId: list?.id, revision: list?.revision,
         steps: rule.actions.map((action, i) => ({ stepId: stepIdentity(action, i), type: action.type, completion: completionFor(action), state: "未提交" })),
         lastFailure: event.turnId && input ? {
           turnId: event.turnId, inputSeq: input.seqEnd,
@@ -279,21 +282,43 @@ export class Controller {
     if (prompt && (prompt.state === "pending" || prompt.state === "uncertain")) return {
       ...active, agentId, incidentId: prompt.id, updatedAt: prompt.updatedAt, reason: prompt.reason,
       phase: prompt.state === "pending" ? "resume_waiting" : "uncertain",
-      ...(prompt.state === "uncertain" && { workflowId: prompt.id }),
+      ...(prompt.state === "uncertain" && { workflowId: prompt.id, workflowKind: "prompt" as const }),
     };
     const threshold = await this.thresholdStatus(agentId);
-    if (threshold) return { ...threshold, ...active, workflowId: threshold.incidentId };
+    if (threshold) return { ...threshold, ...active, workflowId: threshold.incidentId, workflowKind: "threshold" as const };
     const record = await this.store.read(agentId);
     const status: RecoveryStatus = record ?? { agentId, incidentId: "", phase: "idle", updatedAt: Date.now(), reason: "尚无轮次上限恢复记录" };
-    return { ...status, ...active };
+    const workflowId = record?.phase === "uncertain" && !this.running.has(agentId) ? record.incidentId : undefined;
+    return { ...status, ...active, ...(workflowId && { workflowId, workflowKind: "recovery" as const }) };
+  }
+  private async releaseRecovery(session: Session, expectedId: string): Promise<RecoveryStatus | null> {
+    const previous = await this.store.read(session.id);
+    if (!previous || previous.phase !== "uncertain" || previous.incidentId !== expectedId) return null;
+    const release = await this.store.acquire(session.id);
+    try {
+      const record = await this.store.read(session.id);
+      if (!record || record.phase !== "uncertain" || record.incidentId !== expectedId) return null;
+      const signal = new AbortController().signal;
+      assertIdle(await bounded(session.snapshot(), signal));
+      record.phase = "paused";
+      record.reason = "已人工核对并解除恢复占用，原操作未重发";
+      record.updatedAt = Date.now();
+      await this.store.write(record);
+      void session.publish(record).catch(() => {});
+      return { agentId: session.id, incidentId: expectedId, phase: "paused", updatedAt: record.updatedAt, reason: record.reason };
+    } finally { await release(); }
   }
   async releaseWorkflow(session: Session, executionId: string): Promise<RecoveryStatus> {
     const row = await this.hooks.prompts.inspect(session, { release: executionId });
-    if (row?.state !== "settled" && !await this.releaseThreshold(session, executionId)) {
-      throw new Error("所选执行已变更，请重新检查状态");
+    if (row?.state === "settled") {
+      return { agentId: session.id, incidentId: executionId, phase: "paused", updatedAt: Date.now(), reason: row.reason };
     }
-    return { agentId: session.id, incidentId: executionId, phase: "paused", updatedAt: Date.now(),
-      reason: row?.reason ?? "已人工核对并解除压缩占用，原命令未重发" };
+    if (await this.releaseThreshold(session, executionId)) {
+      return { agentId: session.id, incidentId: executionId, phase: "paused", updatedAt: Date.now(), reason: "已人工核对并解除压缩占用，原命令未重发" };
+    }
+    const released = await this.releaseRecovery(session, executionId);
+    if (released) return released;
+    throw new Error("所选执行已变更，请重新检查状态");
   }
   async retry(session: Session): Promise<RecoveryStatus> {
     if (this.running.has(session.id)) return this.inspect(session.id);
@@ -309,7 +334,7 @@ export class Controller {
     if (old && evidence?.code && old.provider === agent.provider && evidence.messageHash === hash(agent.lastError)) {
       const page = await bounded(session.page(), abort.signal);
       const input = latestInput(page.entries);
-      if (!page.error && !page.reset && !page.gap && !page.staleCursor && !page.hasNewer &&
+      if (isCompletePage(page) &&
           page.epoch === old.epoch && input?.seqEnd === evidence.inputSeq && inputTurnId(input, old) === evidence.turnId) {
         error.code = evidence.code;
         turnId = evidence.turnId;
@@ -324,14 +349,14 @@ export class Controller {
       const laterFailure = input?.turnId && input.seqEnd > old.baselineSeq && page.entries.some(e =>
         e.turnId === input.turnId && e.seqEnd > input.seqEnd && e.item.type === "error" &&
         matchesRuleError(rule, { message: e.item.message }, agent.provider, facts));
-      if (page.error || page.reset || page.gap || page.staleCursor || page.hasNewer || page.epoch !== old.epoch || !laterFailure) {
+      if (!isCompletePage(page) || page.epoch !== old.epoch || !laterFailure) {
         throw new Error("上次续执行提示已接收，请先核对其后的失败轮次");
       }
       turnId = input.turnId ?? null;
     }
     if (old?.phase === "uncertain") {
       const page = await bounded(session.after(old.epoch, old.baselineSeq), abort.signal);
-      if (page.error || page.reset || page.epoch !== old.epoch || page.gap || page.staleCursor || page.hasNewer) throw new Error("仍无法确认上次操作结果，请先检查原会话");
+      if (!isCompletePage(page) || page.epoch !== old.epoch) throw new Error("仍无法确认上次操作结果，请先检查原会话");
       const previousRule = old.rule ?? resolveFailure(rule, settings.actionLists);
       const requiresCompact = previousRule.actions.some(isCompactAction);
       const confirmed = old.resumeSentAt
@@ -356,8 +381,8 @@ export class Controller {
     this.stopAgent(agentId);
     await Promise.all([this.running.get(agentId)?.done, ready]);
     const record = await this.store.read(agentId);
-    if (record && !["recovered", "accepted", "tripped", "uncertain"].includes(record.phase)) {
-      record.phase = record.compactSentAt || record.resumeSentAt ? "uncertain" : "paused";
+    if (record && !terminal.has(record.phase)) {
+      record.phase = hasUnconfirmedSubmission(record) ? "uncertain" : "paused";
       record.reason = "已取消自动续执行；已提交的操作可能继续运行"; record.updatedAt = Date.now();
       await this.store.write(record);
       if (session) await session.publish(record);

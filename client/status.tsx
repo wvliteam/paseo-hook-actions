@@ -1,3 +1,4 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ActionButton } from "./hook-settings";
 import { SkeletonLines, StatusPill, useDelayedFlag } from "./ui-primitives";
 import { eventNames } from "../shared/event-catalog";
@@ -50,63 +51,85 @@ export function RecoveryPanel(props: PluginAgentPanelProps) {
 }
 
 function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentPanelProps) {
+  const queryClient = useQueryClient();
   const inspect = useRpc(inspectRpc);
   const retry = useRpc(retryRpc);
   const release = useRpc(releaseRpc);
   const cancel = useRpc(cancelRpc);
   const metadata = useAgent(agentId, agent => agent.metadata?.[STATUS_KEY]);
-  const [status, setStatus] = useState<RecoveryStatus | null>(null);
-  const latestStatus = useRef<RecoveryStatus | null>(null);
-  const latestRequest = useRef(0);
-  const [error, setError] = useState("");
+  const statusQueryKey = ["paseo-hook-actions", "recovery-status", agentId] as const;
+  const historyQueryKey = ["paseo-hook-actions", "hooks-history", agentId] as const;
+  const provisionalAck = useRef(false);
+  const [actionError, setActionError] = useState("");
   const [activeAction, setActiveAction] = useState<ActionKind | null>(null);
 
-  const acceptStatus = useCallback((value: RecoveryStatus, authoritative = false) => {
-    if (value.agentId !== agentId || (!authoritative && latestStatus.current && value.updatedAt < latestStatus.current.updatedAt)) return;
-    latestStatus.current = value;
-    setStatus(value);
-  }, [agentId]);
+  const commitStatus = useCallback((value: RecoveryStatus, authoritative = false, isProvisional = false) => {
+    if (value.agentId !== agentId) return;
+    queryClient.setQueryData<RecoveryStatus | undefined>(statusQueryKey, current => {
+      if (!authoritative && current && value.updatedAt < current.updatedAt) return current;
+      provisionalAck.current = isProvisional;
+      return value;
+    });
+  }, [agentId, queryClient]);
+
+  const statusQuery = useQuery<RecoveryStatus>({
+    queryKey: statusQueryKey,
+    queryFn: async () => {
+      const statusAtStart = queryClient.getQueryData<RecoveryStatus>(statusQueryKey);
+      const value = await inspect({ agentId });
+      const live = queryClient.getQueryData<RecoveryStatus>(statusQueryKey);
+      // An empty inspect gets a fresh timestamp without reading a newer journal record.
+      const provisional = value.phase === "idle";
+      if (live && live !== statusAtStart && (provisional || value.updatedAt === live.updatedAt)) return live;
+      const authoritative = (!!value.workflowId || provisionalAck.current) && live === statusAtStart;
+      if (!authoritative && live && value.updatedAt < live.updatedAt) return live;
+      provisionalAck.current = false;
+      return value;
+    },
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
 
   useEffect(() => {
     const parsed = statusSchema.safeParse(metadata);
-    if (parsed.success) acceptStatus(parsed.data);
-  }, [metadata, acceptStatus]);
+    if (parsed.success) commitStatus(parsed.data);
+  }, [metadata, commitStatus]);
 
-  const act = useCallback(async (kind: ActionKind | null, fn: typeof inspect) => {
-    const request = ++latestRequest.current;
-    const statusAtStart = latestStatus.current;
-    setActiveAction(kind);
-    setError("");
-    try {
-      const value = await fn({ agentId });
-      if (request !== latestRequest.current) return;
-      const live = latestStatus.current;
-      // An empty inspect or a retry acknowledgement gets a fresh timestamp without reading a newer journal record.
-      const provisional = value.phase === "idle" || (kind === "retry" && value.phase === "checking");
+  const actionMutation = useMutation<RecoveryStatus, Error, { kind: ActionKind; run: () => Promise<RecoveryStatus> }, { statusAtStart?: RecoveryStatus }>({
+    onMutate: ({ kind }) => {
+      setActiveAction(kind);
+      setActionError("");
+      return { statusAtStart: queryClient.getQueryData<RecoveryStatus>(statusQueryKey) };
+    },
+    mutationFn: ({ run }) => run(),
+    onSuccess: (value, { kind }, context) => {
+      const live = queryClient.getQueryData<RecoveryStatus>(statusQueryKey);
+      const statusAtStart = context?.statusAtStart;
+      const retryAck = kind === "retry" && value.phase === "checking";
+      const provisional = value.phase === "idle" || retryAck;
       if (live && live !== statusAtStart && (provisional || value.updatedAt === live.updatedAt)) return;
-      // An earlier idle check may have a newer display timestamp than a restored workflow.
-      acceptStatus(value, !!value.workflowId && live === statusAtStart);
-    } catch (e) {
-      if (request !== latestRequest.current) return;
-      const isInspect = kind === null || kind === "inspect";
-      if (isInspect && latestStatus.current !== statusAtStart) return;
-      setError(e instanceof Error && e.message ? e.message : isInspect ? "无法读取恢复状态" : "操作失败");
-    } finally {
-      if (request === latestRequest.current) setActiveAction(null);
-    }
-  }, [agentId, acceptStatus]);
+      const authoritative = (!!value.workflowId || (kind === "inspect" && provisionalAck.current)) && live === statusAtStart;
+      commitStatus(value, authoritative, retryAck);
+      if (kind !== "inspect") void queryClient.invalidateQueries({ queryKey: historyQueryKey });
+    },
+    onError: (err, { kind }, context) => {
+      if (kind === "inspect" && queryClient.getQueryData<RecoveryStatus>(statusQueryKey) !== context?.statusAtStart) return;
+      setActionError(err.message || (kind === "inspect" ? "无法读取恢复状态" : "操作失败"));
+    },
+    onSettled: () => setActiveAction(null),
+  });
 
-  useEffect(() => {
-    void act(null, inspect);
-    return () => { latestRequest.current++; };
-  }, [act, inspect]);
-
-  const busy = activeAction !== null;
+  const status = statusQuery.data ?? null;
+  const queryError = statusQuery.isError && !status
+    ? (statusQuery.error instanceof Error && statusQuery.error.message ? statusQuery.error.message : "无法读取恢复状态")
+    : "";
+  const error = actionError || queryError;
+  const busy = activeAction !== null || actionMutation.isPending;
   const canCancel = !!status && (ACTIVE_PHASES.has(status.phase) || status.phase === "awaiting_permission" || status.hookActive);
   const hookOnly = status?.phase === "idle" && status.hookActive;
   const tone = status ? phaseTone(hookOnly ? "checking" : status.phase, theme.colors) : null;
   const updatedText = status ? formatUpdatedAt(status.updatedAt) : "";
-  const showStatusLoading = useDelayedFlag(!status && !error, 300, 500, !!error);
+  const showStatusLoading = useDelayedFlag(!status && !error && statusQuery.isPending, 300, 500, !!error);
   const heading = status
     ? hookOnly ? "自动动作执行中" : phaseLabels[status.phase]
     : error
@@ -124,11 +147,14 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
       {!!error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 13, lineHeight: 19 }}>{error}</Text>}
     </View>
     <SettingsSection title="恢复操作"><SettingsCard>
-      <SettingsAction label="检查原会话与恢复记录" actionLabel={activeAction === "inspect" ? "检查中…" : "检查状态"} disabled={busy} onPress={() => void act("inspect", inspect)} />
-      {status?.workflowId && <SettingsAction label="核对原会话后解除此次占用" hint="会检查会话是否空闲及对应轮次的证据。" actionLabel={activeAction === "release" ? "核对中…" : "核对并解除占用"} disabled={busy}
-        onPress={() => void act("release", input => release({ ...input, executionId: status.workflowId! }))} />}
-      <SettingsAction label="按当前规则手动重试一次" actionLabel={activeAction === "retry" ? "重试中…" : "重试恢复"} disabled={busy} onPress={() => void act("retry", retry)} />
-      <SettingsAction label="停止尚未提交的自动动作" hint={!canCancel && status ? "当前没有进行中的自动动作" : undefined} actionLabel={activeAction === "cancel" ? "取消中…" : "取消自动续执行"} disabled={busy || !canCancel} onPress={() => void act("cancel", cancel)} />
+      <SettingsAction label="检查原会话与恢复记录" actionLabel={activeAction === "inspect" ? "检查中…" : "检查状态"} disabled={busy}
+        onPress={() => actionMutation.mutate({ kind: "inspect", run: () => inspect({ agentId }) })} />
+      {status?.workflowId && <SettingsAction label="核对原会话后解除此次占用" hint={status.workflowKind === "recovery" ? "会检查会话是否空闲；请先在原会话确认上次操作结果，解除后不会重发。" : "会检查会话是否空闲及对应轮次的证据。"} actionLabel={activeAction === "release" ? "核对中…" : "核对并解除占用"} disabled={busy}
+        onPress={() => actionMutation.mutate({ kind: "release", run: () => release({ agentId, executionId: status.workflowId! }) })} />}
+      <SettingsAction label="按当前规则手动重试一次" actionLabel={activeAction === "retry" ? "重试中…" : "重试恢复"} disabled={busy}
+        onPress={() => actionMutation.mutate({ kind: "retry", run: () => retry({ agentId }) })} />
+      <SettingsAction label="停止尚未提交的自动动作" hint={!canCancel && status ? "当前没有进行中的自动动作" : undefined} actionLabel={activeAction === "cancel" ? "取消中…" : "取消自动续执行"} disabled={busy || !canCancel}
+        onPress={() => actionMutation.mutate({ kind: "cancel", run: () => cancel({ agentId }) })} />
     </SettingsCard></SettingsSection>
     <ExecutionHistory agentId={agentId} theme={theme} />
   </View>;
@@ -146,56 +172,35 @@ function permissionHistory(evidence: NonNullable<Execution["permission"]>) {
 
 function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAgentPanelProps["theme"] }) {
   const load = useRpc(historyRpc);
-  const [history, setHistory] = useState<{ agentId: string; rows: Execution[] } | null>(null);
-  const [errorState, setErrorState] = useState<{ agentId: string; message: string } | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [filter, setFilter] = useState<string>("全部");
-  const [revision, setRevision] = useState(0);
-  const loadedAgent = useRef<string | null>(null);
-  useEffect(() => {
-    let current = true;
-    const isInitial = loadedAgent.current !== agentId;
-    if (isInitial) {
-      setLoading(true);
-      setRefreshing(false);
-    } else {
-      setRefreshing(true);
-    }
-    void load({ agentId }).then(items => {
-      if (!current) return;
-      loadedAgent.current = agentId;
-      setHistory({ agentId, rows: items });
-      setErrorState(null);
-      setFilter(value => value === "全部" || items.some(row => row.event === value) ? value : "全部");
-    }).catch(() => {
-      if (current) setErrorState({ agentId, message: "无法读取执行历史" });
-    }).finally(() => {
-      if (current) {
-        setLoading(false);
-        setRefreshing(false);
-      }
-    });
-    return () => { current = false; };
-  }, [agentId, load, revision]);
-  const rows = history?.agentId === agentId ? history.rows : [];
-  const error = errorState?.agentId === agentId ? errorState.message : "";
-  const currentAgentLoading = !error && (loading || loadedAgent.current !== agentId);
+  const historyQuery = useQuery<Execution[]>({
+    queryKey: ["paseo-hook-actions", "hooks-history", agentId],
+    queryFn: () => load({ agentId }),
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const rows = historyQuery.data ?? [];
+  const error = historyQuery.isError ? "无法读取执行历史" : "";
+  const loading = historyQuery.isPending;
+  const refreshing = historyQuery.isFetching && !historyQuery.isPending;
   const activeFilter = filter === "全部" || rows.some(row => row.event === filter) ? filter : "全部";
-  const showSkeleton = useDelayedFlag(currentAgentLoading && !rows.length && !error, 300, 500, !!error);
+  useEffect(() => {
+    if (filter !== "全部" && rows.length && !rows.some(row => row.event === filter)) setFilter("全部");
+  }, [filter, rows]);
+  const showSkeleton = useDelayedFlag(loading && !rows.length && !error, 300, 500, !!error);
   const holdingSkeleton = showSkeleton && !error;
   const visible = rows.filter(r => activeFilter === "全部" || r.event === activeFilter);
   return <SettingsSection title="最近执行"><SettingsCard><View style={{ padding: 12, gap: 8 }} aria-busy={loading || refreshing || holdingSkeleton || undefined}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
       {["全部", ...new Set(rows.map(r => r.event))].map(f => <ActionButton key={f} label={(activeFilter === f ? "✓ " : "") + (eventNames[f as Execution["event"]] ?? f)} theme={theme} onPress={() => setFilter(f)} />)}
-      <ActionButton label={refreshing ? "刷新中…" : "刷新记录"} disabled={loading || refreshing} theme={theme} onPress={() => setRevision(n => n + 1)} />
+      <ActionButton label={refreshing ? "刷新中…" : "刷新记录"} disabled={loading || refreshing} theme={theme} onPress={() => void historyQuery.refetch()} />
     </View>
     {!!error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{error}</Text>}
     {holdingSkeleton && <SkeletonLines theme={theme} rows={2} />}
-    {!holdingSkeleton && currentAgentLoading && !rows.length && !error && <View style={{ minHeight: 38 }} />}
+    {!holdingSkeleton && loading && !rows.length && !error && <View style={{ minHeight: 38 }} />}
     {visible.map(row => <View key={row.id} style={{ gap: 6 }}>
-      <ActionButton label={formatUpdatedAt(row.startedAt) + " · " + row.ruleId + " · " + row.reason} theme={theme} onPress={() => setExpanded(id => id === row.id ? null : row.id)} />
+      <ActionButton label={formatUpdatedAt(row.startedAt) + " · " + row.ruleId + " · " + (phaseLabels[row.reason as Phase] ?? row.reason)} theme={theme} onPress={() => setExpanded(id => id === row.id ? null : row.id)} />
       {expanded === row.id && <Text selectable style={{ color: theme.colors.foreground, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, padding: 10, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}>{[row.event + " · " + row.source,
         row.contract && `目录 v${row.contract.definitionVersion} · ${row.contract.hook}`,
         row.contract && [row.contract.provider, row.contract.workspaceId, "Agent " + row.contract.agentId,
@@ -208,6 +213,6 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
           step.observation?.turnId && "轮次 " + step.observation.turnId, step.observation?.outcome, step.deliveryId].filter(Boolean).join(" · ")),
         !row.steps.some(step => step.deliveryId === row.deliveryId) && row.deliveryId].filter(Boolean).join("\n")}</Text>}
     </View>)}
-    {!currentAgentLoading && !error && !visible.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>暂无执行记录</Text>}
+    {!loading && !error && !visible.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>暂无执行记录</Text>}
   </View></SettingsCard></SettingsSection>;
 }

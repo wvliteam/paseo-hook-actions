@@ -58,29 +58,53 @@ export default function contribute(server: PluginServerContext) {
     actions = state.status === "ready" ? viewTemplates(state.values).values.templates : [];
     changed();
   });
-  const remove = server.addHook("agent.turn.after", (event, { paseo }) => hooks.runForAgent(event.agent.id, async signal => {
-    await controller.connect(paseo, id => sessionWithEvents(paseo, id));
-    const session = sessionWithEvents(paseo, event.agent.id);
-    // A waiting recovery worker needs its terminal callback before doing any hook I/O.
-    const active = controller.observeTurn(event);
-    if (signal.aborted) return;
-    const consumed = await hooks.turn(event, session, session.appendNote);
-    if (signal.aborted) return;
-    void runtime.ended(event).catch(() => {});
-    if (!active && !consumed && event.outcome.kind === "failed") controller.turn(event, session);
-  }));
-  const removeOpen = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+  const remove = server.addHook("agent.turn.after", async (event, { paseo, signal: hookSignal }) => {
+    if (hookSignal?.aborted) return;
+    void hooks.runForAgent(event.agent.id, async signal => {
+      await controller.connect(paseo, id => sessionWithEvents(paseo, id));
+      const session = sessionWithEvents(paseo, event.agent.id);
+      // A waiting recovery worker needs its terminal callback before doing any hook I/O.
+      const active = controller.observeTurn(event);
+      if (signal.aborted) return;
+      const consumed = await hooks.turn(event, session, session.appendNote);
+      if (signal.aborted) return;
+      void runtime.ended(event).catch(() => {});
+      if (!active && !consumed && event.outcome.kind === "failed") controller.turn(event, session);
+    }).catch(() => console.error("Hook turn.after processing failed", { agentId: event.agent.id }));
+  });
+  const removeOpen = server.addHook("agent.open.before", async ({ request }, { paseo, signal }) => {
+    if (signal?.aborted) return;
     runtime.connect(paseo);
     if (request.purpose === "interactive") runtime.opened(request.agentId);
     try { return await hooks.open(request); }
     catch { console.error("Skipped startup instructions", { agentId: request.agentId }); }
   });
   const subscriptions = [
-    server.addHook("agent.turn.before", async (event, { paseo }) => { runtime.connect(paseo); await runtime.started(event); }),
-    server.addHook("agent.permission.before", async (event, { paseo }) => { runtime.connect(paseo); await runtime.permission(event); }),
-    server.addHook("agent.permission.after", async (event, { paseo }) => { runtime.connect(paseo); await runtime.resolved(event); }),
-    server.addHook("agent.close.after", async ({ agent }, { paseo }) => { runtime.connect(paseo); await runtime.closed(agent); }),
-    server.addHook("agent.archive.after", async ({ agent, archivedAt }, { paseo }) => { runtime.connect(paseo); await runtime.closed(agent, archivedAt); }),
+    server.addHook("agent.turn.before", async (event, { paseo, signal }) => {
+      if (signal?.aborted) return;
+      runtime.connect(paseo);
+      void runtime.started(event).catch(() => {});
+    }),
+    server.addHook("agent.permission.before", async (event, { paseo, signal }) => {
+      if (signal?.aborted) return;
+      runtime.connect(paseo);
+      void runtime.permission(event).catch(() => {});
+    }),
+    server.addHook("agent.permission.after", async (event, { paseo, signal }) => {
+      if (signal?.aborted) return;
+      runtime.connect(paseo);
+      void runtime.resolved(event).catch(() => {});
+    }),
+    server.addHook("agent.close.after", async ({ agent }, { paseo, signal }) => {
+      if (signal?.aborted) return;
+      runtime.connect(paseo);
+      void runtime.closed(agent).catch(() => {});
+    }),
+    server.addHook("agent.archive.after", async ({ agent, archivedAt }, { paseo, signal }) => {
+      if (signal?.aborted) return;
+      runtime.connect(paseo);
+      void runtime.closed(agent, archivedAt).catch(() => {});
+    }),
   ];
   server.handle(historyRpc, async ({ agentId }, { paseo }) => {
     const session = sessionWithEvents(paseo, agentId);

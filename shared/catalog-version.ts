@@ -73,12 +73,14 @@ export function versionedCatalog<S extends z.ZodObject>(current: S, collections:
     const { active, unavailable } = split(raw);
     const result = current.safeParse(active);
     if (!result.success) { result.error.issues.forEach(issue => ctx.addIssue({ code: "custom", path: issue.path, message: issue.message })); return z.NEVER; }
-    // Limits and uniqueness include inactive entries so a new rule cannot shadow one on upgrade.
+    // Uniqueness includes inactive entries so a new rule cannot shadow one on upgrade,
+    // while collection limits apply only to active entries so higher-version entries cannot break editing.
     const ruleIds = new Set<string>();
     for (const { name, key, limit } of collections) {
       const entries = raw[name];
       if (!Array.isArray(entries)) continue;
-      if (limit && entries.length > limit) ctx.addIssue({ code: "custom", path: [name], message: "已达到配置数量上限" });
+      const activeEntries = active[name];
+      if (limit && Array.isArray(activeEntries) && activeEntries.length > limit) ctx.addIssue({ code: "custom", path: [name], message: "已达到配置数量上限" });
       const seen = name === "rules" || name === "hookRules" ? ruleIds : new Set<string>();
       for (const [i, entry] of entries.entries()) {
         if (!object(entry) || typeof entry[key] !== "string") continue;

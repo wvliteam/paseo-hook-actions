@@ -1,13 +1,14 @@
 import { useRef, useState } from "react";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { Modal } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
-import { ConditionGroups, RuleCard, RuleForm, RuleInput } from "./rule-form";
-import { SegmentedControl } from "./ui-primitives";
-import { RuleSelect, useCloseRuleMenu } from "./rule-select";
-import { newStepId, explainRecoveryRules, type RuleSample } from "../shared/rules";
-import { eventFields, failureFields, hookActions, hookMatches, hookSkipReason, renderActions, resolveFailure, supportsAction, newHookAction, type Target, type HookAction, type HookConfig, type HookRule } from "../shared/hook-actions";
+import { ConditionGroups, RuleCard, RuleForm } from "./rule-form";
+import { isHovered, SegmentedControl, UiButton, withAlpha } from "./ui-primitives";
+import { RuleSelect } from "./rule-select";
+import { isCompactAction, newStepId, explainRecoveryRules, type RuleSample } from "../shared/rules";
+import { customFieldKeysFromConfig, eventFields, failureFields, hookActions, hookMatches, hookSkipReason, renderActions, resolveFailure, newHookAction, type Target, type HookAction, type HookConfig, type HookRule } from "../shared/hook-actions";
 
-import { isPresence, permissionBinding, testPredicate, timings, hookEvents, eventNames, eventActions, defaultTests, fieldKeys, fields, operators, type Predicate, type HookEvent, type ActionKind, type Facts } from "../shared/event-catalog";
+import { isPresence, permissionBinding, testPredicate, timings, hookEvents, eventNames, eventActions, defaultTests, fieldForKey, fieldKeys, fields, operators, type Predicate, type HookEvent, type Facts } from "../shared/event-catalog";
 
 import { conditionIssue, draftActions, hookDraftIssues, missingThreshold } from "./hook-draft";
 import { PredicateInput } from "./predicate-input";
@@ -15,33 +16,18 @@ import { canonicalPredicate, conditionValueIssue } from "../shared/event-catalog
 import { RuleActions } from "./rule-actions";
 import { Field, Picker } from "./action-parameters";
 import type { ActionTemplate } from "../shared/action-templates";
+import { moveRuleToIndex } from "./rule-order";
+import { RuleOrderHandle, useRuleDrag } from "./rule-order-control";
 
-import { withAlpha } from "./ui-primitives";
 import { EventFieldPicker } from "./event-field-picker";
 import { TargetConnectionEditor } from "./target-connection-editor";
 import { PERMISSION_FIELDS_VERSION } from "../shared/event-projection";
-import { needsWorkspace, isModelAction } from "../shared/action-bindings";
+import { canonicalType, needsWorkspace, isModelAction } from "../shared/action-bindings";
 import { enumChoice, fieldChoice, operatorChoice, timingChoice } from "./select-copy";
 
 type Theme = PluginSurfaceProps["theme"];
-export function ActionButton({ label, onPress, theme, disabled = false }: { label: string; onPress(): void; theme: Theme; disabled?: boolean }) {
-  const closeMenu = useCloseRuleMenu();
-  return <Pressable accessibilityRole="button" disabled={disabled} onPress={() => { closeMenu(); onPress(); }}
-    style={state => {
-      const hovered = "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
-      return {
-        paddingHorizontal: 12,
-        minHeight: 36,
-        justifyContent: "center",
-        borderWidth: 1,
-        borderRadius: 8,
-        borderColor: hovered && !disabled ? withAlpha(theme.colors.foregroundMuted, 0.45) : theme.colors.border,
-        backgroundColor: state.pressed ? theme.colors.surface2 : hovered ? theme.colors.surface1 : theme.colors.surface0,
-        opacity: disabled ? 0.45 : 1,
-      };
-    }}>
-    <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>{label}</Text>
-  </Pressable>;
+export function ActionButton(props: { label: string; onPress(): void; theme: Theme; disabled?: boolean }) {
+  return <UiButton {...props} minHeight={36} />;
 }
 function sampleText(input: string, nullable?: boolean) {
   if (!input) return undefined;
@@ -60,28 +46,42 @@ export function DryRun({ config, sample, change, theme }: { config: HookConfig; 
   const [event, setEvent] = useState<"failed" | HookEvent>("failed");
   const [extra, setExtra] = useState<Facts>({});
   const setFact = (key: string, input: string) => {
+    const field = fieldForKey(key);
+    if (!field) return;
     const next = { ...extra };
     if (!input) delete next[key];
-    else if (fields[key].boolean) next[key] = input === "true";
-    else next[key] = fields[key].numeric ? Number(input) : sampleText(input, fields[key].nullable);
+    else if (field.boolean) next[key] = input === "true";
+    else next[key] = field.numeric ? Number(input) : sampleText(input, field.nullable);
     setExtra(next);
   };
   const facts = { ...eventFields(sample), "$requestFieldsVersion": PERMISSION_FIELDS_VERSION, ...(["completed", "failed", "canceled"].includes(event) ? { "outcome.kind": event } : {}), ...extra };
   const failed = event === "failed";
   const result = failed ? explainRecoveryRules(config.rules, sample, { ...failureFields(sample), ...extra }) : undefined;
-  const hook = !failed && config.hookRules.find(rule => hookMatches(rule, event, sample.provider, sample.workspaceId, facts, config.actionLists));
+  const multiFire = event === "slowTurn" || event === "slowRequest";
+  const matchedHooks = failed ? [] : config.hookRules.filter(rule => hookMatches(rule, event, sample.provider, sample.workspaceId, facts, config.actionLists));
+  const firingHooks = multiFire ? matchedHooks : matchedHooks.slice(0, 1);
   let preview: string[] = [];
   try {
-    const actions = result?.winner ? resolveFailure(result.winner, config.actionLists).actions : !failed && hook ? hookActions(hook, config.actionLists) : [];
-    const rendered = renderActions(actions, failed ? { ...failureFields(sample), ...extra } : facts, event);
-    const display = (a: typeof actions[number]) => "prompt" in a ? a.prompt : "text" in a ? a.text : a.type === "command" || a.type === "compact" ? "/compact" : JSON.stringify(actionPreview(a));
-    preview = rendered.map((action, i) => `${i + 1}. ${display(action) !== display(actions[i]) ? display(actions[i]) + " → " : ""}${display(action)}`);
+    const display = (a: HookAction) => "prompt" in a ? a.prompt : "text" in a ? a.text : isCompactAction(a) ? "/compact" : JSON.stringify(actionPreview(a));
+    if (failed) {
+      const actions = result?.winner ? resolveFailure(result.winner, config.actionLists).actions : [];
+      const rendered = renderActions(actions, { ...failureFields(sample), ...extra }, event);
+      preview = rendered.map((action, i) => `${i + 1}. ${display(action) !== display(actions[i]) ? display(actions[i]) + " → " : ""}${display(action)}`);
+    } else {
+      preview = firingHooks.flatMap(rule => {
+        const actions = hookActions(rule, config.actionLists);
+        const rendered = renderActions(actions, facts, event);
+        const prefix = firingHooks.length > 1 ? `[${rule.id}] ` : "";
+        return rendered.map((action, i) => `${prefix}${i + 1}. ${display(action) !== display(actions[i]) ? display(actions[i]) + " → " : ""}${display(action)}`);
+      });
+    }
   } catch (e) { preview = [(e as Error).message]; }
   return <View style={{ gap: 8 }}>
     <TimingPicker label="预览时机" value={event} choices={["failed", ...hookEvents]} theme={theme} change={v => { setEvent(v); setExtra({}); }} />
     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>仅预览匹配结果和参数，不执行动作。字段留空表示未提供；输入 {'""'} 表示空字符串，可为空的字段可输入 null。</Text>
-    {fieldKeys(event).filter(k => !["provider", "workspace.id", "agent.title", "outcome.kind", "error.code", "outcome.error.code", "error.message"].includes(k)).map(k => {
-      const field = fields[k];
+    {[...new Set([...fieldKeys(event), ...customFieldKeysFromConfig(config)])].filter(k => !["provider", "workspace.id", "agent.title", "outcome.kind", "error.code", "outcome.error.code", "error.message"].includes(k)).map(k => {
+      const field = fieldForKey(k);
+      if (!field) return null;
       const label = fieldChoice(k, event).label + (event === "resolved" && field.fromRequest ? "（来自原请求）" : field.source === "derived" ? "（派生值）" : "");
       return field.values
         ? <Picker key={k} label={label} value={String(extra[k] ?? "")} choices={["", ...field.values]} choice={value => enumChoice(k, value)} theme={theme} change={v => setFact(k, v)} />
@@ -94,7 +94,8 @@ export function DryRun({ config, sample, change, theme }: { config: HookConfig; 
       <Field label="错误文本" value={sample.error.message} onChange={message => change({ ...sample, error: { ...sample.error, message } })} theme={theme} /></>}
     {failed ? result?.rows.map(row => <Text key={row.id} style={{ color: theme.colors.foreground }}>{row.id} · {row.outcome} · {row.reason}</Text>) :
       config.hookRules.map(rule => {
-        const reason = hookSkipReason(rule, event, sample.provider, sample.workspaceId, facts, config.actionLists) ?? (rule === hook ? "首条命中" : "匹配，优先级较低");
+        const reason = hookSkipReason(rule, event, sample.provider, sample.workspaceId, facts, config.actionLists)
+          ?? (firingHooks.includes(rule) ? (multiFire ? "到期触发" : "首条命中") : "匹配，优先级较低");
         return <Text key={rule.id} style={{ color: theme.colors.foreground }}>{rule.id} · {reason}</Text>;
       })}
     <Text selectable style={{ color: theme.colors.foreground }}>{preview.join("\n") || "无匹配动作"}</Text>
@@ -162,7 +163,7 @@ export function EventForm({ rule, config, theme, compact, templates, change }: {
   if (rule.workspaceIds) filters.push("workspace.id ∈ " + JSON.stringify(rule.workspaceIds));
   if (actions.some(a => a.type === "permission")) filters.push(conditionText(permissionBinding.condition));
   if (groups.length) filters.push("(" + groups.map(group => group.map(conditionText).join(" AND ")).join(" OR ") + ")");
-  const actionTypes = actions.map(a => a.type === "compact" ? "command" : a.type).join(" → ");
+  const actionTypes = actions.map(a => canonicalType(a)).join(" → ");
   return <RuleForm theme={theme} id={rule.id} enabled={rule.enabled} workspaceIds={rule.workspaceIds}
     scopeRequired={actions.some(action => needsWorkspace(rule.event, action))}
     onId={id => patch({ id })} onEnabled={enabled => patch({ enabled })} onScope={workspaceIds => patch({ workspaceIds })}
@@ -175,13 +176,17 @@ export function EventForm({ rule, config, theme, compact, templates, change }: {
       onDelete={(i, j) => setGroup(i, groups[i].filter((_, index) => index !== j))}
       controls={(test, i, j) => {
         const update = (next: Predicate) => setGroup(i, groups[i].map((old, n) => n === j ? canonicalPredicate(next) : old));
-        const field = <EventFieldPicker label="字段" value={test.field} event={rule.event} options={fieldKeys(rule.event).map(value => ({ value, label: fields[value].label }))} theme={theme}
-          onSelect={field => update({ field, op: operators(field)[0], value: fields[field].values?.[0] ?? "" })} />;
+        const field = <EventFieldPicker label="字段" value={test.field} event={rule.event} options={fieldKeys(rule.event).map(value => ({ value, label: fieldForKey(value)?.label ?? value }))} theme={theme}
+          onSelect={field => update({ field, op: operators(field)[0], value: fieldForKey(field)?.values?.[0] ?? "" })} />;
         const options = operators(test.field).map(value => operatorChoice(test.field, value, rule.event));
         const operator = <RuleSelect label="比较方式" value={test.op} options={options} theme={theme}
-          onSelect={op => update({ ...test, op, value: isPresence(op) ? "" : op === "in"
-            ? Array.isArray(test.value) ? test.value : [String(test.value || fields[test.field]?.values?.[0] || "")]
-            : Array.isArray(test.value) ? test.value[0] : test.value ?? "" })} />;
+          onSelect={op => {
+            const currentValues = fieldForKey(test.field)?.values;
+            const nextVal = isPresence(op) ? "" : op === "in"
+              ? Array.isArray(test.value) ? test.value : [String(test.value || currentValues?.[0] || "")]
+              : Array.isArray(test.value) ? test.value[0] : (test.value === "" || test.value === undefined || test.value === null) ? (currentValues?.[0] ?? "") : test.value;
+            update({ ...test, op, value: nextVal });
+          }} />;
         const target = isPresence(test.op) ? null : <PredicateInput test={test} theme={theme} change={update} />;
         return { field, operator, target, validationMessage: conditionIssue(rule.event, test) ?? conditionValueIssue(test) };
       }} />
@@ -199,8 +204,22 @@ export function EventForm({ rule, config, theme, compact, templates, change }: {
 }
 export function HookEditor({ config, theme, compact, templates, change }: { templates: ActionTemplate[]; config: HookConfig; theme: Theme; compact: boolean; change(patch: Partial<HookConfig>): void }) {
   const [editing, setEditing] = useState<number | null>(null);
+  const [orderingRuleId, setOrderingRuleId] = useState<string | null>(null);
   // Retain all timings while this rule is being edited, including shared-list bindings.
   const drafts = useRef(new WeakMap<HookRule, Map<HookEvent, HookRule>>());
+  const moveHookRule = (id: string, targetIndex: number) => {
+    const next = moveRuleToIndex(config.hookRules, id, targetIndex);
+    if (next === config.hookRules) return;
+    const editingId = editing !== null ? config.hookRules[editing]?.id : undefined;
+    change({ hookRules: next });
+    if (editingId) setEditing(next.findIndex(r => r.id === editingId));
+  };
+  const ruleDrag = useRuleDrag(
+    config.hookRules.map(rule => rule.id),
+    editing !== null || orderingRuleId !== null || config.hookRules.length < 2,
+    `${config.hookRules.length}:${editing ?? "none"}`,
+    (id, targetId) => moveHookRule(id, config.hookRules.findIndex(rule => rule.id === targetId)),
+  );
   const scoped = config.hookRules.filter(rule => {
     if (rule.event !== "permission" || !hookActions(rule, config.actionLists).some(a => a.type === "permission")) return false;
     return !rule.tests?.length || rule.tests.some(group => fields["request.kind"].values!.some(kind =>
@@ -210,28 +229,68 @@ export function HookEditor({ config, theme, compact, templates, change }: { temp
   return <View style={{ gap: 10 }}>
     {!!scoped.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>仅在工具请求时应答的规则：{scoped.map(rule => rule.id).join("、")}。其他请求继续匹配后续规则。</Text>}
     {!config.hookRules.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>暂无其他事件规则。返回后点击“新增规则”，选择触发时机即可创建。</Text>}
-    {config.hookRules.map((rule,i) => {
+    {config.hookRules.map((rule, i) => {
       const timingsDraft = drafts.current.get(rule) ?? new Map<HookEvent, HookRule>();
       const edit = (next: HookRule) => {
         drafts.current.delete(rule); drafts.current.set(next, timingsDraft);
         change({ hookRules: config.hookRules.map((old, n) => i === n ? next : old) });
       };
-      return <View key={i} style={{ gap: 6, paddingVertical: 6, borderTopWidth: 1, borderColor: theme.colors.border }}>
-      <ActionButton theme={theme} label={rule.id + " · " + eventNames[rule.event]} onPress={() => setEditing(editing === i ? null : i)} />
-      {editing !== i && hookDraftIssues(rule, config.actionLists).all.map(issue => <Text key={issue} accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{issue}</Text>)}
-      {editing === i && <>
-        <TimingPicker value={rule.event} choices={hookEvents} theme={theme}
-          change={value => {
-            timingsDraft.set(rule.event, rule);
-            const next = timingsDraft.get(value) ?? { ...rule, event: value };
-            edit(next);
-          }} />
-        <EventForm templates={templates} compact={compact} config={config} rule={rule} theme={theme} change={edit} />
-        <ActionButton label="上移" disabled={i===0} theme={theme} onPress={() => {
-          const list=[...config.hookRules]; [list[i-1],list[i]]=[list[i],list[i-1]]; change({hookRules:list}); setEditing(i-1);
-        }} />
-        <ActionButton label="删除规则" theme={theme} onPress={() => {change({hookRules: config.hookRules.filter((_,n)=>i!==n)}); setEditing(null);}} />
-      </>}
-    </View>; })}
+      const dragging = ruleDrag.drag?.id === rule.id;
+      const dropMarker = ruleDrag.drag?.targetId === rule.id && !dragging ? <View pointerEvents="none"
+        style={{ position: "absolute", left: 0, right: 0, height: 2, opacity: 0.9, backgroundColor: theme.colors.accent, ...(ruleDrag.drag.after ? { bottom: 0 } : { top: 0 }) }} /> : null;
+      return <View key={rule.id || i} ref={node => ruleDrag.register(rule.id, node)} collapsable={false}
+        style={[{ gap: 6, paddingVertical: 6, borderTopWidth: 1, borderColor: dragging ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface0 }, ruleDrag.rowStyle(rule.id, theme)]}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{i + 1}</Text>
+          </View>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <ActionButton theme={theme} label={rule.id + " · " + eventNames[rule.event]} onPress={() => setEditing(editing === i ? null : i)} />
+          </View>
+          <RuleOrderHandle id={rule.id} index={i} total={config.hookRules.length} theme={theme}
+            disabled={config.hookRules.length < 2 || editing !== null} active={dragging}
+            onChoosePosition={() => setOrderingRuleId(rule.id)} onStart={() => ruleDrag.start(rule.id)}
+            onMove={ruleDrag.move} onEnd={ruleDrag.end} />
+        </View>
+        {editing !== i && hookDraftIssues(rule, config.actionLists).all.map(issue => <Text key={issue} accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{issue}</Text>)}
+        {editing === i && <>
+          <TimingPicker value={rule.event} choices={hookEvents} theme={theme}
+            change={value => {
+              timingsDraft.set(rule.event, rule);
+              const next = timingsDraft.get(value) ?? { ...rule, event: value };
+              edit(next);
+            }} />
+          <EventForm templates={templates} compact={compact} config={config} rule={rule} theme={theme} change={edit} />
+          <View style={{ flexDirection: "row", gap: 8 }}>
+            <ActionButton label="删除规则" theme={theme} onPress={() => { change({ hookRules: config.hookRules.filter((_, n) => i !== n) }); setEditing(null); }} />
+          </View>
+        </>}
+        {dropMarker}
+      </View>;
+    })}
+    <Modal title="调整事件规则顺序" open={orderingRuleId !== null} onOpenChange={open => { if (!open) setOrderingRuleId(null); }}>
+      <Modal.Content>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20, marginBottom: 6 }}>选择“{orderingRuleId}”在事件规则列表中的位置，应用并点击“保存规则”后生效。</Text>
+        <View style={{ gap: 8 }}>
+          {config.hookRules.map((rule, index) => {
+            const current = rule.id === orderingRuleId;
+            return <Pressable key={rule.id} accessibilityRole="button" accessibilityLabel={`移至优先级 ${index + 1}`}
+              accessibilityState={{ selected: current }} aria-selected={current}
+              onPress={() => { if (orderingRuleId) moveHookRule(orderingRuleId, index); setOrderingRuleId(null); }}
+              style={s => {
+                const hovered = isHovered(s);
+                return {
+                  minHeight: 48, paddingHorizontal: 12, paddingVertical: 10, gap: 3, borderRadius: 8, borderWidth: 1,
+                  borderColor: current ? theme.colors.accent : theme.colors.border,
+                  backgroundColor: s.pressed ? theme.colors.surface2 : current ? withAlpha(theme.colors.accent, 0.08) : hovered ? theme.colors.surface1 : theme.colors.surface0,
+                };
+              }}>
+              <Text style={{ color: current ? theme.colors.accent : theme.colors.foreground, fontSize: 13, fontWeight: current ? "600" : "500", fontVariant: ["tabular-nums"] }}>第 {index + 1} 位{current ? " · 当前位置" : ""}</Text>
+              <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{rule.id} · {eventNames[rule.event]}</Text>
+            </Pressable>;
+          })}
+        </View>
+      </Modal.Content>
+    </Modal>
   </View>;
 }
