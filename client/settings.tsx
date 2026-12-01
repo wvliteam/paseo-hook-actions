@@ -13,6 +13,8 @@ import { actionLabels } from "./action-parameters";
 import { type HookEvent, hookEvents } from "../shared/event-catalog";
 import { resolveFailure, type Target, type HookRule, type HookConfig } from "../shared/hook-actions";
 import type { RuleSample } from "../shared/rules";
+import type { RulePreset } from "../shared/rule-presets";
+import { RulePresetPicker } from "./rule-presets";
 import { RuleBuilder } from "./rule-builder";
 import { RuleOrderHandle, useRuleDrag } from "./rule-order-control";
 import { moveRuleToIndex } from "./rule-order";
@@ -144,6 +146,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [draftBase, setDraftBase] = useState<{ values: RecoverySettings; revision: string } | null>(null);
   const [newRuleDraft, setNewRuleDraft] = useState<RecoveryRule | null>(null);
   const [newHook, setNewHook] = useState<HookRule | null>(null);
+  const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
   const newEventDrafts = useRef(new Map<HookEvent, { rule: HookRule; initial?: HookRule; blocked: string[] }>());
   const failedDraft = useRef({ edited: false, enabledEdited: false, blocked: [] as string[] });
   const [blockedItems, setBlockedItems] = useState<string[]>([]);
@@ -282,6 +285,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     setBlockedItems([]);
     failedDraft.current = { edited: false, enabledEdited: false, blocked: [] };
     setNewHook(null);
+    setSelectedPresetId(null);
     if (!isEditing) startEditing();
     setNewRuleError("");
     setNewRuleDraft({
@@ -292,10 +296,39 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     });
   };
 
+  const applyRulePreset = (preset: RulePreset) => {
+    if (settings.saving) return;
+    const existingIds = [
+      ...rulesDraft.map(rule => rule.id),
+      ...hookDraft.hookRules.map(rule => rule.id),
+    ];
+    const draft = preset.build(existingIds);
+    newEventDrafts.current.clear();
+    setBlockedItems([]);
+    setNewRuleError("");
+    setSelectedPresetId(preset.id);
+    if (draft.kind === "failed") {
+      failedDraft.current = { edited: true, enabledEdited: true, blocked: [] };
+      setNewHook(null);
+      setNewRuleDraft(draft.rule);
+    } else {
+      failedDraft.current = { edited: false, enabledEdited: false, blocked: [] };
+      newEventDrafts.current.set(draft.rule.event, { rule: draft.rule, initial: undefined, blocked: [] });
+      setNewHook(draft.rule);
+      setNewRuleDraft({
+        id: draft.rule.id, enabled: draft.rule.enabled, providers: ["codex"],
+        trigger: { errorCodes: [], messageContains: [] },
+        conditions: [[{ field: "error.code", op: "equal", value: "" }]],
+        actions: [{ ...newAction("continue"), stepId: newStepId() }],
+      });
+    }
+  };
+
   const config: HookConfig = { ...hookDraft, rules: rulesDraft };
   const updateExtras = (patch: Partial<EventSettings>) => { setHookDraft(prev => ({ ...prev, ...patch })); setDirty(true); setRulesError(""); };
   const timingPicker = <TimingPicker value={newHook?.event ?? "failed"} choices={["failed", ...hookEvents]} theme={theme} change={value => {
     if (!newRuleDraft || value === (newHook?.event ?? "failed")) return;
+    setSelectedPresetId(null);
     setNewRuleError("");
     const defaultDraft = newHook && newEventDrafts.current.get(newHook.event)?.initial;
     if (newHook) newEventDrafts.current.set(newHook.event, { rule: newHook, initial: defaultDraft ?? undefined, blocked: blockedItems });
@@ -788,11 +821,12 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       </Modal.Content>
     </Modal>
 
-    <Modal title="新增规则" open={newRuleDraft !== null} onOpenChange={open => { if (!open) { setNewRuleDraft(null); setNewHook(null); setNewRuleError(""); } }}>
+    <Modal title="新增规则" open={newRuleDraft !== null} onOpenChange={open => { if (!open) { setNewRuleDraft(null); setNewHook(null); setSelectedPresetId(null); setNewRuleError(""); } }}>
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         <RuleEditorScroll theme={theme} compact={layout.compact}>
           {newRuleDraft && <>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>填写条件和命中后的动作，添加后需点击“保存规则”生效。</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>可先从常见场景预设一键填充，再按需修改条件和动作；添加后需点击“保存规则”生效。</Text>
+            <RulePresetPicker selectedId={selectedPresetId} theme={theme} compact={layout.compact} disabled={settings.saving} onApply={applyRulePreset} />
             {timingPicker}
             {blockedItems.map((issue, i) => <AlertBanner key={i} tone="danger" theme={theme}
               action={<ActionButton theme={theme} label={`移除失效项 ${i + 1}`} onPress={() => setBlockedItems(items => items.filter((_, n) => n !== i))} />}>
@@ -807,7 +841,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                     setNewRuleError(""); setNewRuleDraft(current => current ? { ...current, ...update, ...(update.actions && { actionListId: undefined }) } : current);
                   }} />}
             <RuleFooter theme={theme} label="添加到草稿" error={newRuleError || failureOrderIssue || ""} disabled={settings.saving || newRuleBlocked} onConfirm={newHook ? addEventRule : addNewRule}
-              onCancel={() => { setNewHook(null); setNewRuleDraft(null); setNewRuleError(""); }} />
+              onCancel={() => { setNewHook(null); setNewRuleDraft(null); setSelectedPresetId(null); setNewRuleError(""); }} />
           </>}
         </RuleEditorScroll>
       </Modal.Content>
