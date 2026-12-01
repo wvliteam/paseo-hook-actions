@@ -9,14 +9,14 @@
 | `index.server.ts` | 注册 host 级设置、7 个 Paseo 生命周期 Hook（`turn.before/after`、`open.before`、`permission.before/after`、`close.after`、`archive.after`）与 6 个状态/控制 RPC |
 | `server/controller.ts` | 失败触发筛选、错误与时间线关联、每 Agent worker、压缩并发槽位、恢复速率限制、手动重试/取消与重载恢复 |
 | `server/recovery.ts` | 失败恢复状态机、超时与取消边界、时间线增量观察、发送前复核及有序动作链执行 |
-| `server/hook-runner.ts` | 通用事件规则与启动规则执行器、成功链调度、`/hook-input` 来源凭据、通知额度预留与 `session_context` 内置工具注册 |
+| `server/hook-runner.ts`、`server/builtin-tools.ts` | 通用事件规则与启动规则执行器、成功链调度、`/hook-input` 来源凭据、通知额度预留与 5 个内置 Agent 工具注册（`session_context`、`hook_metadata_get`/`set`、`hook_notify`、`hook_status`） |
 | `server/event-runtime.ts` | 派生事件运行时（`slowTurn`、`slowRequest`、`toolFailed`、`contextHigh`、`tripped`、`uncertain`）与权限请求快照校验 |
 | `server/success-chain.ts`、`server/prompt-tracker.ts` | 成功后模型动作链执行、消息归属追踪与重载后核对 |
 | `server/feedback.ts`、`server/targets.ts`、`server/metadata.ts` | 时间线备注、Webhook 投递（`redirect: "error"` 与 `idempotency-key`）、MCP 连接解析、会话元数据读写 |
-| `server/store.ts`、`server/paseo-session.ts` | Zod journal schema、文件锁、原子持久化、30 天历史清理与 Paseo SDK 适配 |
-| `shared/` | 跨端共享的 Zod 契约（`contracts.ts`）、规则与条件匹配（`rules.ts`、`conditions.ts`）、事件目录（`event-catalog.ts`、`hook-actions.ts`、`action-bindings.ts`）、复用动作（`action-templates.ts`）、值来源与目标校验（`value-spec.ts`、`targets.ts`、`metadata.ts`） |
-| `index.client.tsx`、`client/` | 设置屏（`settings.tsx`）、规则/条件/动作/目标编辑器、中文化选项与悬浮说明（`select-copy.ts`、`select-tooltip.tsx`）、拖动手柄排序（`rule-order-control.tsx`）、Agent 面板与时间线渲染（`status.tsx`） |
-| `preview/`、`tests/` | 独立 H5 设置预览（不打包进插件）；单元测试、浏览器回归与隔离 daemon 冒烟测试（`tests/daemon-smoke.ts`、`tests/fake-codex.mjs`） |
+| `server/store.ts`、`server/paseo-session.ts`、`server/sdk-types.ts` | Zod journal schema、文件锁、原子持久化、30 天历史清理、Paseo SDK 适配，以及从 `@getpaseo/plugin/server` 派生服务端类型（保障无 `node_modules` 干净安装通过边界校验） |
+| `shared/` | 跨端共享的 Zod 契约（`contracts.ts`）、规则与条件匹配（`rules.ts`、`conditions.ts`）、规则预设（`rule-presets.ts`）、内置工具目录（`builtin-tools.ts`）、事件目录（`event-catalog.ts`、`hook-actions.ts`、`action-bindings.ts`）、复用动作（`action-templates.ts`）、值来源与目标校验（`value-spec.ts`、`targets.ts`、`metadata.ts`） |
+| `index.client.tsx`、`client/` | 设置屏（`settings.tsx`）、一键规则预设选择器（`rule-presets.tsx`）、规则/条件/动作/目标编辑器、中文化选项与悬浮说明（`select-copy.ts`、`select-tooltip.tsx`）、拖动手柄排序（`rule-order-control.tsx`）、Agent 面板与时间线渲染（`status.tsx`） |
+| `preview/`、`tests/` | 独立 H5 设置预览（不打包进插件）；单元测试、浏览器回归、无 `node_modules` 干净安装测试（`tests/install-smoke.ts`）与隔离 daemon 冒烟测试（`tests/daemon-smoke.ts`、`tests/fake-codex.mjs`） |
 
 ## 2. 默认失败恢复流程与状态机
 

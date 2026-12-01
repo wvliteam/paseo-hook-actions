@@ -2,11 +2,13 @@
 
 <img src="assets/icon.png" alt="Paseo Hook Actions" width="96" height="96" />
 
-Configure ordered error recovery, chain compaction, follow-up prompts and feedback after a confirmed user turn, and supply workspace-specific instructions when an interactive agent first opens. New success and startup rules are opt-in.
+Automate ordered hook-triggered actions for Paseo agents, starting with out-of-the-box error recovery for Codex turn limits.
 
-Paseo plugin with configurable error recovery rules. The default rule reacts to Codex's session_turn_limit_exceeded error. It sends /compact in the original agent session, observes the resulting timeline, then submits one continuation prompt. It stops instead of looping if the same limit recurs.
+By default, only one rule is enabled: when a Codex turn fails with `session_turn_limit_exceeded`, the plugin sends `/compact` in the original session, waits for the compaction event, and submits one continuation prompt. It never forks a session, replays tools, approves permissions, or loops if the limit recurs.
 
-The plugin does not fork or create a new session. A completed compaction event does not prove that a third-party provider has reset its turn counter. The real provider's 100-turn reset behavior has not been verified; if the continuation still reaches the limit, the plugin stops and reports the incident.
+All other automation is opt-in: timeline notes, webhook notifications, custom session metadata updates, automatic tool-permission responses, follow-up prompt chains, and workspace-scoped session startup configuration (system instructions, session environment variables, built-in agent tools `session_context` / `hook_metadata_get` / `hook_metadata_set` / `hook_notify` / `hook_status`, and MCP servers).
+
+> A completed compaction event does not prove that a third-party provider has reset its turn counter. If the continuation still reaches the limit, the plugin stops and reports the incident.
 
 ## Install
 
@@ -35,7 +37,7 @@ The repository and package are named `paseo-hook-actions`, and the registry list
 
 The settings and status UI is currently in Simplified Chinese.
 
-- **Settings -> Plugins -> Paseo Hook Actions -> 规则配置**: toggle **启用自动规则** under **插件设置**, manage reusable actions under **动作管理** and webhook/MCP targets under **管理通知目标和 MCP 服务**, edit **失败规则** and **其他事件规则**, and test drafts with **预览匹配**. Drag the row grip (or activate it via tap/keyboard) in edit mode to reorder priority, then select **保存更改** to apply.
+- **Settings -> Plugins -> Paseo Hook Actions -> 规则配置**: toggle **启用自动规则** under **插件设置**, manage reusable actions under **动作管理** and webhook/MCP targets under **管理通知目标和 MCP 服务**, edit **失败规则** and **其他事件规则** (or start from built-in rule presets in **新增规则**), and test drafts with **预览匹配**. Drag the row grip (or activate it via tap/keyboard) in edit mode to reorder priority, then select **保存规则** to apply.
 - **Agent panel (规则执行状态)**: inspect the current incident and latest 20 executions, manually retry a confirmed limit error, release uncertain workflow locks, or cancel pending automatic work.
 - **Slash commands**:
   - `/hook-input <task>`: submit a task with a verifiable user-input receipt for success follow-up model prompts (pure feedback rules on completed turns work without this command).

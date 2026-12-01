@@ -212,7 +212,7 @@ metadata.set 写入键校验仅要求 custom 前缀及非空后缀，比读取�
 | metadata.set | patch：一个或多个自定义键及各自值来源；每键可选写入/替换或删除 | 支持 JSON、字段引用、文本模板；只写当前会话 custom 命名空间，不消耗模型轮次 |
 | instruction | text：可绑定字符串 | 非空、最多 4000 字符；追加本次启动系统说明，同文去重，不消耗模型轮次 |
 | env | key：变量名；value：可绑定字符串 | key 满足 [A-Za-z_][A-Za-z0-9_]*；value 最多 4000 字符，可为空；只修改本次启动环境 |
-| tool | name 固定为 session_context | 界面只读；附加“当前会话信息”工具，无输入参数，返回 id、workspaceId、provider |
+| tool | name 可选 5 个内置工具之一 | 附加受限内置 Agent 工具：`session_context`（当前会话/工作区/provider ID）、`hook_metadata_get`/`hook_metadata_set`（读写本会话 custom 元数据）、`hook_notify`（向已登记 Webhook 发通知，20 次/小时，不暴露 URL/凭据）、`hook_status`（只读恢复与近期执行摘要） |
 | mcp | target：已登记 MCP 服务 | 将服务加入本次启动请求，不在 Hook 触发时直接调用 MCP 工具 |
 | permission | decision：allow/deny/option；option：选项 ID；reason：可绑定拒绝理由 | 仅工具请求；option 模式必填当前选项 ID，最多 256 字符；deny 才能填 reason，最多 1000 字符；只可放末步 |
 
@@ -288,7 +288,7 @@ headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。�
 - prompt/continue 的 completion 默认 turn_finished，等待对应轮次成功结束；可选 accepted，SDK 接收即结束，只能放末步。
 - command 固定等待压缩结算；permission 以应答提交为完成边界且只可放末步。其他类型完成条件固定，不提供任意完成策略配置。
 - contextHigh 含 command 时必须单步；纯 note/notify 可组合最多 8 步。
-- 同启动规则内 env.key 和 MCP target 分别不能重复；任何启动参数或目标解析失败，整组修改不应用。
+- 同启动规则内 env.key、tool.name 和 MCP target 分别不能重复；任何启动参数或目标解析失败，整组修改不应用。
 - “成功后提示次数上限”可在事件规则编辑：1–20，默认每条规则、每个会话每小时 3 次；每条 prompt/continue 模型消息计一次。
 - failed 纯备注/通知/元数据链不使用恢复额度；含模型动作的链仍受恢复额度及执行占用保护。模型动作还要检查空闲状态、待处理权限及预算等运行条件。
 - 去重和提交凭据由插件管理，重复回调、重载或结果不明不会直接重发已记录提交。
@@ -309,7 +309,7 @@ headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。�
 
 ### 8.3 启动配置组合
 
-分别保存 instruction、env、tool、mcp 动作；规则选 create/resume/refresh 中需要的时机并指定工作区，按顺序引用。env 变量名可填 PROJECT_MODE；tool 固定为 session_context；mcp 选已登记服务。
+分别保存 instruction、env、tool、mcp 动作；规则选 create/resume/refresh 中需要的时机并指定工作区，按顺序引用。env 变量名可填 PROJECT_MODE；tool 可按需选择 session_context、hook_metadata_get、hook_metadata_set、hook_notify 或 hook_status；mcp 选已登记服务。
 
 ### 8.4 成功后压缩并继续
 
