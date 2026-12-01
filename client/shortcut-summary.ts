@@ -1,3 +1,4 @@
+import { builtinTools } from "../shared/builtin-tools";
 import type { HookAction } from "../shared/hook-actions";
 import { templateText, type ValueSpec } from "../shared/value-spec";
 
@@ -35,7 +36,7 @@ export function shortcutSummary(action: HookAction): string {
     ].join("\n");
     case "env": return "变量名 · " + (action.key || "待填写") + "\n变量值 · " + parameter(action, "value", action.value, '""');
     case "mcp": return "MCP 服务 · " + (action.target || "待选择");
-    case "tool": return "工具 · " + action.name;
+    case "tool": return "工具 · " + (builtinTools[action.name]?.title ?? action.name) + "（" + action.name + "）";
     case "permission": {
       if (action.decision === "allow") return "处理方式 · 允许";
       if (action.decision === "deny") return "处理方式 · 拒绝\n拒绝理由 · " + parameter(action, "reason", action.reason, "未设置");

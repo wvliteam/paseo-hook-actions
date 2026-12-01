@@ -7,8 +7,7 @@ import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import { defineAgentTool } from "@getpaseo/plugin/server";
-import { z } from "zod";
+import { createBuiltinTools } from "./builtin-tools";
 import { isFeedback, stepIdentity, type RecoveryRule } from "../shared/rules";
 import type { HookEvent, Facts } from "../shared/event-catalog";
 import type { HookAction } from "../shared/hook-actions";
@@ -37,10 +36,17 @@ export class HookRunner {
   private abort = new AbortController();
   private read<T>(promise: Promise<T>) { return bounded(promise, this.abort.signal); }
   private locks: Store;
+  private builtinTool: ReturnType<typeof createBuiltinTools>;
   readonly prompts: PromptTracker;
   constructor(private store: Store, private settings: () => Promise<RecoverySettings>, private busy: (agentId: string) => boolean, private compact?: OwnedCompact) {
     this.locks = new Store(join(store.directory, "hooks", "locks"));
     this.prompts = new PromptTracker(store.directory, settings, (agent, work) => this.serial(modelLane(agent), work), this.abort.signal);
+    this.builtinTool = createBuiltinTools({
+      store,
+      settings,
+      history: agentId => this.history(agentId),
+      reserveNotification: (agentId, ruleId, limit) => this.reserveNotification(agentId, ruleId, limit),
+    });
   }
   private dir(agent: string) { return this.prompts.dir(agent); }
   private path(agent: string, id: string) { return this.prompts.path(agent, id); }
@@ -381,7 +387,11 @@ export class HookRunner {
         switch (action.type) {
           case "instruction": result = { ...result, appendSystemPrompt: [...new Set([...(result.appendSystemPrompt ?? []), action.text])] }; break;
           case "env": result = { ...result, env: { ...result.env, [action.key]: action.value } }; break;
-          case "tool": result = { ...result, tools: [...result.tools.filter(t => t.name !== sessionContextTool.name), sessionContextTool] }; break;
+          case "tool": {
+            const tool = this.builtinTool(action.name);
+            result = { ...result, tools: [...result.tools.filter(t => t.name !== tool.name), tool] };
+            break;
+          }
           case "mcp": {
             const target = config.targets.find(t => t.id === action.target && t.kind === "mcp");
             if (!target) throw new Error("MCP 目标不存在");
@@ -401,8 +411,3 @@ export class HookRunner {
     return result;
   }
 }
-
-const sessionContextTool = defineAgentTool({
-  name: "session_context", title: "当前会话信息", description: "读取当前 Agent、工作区和 provider 标识。",
-  input: z.object({}), execute: (_input, { agent }) => ({ structuredContent: { id: agent.id, workspaceId: agent.workspaceId, provider: agent.provider } }),
-});

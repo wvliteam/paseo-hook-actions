@@ -1,5 +1,6 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
+import { builtinToolNames, builtinTools, type BuiltinToolName } from "../shared/builtin-tools";
 import { commandOptions } from "../shared/rules";
 import { templateTimings } from "../shared/action-templates";
 import { eventActions, eventNames, fieldKeys } from "../shared/event-catalog";
@@ -97,7 +98,12 @@ export function ActionParameters({ action, theme, targets, change }: { action: H
     {["instruction", "env", "tool", "mcp"].includes(action.type) && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>仅用于本次前台交互式启动，规则必须指定工作区。</Text>}
     {action.type === "permission" && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>仅应答当前工具权限请求，必须放在最后一步；选项 ID 使用该请求提供的允许或拒绝行为。</Text>}
     {action.type === "env" && <>{input("变量名", action.key, key => change({ ...action, key }))}{source("变量值", "value", action.value, "string")}</>}
-    {action.type === "tool" && <ReadOnlyField label="工具" value="读取当前会话信息" theme={theme} />}
+    {action.type === "tool" && <Picker label="内置工具" theme={theme} value={action.name} choices={builtinToolNames}
+      choice={value => {
+        const tool = builtinTools[value as BuiltinToolName];
+        return { value, label: tool?.label ?? value, description: (tool?.description ?? "") + " 工具名：" + value + "。" };
+      }}
+      change={name => change({ ...action, name: name as BuiltinToolName })} />}
     {(action.type === "command" || action.type === "compact") && <ReadOnlyField label="命令" value={commandOptions[0]?.label ?? "/compact"} theme={theme} />}
     {action.type === "permission" && <>
       <Picker label="处理方式" theme={theme} value={action.decision} choices={["allow","deny","option"]} choice={value => connectionChoice("decision", value)}

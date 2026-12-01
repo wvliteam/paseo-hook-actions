@@ -8,6 +8,7 @@ import { chainIssue, needsWorkspace } from "./action-bindings";
 import { configId as id, stepIdSchema, validateStepIds, recoveryActionSchemaFor, recoveryRuleSchema, type RecoveryRule, type RuleSample } from "./rules";
 
 import { eventActions, agentFieldKeys, fields, fieldDefinition, projectFields, fieldKeys, hookEvents, conditionValueIssue, permissionBinding, storedPredicate, canonicalPredicate, testPredicate, thresholdField, readField, requestFieldKeys, type Facts, type HookEvent, type ActionKind } from "./event-catalog";
+import { builtinToolNames } from "./builtin-tools";
 import { targetSchema } from "./targets";
 export { targetSchema } from "./targets";
 
@@ -20,7 +21,7 @@ export function hookActionSchemaFor(mode: "rule" | "template") {
     z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, type: z.literal("instruction"), ...textOptions }),
     z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: parameterBindings, type: z.literal("env"), key: mode === "rule" ? envKey : envKey.or(z.literal("")), value: z.string().max(4000).default("") }),
     z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: z.never().optional(), type: z.literal("mcp"), target }),
-    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: z.never().optional(), type: z.literal("tool"), name: z.literal("session_context") }),
+    z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: z.never().optional(), type: z.literal("tool"), name: z.enum(builtinToolNames) }),
     z.object({ shortcutId: shortcutIdSchema.optional(), stepId: stepIdSchema, params: parameterBindings, type: z.literal("permission"), decision: z.enum(["allow", "deny", "option"]), option: z.string().max(256).optional(), reason: z.string().max(1000).optional(), optionDenyReason: z.string().max(1000).optional() }),
   ]).superRefine((action, ctx) => {
     const issue = authoredParameterIssue(action, mode);
@@ -153,7 +154,7 @@ export function actionChainIssue(event: HookEvent | "failed", actions: HookActio
   if (issue) return issue;
   const startupKeys = new Set<string>();
   for (const action of actions) {
-    const key = action.type === "env" ? "env." + action.key : action.type === "mcp" ? "mcp." + action.target : undefined;
+    const key = action.type === "env" ? "env." + action.key : action.type === "mcp" ? "mcp." + action.target : action.type === "tool" ? "tool." + action.name : undefined;
     if (key && startupKeys.has(key)) return "启动配置键重复：" + key;
     if (key) startupKeys.add(key);
     if (needsWorkspace(event, action) && !workspaces?.length) return "请指定适用工作区";

@@ -2,6 +2,7 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
 import { canAppendAction, canPlaceActions, canonicalType, completionFor } from "../shared/action-bindings";
 import { bindShortcut, shortcutIdFor, shortcutIssue, templateTimings, type ActionTemplate } from "../shared/action-templates";
+import { builtinTools } from "../shared/builtin-tools";
 import { eventNames, type HookEvent } from "../shared/event-catalog";
 import { newHookAction, supportsAction, type HookAction, type Target } from "../shared/hook-actions";
 import { newAction, newStepId, stepIdentity } from "../shared/rules";
@@ -21,9 +22,13 @@ function systemActions(event: Timing): Choice[] {
     { value: "system:continue", label: "内置 · 发送接续提示", action: event === "failed" ? newAction("continue") : newHookAction("continue") },
     { value: "system:note", label: "内置 · 添加时间线备注", action: newHookAction("note") },
     { value: "system:instruction", label: "内置 · 追加启动说明", action: newHookAction("instruction") },
-    { value: "system:tool", label: "内置 · 添加会话信息工具", action: newHookAction("tool") },
+    { value: "system:tool", label: "内置 · 添加会话信息工具", action: { type: "tool" as const, name: "session_context" as const }, toolDescription: builtinTools.session_context.description + " 工具名：session_context。" },
+    { value: "system:tool:hook_metadata_get", label: "内置 · 添加读取元数据工具", action: { type: "tool" as const, name: "hook_metadata_get" as const }, toolDescription: builtinTools.hook_metadata_get.description + " 工具名：hook_metadata_get。" },
+    { value: "system:tool:hook_metadata_set", label: "内置 · 添加更新元数据工具", action: { type: "tool" as const, name: "hook_metadata_set" as const }, toolDescription: builtinTools.hook_metadata_set.description + " 工具名：hook_metadata_set。" },
+    { value: "system:tool:hook_notify", label: "内置 · 添加 Webhook 通知工具", action: { type: "tool" as const, name: "hook_notify" as const }, toolDescription: builtinTools.hook_notify.description + " 工具名：hook_notify。" },
+    { value: "system:tool:hook_status", label: "内置 · 添加规则状态查询工具", action: { type: "tool" as const, name: "hook_status" as const }, toolDescription: builtinTools.hook_status.description + " 工具名：hook_status。" },
     { value: "system:deny", label: "内置 · 拒绝工具权限", action: newHookAction("permission") },
-  ].map(choice => ({ ...choice, description: (choice.value === "system:deny" ? "以拒绝应答当前工具权限请求。" : "") + actionChoice(choice.action.type).description }));
+  ].map(({ toolDescription, ...choice }) => ({ ...choice, description: toolDescription ?? ((choice.value === "system:deny" ? "以拒绝应答当前工具权限请求。" : "") + actionChoice(choice.action.type).description) }));
 }
 
 // Only the fixed, scalar system defaults can be identified by their exact parameters.

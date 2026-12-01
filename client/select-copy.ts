@@ -151,7 +151,7 @@ const actionDescription: Record<string, string> = {
   "metadata.set": "更新当前会话的插件自定义元数据，可写入、替换或删除键。",
   instruction: "追加本次会话启动的系统说明，规则须指定工作区。",
   env: "为本次会话启动设置环境变量，规则须指定工作区。",
-  tool: "添加固定的会话信息工具，供代理读取当前会话、工作区和引擎信息；仅用于本次前台启动，须指定工作区。工具名：session_context。",
+  tool: "为本次前台交互式启动添加插件内置工具（支持 session_context、hook_metadata_get、hook_metadata_set、hook_notify、hook_status），规则须指定工作区。",
   mcp: "把已登记的 MCP 服务加入本次前台启动，须指定工作区；此动作本身不调用 MCP 工具。",
 };
 export function actionChoice<Value extends string>(value: Value): SelectOption<Value> {
