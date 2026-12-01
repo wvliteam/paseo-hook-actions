@@ -2,17 +2,17 @@ Automate ordered hook-triggered actions for Paseo agents, starting with out-of-t
 
 By default, only one rule is enabled: when a Codex turn fails with `session_turn_limit_exceeded`, the plugin sends `/compact` in the original session, waits for the compaction event, and submits one continuation prompt. It never forks a session, replays tools, approves permissions, or loops if the limit recurs.
 
-All other automation is opt-in. Define reusable named actions in Action Management, then build prioritized rules across lifecycle and derived hooks (turn start, completion, failure, or cancellation; permission requests and resolutions; tool failures; context usage thresholds; wait timers; and session open, close, or archive), or start from built-in rule presets for common scenarios. Supported actions include error recovery chains, timeline notes, webhook notifications, custom session metadata updates for passing state across hooks, automatic tool-permission responses, and workspace-scoped session startup configuration (system instructions, session environment variables, built-in agent tools, and MCP servers).
-
 ## Setup and settings
 
-Requires a Paseo 0.17.4 or newer daemon with plugins enabled. The settings and status UI is currently in Simplified Chinese.
+Requires Paseo 0.17.4 or newer on both the daemon (with plugins enabled) and each Paseo app client. Supported daemon hosts are macOS and Linux (Windows daemon hosts are not covered by `ps`-based stale lock detection). The settings and status UI is currently in Simplified Chinese.
 
 Open Settings -> Plugins -> Paseo Hook Actions -> 规则配置 (Rule Configuration) to toggle automatic rules, manage named actions and webhook/MCP targets, edit failure rules and other event rules, and preview rule matching without executing actions. Open the 规则执行状态 (Rule Execution Status) agent panel or run `/turn-limit-status`, `/turn-limit-retry`, or `/turn-limit-cancel` to inspect, manually retry, or cancel pending automatic work.
 
 For completed turns, pure feedback and metadata rules can trigger on ordinary turns with a stable turn ID. Follow-up model prompt, continuation, or compaction rules require selecting at least one workspace and starting the task with `/hook-input <task>` so the plugin can verify user-input origin.
 
-## Data access and limits
+## Capabilities, data access, and limits
+
+All other automation beyond the default Codex turn-limit rule is opt-in. Define reusable named actions in Action Management, then build prioritized rules across lifecycle and derived hooks (turn start, completion, failure, or cancellation; permission requests and resolutions; tool failures; context usage thresholds; wait timers; and session open, close, or archive), or start from built-in rule presets for common scenarios. Supported actions include error recovery chains, timeline notes, webhook notifications, custom session metadata updates for passing state across hooks, automatic tool-permission responses, and workspace-scoped session startup configuration (system instructions, session environment variables, built-in agent tools, and MCP servers).
 
 The plugin reads agent status, timeline events, session lifecycle events, permission requests, tool failures, and context usage on interactive agents. Background agents are skipped.
 

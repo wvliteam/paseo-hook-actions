@@ -38,7 +38,7 @@ The repository and package are named `paseo-hook-actions`, and the registry list
 The settings and status UI is currently in Simplified Chinese.
 
 - **Settings -> Plugins -> Paseo Hook Actions -> 规则配置**: toggle **启用自动规则** under **插件设置**, manage reusable actions under **动作管理** and webhook/MCP targets under **管理通知目标和 MCP 服务**, edit **失败规则** and **其他事件规则** (or start from built-in rule presets in **新增规则**), and test drafts with **预览匹配**. Drag the row grip (or activate it via tap/keyboard) in edit mode to reorder priority, then select **保存规则** to apply.
-- **Agent panel (规则执行状态)**: inspect the current incident and latest 20 executions, manually retry a confirmed limit error, release uncertain workflow locks, or cancel pending automatic work.
+- **Agent panel (规则执行状态)**: inspect the current incident and latest 20 executions, manually retry a confirmed limit error, release uncertain workflow locks, or cancel pending automatic work. You can also open it via the **查看规则执行状态** Command Center action when an agent is active.
 - **Slash commands**:
   - `/hook-input <task>`: submit a task with a verifiable user-input receipt for success follow-up model prompts (pure feedback rules on completed turns work without this command).
   - `/turn-limit-status`, `/turn-limit-retry`, `/turn-limit-cancel`: inspect, retry, or cancel recovery actions.
@@ -48,7 +48,7 @@ The settings and status UI is currently in Simplified Chinese.
 - Background agents are skipped. Only the first enabled matching rule runs per event, except timeout escalations (`slowTurn` / `slowRequest`), where each due rule can fire once per turn or request in priority order.
 - Permission auto-responses apply only to `tool` requests and re-validate the live request snapshot, options, workspace, and rule immediately before submission. Invalid or oversized request fields block automatic responses.
 - Journals, workflow locks, and execution history are stored under `$PASEO_HOME/plugin-data/paseo-turn-limit-recovery/` (mode `0700` directories, mode `0600` files). Matched rule snapshots and selected request facts (commands, paths, URLs, option labels) are persisted; full chat history, raw permission input objects, and resolved connection credentials are not written to disk.
-- Uncertain deliveries are never retried automatically. Internal recovery safeguards default to a 2-minute compact timeout, 10-minute resume observation window, 2 concurrent compactions, and 3 recoveries per session per hour.
+- Uncertain deliveries are never retried automatically. Internal recovery safeguards default to a 10-minute compact timeout, 10-minute resume observation window, 2 concurrent compactions, and 3 recoveries per session per hour.
 
 ## Documents
 

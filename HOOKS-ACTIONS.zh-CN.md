@@ -212,7 +212,7 @@ metadata.set 写入键校验仅要求 custom 前缀及非空后缀，比读取�
 | metadata.set | patch：一个或多个自定义键及各自值来源；每键可选写入/替换或删除 | 支持 JSON、字段引用、文本模板；只写当前会话 custom 命名空间，不消耗模型轮次 |
 | instruction | text：可绑定字符串 | 非空、最多 4000 字符；追加本次启动系统说明，同文去重，不消耗模型轮次 |
 | env | key：变量名；value：可绑定字符串 | key 满足 [A-Za-z_][A-Za-z0-9_]*；value 最多 4000 字符，可为空；只修改本次启动环境 |
-| tool | name 可选 5 个内置工具之一 | 附加受限内置 Agent 工具：`session_context`（当前会话/工作区/provider ID）、`hook_metadata_get`/`hook_metadata_set`（读写本会话 custom 元数据）、`hook_notify`（向已登记 Webhook 发通知，20 次/小时，不暴露 URL/凭据）、`hook_status`（只读恢复与近期执行摘要） |
+| tool | name 可选 5 个内置工具之一 | 附加受限内置 Agent 工具：`session_context`（当前会话/工作区/provider ID）、`hook_metadata_get`/`hook_metadata_set`（读写本会话 `paseo-turn-limit-recovery.custom.*` 元数据；注意该命名空间与规则读取的 `metadata.customStatus`/`metadata.custom.*` 共用，勿将其用于自动批准权限或敏感启动注入的信任判断）、`hook_notify`（向已登记 Webhook 发通知，按会话计 20 次/小时，不暴露 URL/凭据，信封 `event` 为 `tool.hook_notify`）、`hook_status`（只读恢复与近期执行摘要） |
 | mcp | target：已登记 MCP 服务 | 将服务加入本次启动请求，不在 Hook 触发时直接调用 MCP 工具 |
 | permission | decision：allow/deny/option；option：选项 ID；reason：可绑定拒绝理由 | 仅工具请求；option 模式必填当前选项 ID，最多 256 字符；deny 才能填 reason，最多 1000 字符；只可放末步 |
 
@@ -280,7 +280,7 @@ command、tool.name、target、环境变量名、权限 decision/option、comple
 
 stdio 不接受 url/headers；http/sse 不接受 command/args/env。MCP 不接受 Webhook 的 method/body/timeoutMs。
 
-headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。环境引用从 daemon 机器读取，变量缺失会阻止执行；不是 Hook 字段替换，解析出的凭据不写回设置和执行历史。
+headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。环境引用从 daemon 机器读取（可访问运行 daemon 的用户环境中的任意变量），变量缺失会阻止执行；不是 Hook 字段替换，解析出的凭据不写回设置和执行历史。**安全提示**：stdio 传输配置的 `command` / `args` 会在 daemon 主机上以 daemon 运行用户身份由会话进程启动，请仅登记可信的本地可执行程序与最小必需的环境变量。
 
 ## 7. 顺序、完成条件及预算
 
@@ -324,7 +324,7 @@ headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。�
 - definitionVersion、stepId、shortcutId、revision、快照、delivery/message ID、历史状态和内部 RPC 参数。
 - compactTimeoutMs、settleWindowMs、resumeObservationTimeoutMs、maxRecoveriesPerHourPerAgent、maxConcurrentCompactions：旧值保留生效，当前界面无编辑入口。
 - optionDenyReason：仅兼容旧 option 动作，旧值存在时可能显示，不是新建动作常规参数。
-- 未登记原始 payload、完整工具输入输出、任意命令/脚本、任意工具定义、跨会话元数据写入。
+- 未登记原始 payload、完整工具输入输出、Hook 动作直接执行任意命令/脚本（`command` 仅支持 `/compact`；stdio MCP 进程启动由目标管理单独登记，见 §6.2 安全提示）、任意工具定义、跨会话元数据写入。
 
 ## 10. 实现依据
 
