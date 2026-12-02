@@ -6,7 +6,7 @@ By default, only one rule is enabled: when a Codex turn fails with `session_turn
 
 Requires Paseo 0.17.4 or newer on both the daemon (with plugins enabled) and each Paseo app client. Supported daemon hosts are macOS and Linux (Windows daemon hosts are not covered by `ps`-based stale lock detection). The settings and status UI is currently in Simplified Chinese.
 
-Open Settings -> Plugins -> Paseo Hook Actions -> 规则配置 (Rule Configuration) to toggle automatic rules, manage named actions and webhook/MCP targets, edit failure rules and other event rules, and preview rule matching without executing actions. Open the 规则执行状态 (Rule Execution Status) agent panel or run `/turn-limit-status`, `/turn-limit-retry`, or `/turn-limit-cancel` to inspect, manually retry, or cancel pending automatic work.
+Open Settings -> Plugins -> Paseo Hook Actions -> 规则配置 (Rule Configuration) to toggle automatic rules, set the compact wait (30–600 seconds, default 600 seconds), manage named actions and webhook/MCP targets, edit failure rules and other event rules, and preview rule matching without executing actions. If the current compaction is observed in progress, recovery waits up to a 30-minute absolute cap. Stopped, uncertain, and tripped recoveries add an incident-specific timeline warning. Open the 规则执行状态 (Rule Execution Status) agent panel or run `/turn-limit-status`, `/turn-limit-retry`, or `/turn-limit-cancel` to inspect, manually retry, or cancel pending automatic work.
 
 For completed turns, pure feedback and metadata rules can trigger on ordinary turns with a stable turn ID. Follow-up model prompt, continuation, or compaction rules require selecting at least one workspace and starting the task with `/hook-input <task>` so the plugin can verify user-input origin.
 
