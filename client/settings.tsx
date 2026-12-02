@@ -24,7 +24,7 @@ import { Icon, Modal, SettingsCard, SettingsSection, SettingsSwitch, useToast } 
 import { useEffect, useRef, useState } from "react";
 import { Platform, Pressable, Text, TextInput, View, type ViewStyle } from "react-native";
 import { conditionsExpression } from "../shared/conditions";
-import { preferences, settingsSchema, viewRecovery, type RecoverySettings } from "../shared/contracts";
+import { parseCompactTimeoutSeconds, preferences, settingsSchema, viewRecovery, type RecoverySettings } from "../shared/contracts";
 import { editableActions, isCompactAction, newAction, newStepId, MAX_RECOVERY_RULES, recoveryRuleSchema, ruleExpression, ruleProviderSummary, type RecoveryRule } from "../shared/rules";
 
 type EventSettings = Pick<RecoverySettings, "hookRules" | "actionLists" | "targets" | "maxHookTurnsPerHour">;
@@ -65,6 +65,8 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
   const [ruleWidth, setRuleWidth] = useState(0);
   const compactRules = layout.compact || ruleWidth < 720;
+  const [compactTimeoutInput, setCompactTimeoutInput] = useState("");
+  const [compactTimeoutError, setCompactTimeoutError] = useState("");
 
   const syncDraftFromSettings = (rawValues: RecoverySettings, revision: string) => {
     const values = editableShortcutSettings(rawValues, templates);
@@ -77,6 +79,13 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   useEffect(() => {
     if (settings.status === "ready" && !isEditing) syncDraftFromSettings(settings.values, settings.revision);
   }, [settings.status === "ready" ? settings.revision : settings.status, library.status === "ready" ? library.revision : library.status, isEditing]);
+
+  useEffect(() => {
+    if (settings.status === "ready") {
+      setCompactTimeoutInput(String(Math.round(settings.values.compactTimeoutMs / 1000)));
+      setCompactTimeoutError("");
+    }
+  }, [settings.status === "ready" ? settings.values.compactTimeoutMs : null, settings.status === "ready" ? settings.revision : null]);
 
   const moveRule = (id: string, target: number) => {
     if (!isEditing || settings.status !== "ready" || settings.saving || moveRuleToIndex(rulesDraft, id, target) === rulesDraft) return;
@@ -130,6 +139,20 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   }
 
   const save = (patch: Partial<typeof settings.values>) => { void settings.save({ ...settings.values, ...patch }, settings.revision); };
+
+  const parsedCompactTimeout = parseCompactTimeoutSeconds(compactTimeoutInput);
+  const compactTimeoutDirty = compactTimeoutInput.trim() !== String(Math.round(settings.values.compactTimeoutMs / 1000));
+  const saveCompactTimeout = async () => {
+    if (settings.saving || isEditing) return;
+    if (parsedCompactTimeout.error || parsedCompactTimeout.ms === undefined) {
+      setCompactTimeoutError(parsedCompactTimeout.error ?? "请输入 30–600 之间的整数秒（30 秒至 10 分钟）。");
+      return;
+    }
+    setCompactTimeoutError("");
+    if (await settings.save({ ...settings.values, compactTimeoutMs: parsedCompactTimeout.ms }, settings.revision)) {
+      toast.show("压缩等待时长已保存", { variant: "success" });
+    }
+  };
 
   const saveRules = async () => {
     if (savingRules.current || settings.saving || !draftBase) return;
@@ -431,6 +454,35 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       <SettingsSwitch label="启用自动规则" value={settings.values.enabled}
         disabled={settings.saving || isEditing} onValueChange={enabled => save({ enabled })}
         hint="按事件和优先级匹配启用的规则。" />
+      <View style={{ paddingHorizontal: layout.compact ? 16 : 20, paddingVertical: 14, borderTopWidth: 1, borderColor: theme.colors.border, gap: 10 }}>
+        <View style={{ flexDirection: layout.compact ? "column" : "row", alignItems: layout.compact ? "stretch" : "center", justifyContent: "space-between", gap: 12 }}>
+          <View style={{ flex: layout.compact ? undefined : 1, gap: 4 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>压缩等待时长（秒）</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>发送 /compact 后等待压缩开始或完成的基础时长（默认 600 秒，范围 30–600 秒）；检测到压缩仍在进行时自动延长至最长 30 分钟，保存后对之后的恢复生效。</Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <View style={{ width: layout.compact ? 120 : 108 }}>
+              <RuleInput label="压缩等待时长（秒）" value={compactTimeoutInput} placeholder="600" theme={theme}
+                disabled={settings.saving || isEditing} invalid={!!compactTimeoutError}
+                onChange={value => {
+                  setCompactTimeoutInput(value);
+                  setCompactTimeoutError(parseCompactTimeoutSeconds(value).error ?? "");
+                }} />
+            </View>
+            <Pressable accessibilityRole="button" accessibilityLabel="保存压缩等待时长"
+              disabled={settings.saving || isEditing || !compactTimeoutDirty || !!compactTimeoutError}
+              onPress={() => void saveCompactTimeout()}
+              style={s => {
+                const disabled = settings.saving || isEditing || !compactTimeoutDirty || !!compactTimeoutError;
+                const hovered = isHovered(s);
+                return [buttonStyle(true), { minHeight: 42, opacity: disabled ? 0.45 : s.pressed ? 0.85 : hovered ? 0.92 : 1 }];
+              }}>
+              <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>保存</Text>
+            </Pressable>
+          </View>
+        </View>
+        {!!compactTimeoutError && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{compactTimeoutError}</Text>}
+      </View>
     </SettingsCard></SettingsSection>
 
     {[settings.notice, library.notice].filter(Boolean).map(message => <AlertBanner key={message} tone="warning" theme={theme}>{message}</AlertBanner>)}

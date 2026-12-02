@@ -8,7 +8,7 @@
 
 | 配置区域 | 可操作内容 | 生效方式 |
 | --- | --- | --- |
-| 插件设置 | 启用自动规则 | 总开关控制自动规则 |
+| 插件设置 | 启用自动规则、压缩等待时长（30–600 秒） | 总开关与压缩基础等待时长保存后立即生效 |
 | 失败规则 | 新增、编辑、启停、删除、排序失败恢复与反馈规则 | 确认弹窗后还需保存规则草稿 |
 | 动作管理 | 命名动作、选择内置类型、配置完整参数、编辑或删除 | 保存动作；引用规则使用最新参数 |
 | 管理通知目标和 MCP 服务 | 登记目标标识、种类及连接参数 | 保存相关设置后供动作引用 |
@@ -322,7 +322,7 @@ headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。�
 - 兼容 compact 别名、旧 trigger/errorCodes/messageContains、旧 substitute：新配置使用 command、条件构建器和值来源编辑器。
 - 共享动作链创建/修订接口：旧链可运行，当前没有独立新建入口；调整事件规则步骤会复制到当前规则。
 - definitionVersion、stepId、shortcutId、revision、快照、delivery/message ID、历史状态和内部 RPC 参数。
-- compactTimeoutMs、settleWindowMs、resumeObservationTimeoutMs、maxRecoveriesPerHourPerAgent、maxConcurrentCompactions：旧值保留生效，当前界面无编辑入口。
+- settleWindowMs、resumeObservationTimeoutMs、maxRecoveriesPerHourPerAgent、maxConcurrentCompactions：旧值保留生效，当前界面无编辑入口（compactTimeoutMs 已在「插件设置」开放编辑，范围 30–600 秒，检测到压缩进行中时自动延长至最长 30 分钟绝对上限）。
 - optionDenyReason：仅兼容旧 option 动作，旧值存在时可能显示，不是新建动作常规参数。
 - 未登记原始 payload、完整工具输入输出、Hook 动作直接执行任意命令/脚本（`command` 仅支持 `/compact`；stdio MCP 进程启动由目标管理单独登记，见 §6.2 安全提示）、任意工具定义、跨会话元数据写入。
 

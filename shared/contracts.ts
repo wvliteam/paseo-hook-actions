@@ -19,9 +19,24 @@ export const statusSchema = z.object({
   workflowKind: z.enum(["prompt", "threshold", "recovery"]).optional(),
 });
 export type RecoveryStatus = z.infer<typeof statusSchema>;
+export const COMPACT_TIMEOUT_MIN_MS = 30000;
+export const COMPACT_TIMEOUT_MAX_MS = 600000;
 // Measured Codex /compact runs took up to about 7.5 minutes; the old 2-minute default gave up on compactions that later finished.
-const COMPACT_TIMEOUT_MS = 600000;
+export const COMPACT_TIMEOUT_DEFAULT_MS = 600000;
+export const COMPACT_ABSOLUTE_CAP_MS = 1800000;
 const PREVIOUS_COMPACT_TIMEOUT_MS = 120000;
+
+export function parseCompactTimeoutSeconds(raw: string): { ms?: number; error?: string } {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return { error: "请输入 30–600 之间的整数秒（30 秒至 10 分钟）。" };
+  const seconds = Number(trimmed);
+  const ms = seconds * 1000;
+  if (!Number.isSafeInteger(seconds) || ms < COMPACT_TIMEOUT_MIN_MS || ms > COMPACT_TIMEOUT_MAX_MS) {
+    return { error: "压缩等待时长须在 30–600 秒之间（30 秒至 10 分钟）。" };
+  }
+  return { ms };
+}
+
 export const settingsSchema = z.object({
   definitionVersion,
   enabled: z.boolean().default(true),
@@ -30,7 +45,7 @@ export const settingsSchema = z.object({
   actionLists: z.array(actionListSchema).max(40).default([]),
   targets: z.array(targetSchema).max(64).default([]),
   maxHookTurnsPerHour: z.number().int().min(1).max(20).default(3),
-  compactTimeoutMs: z.number().int().min(30000).max(600000).default(COMPACT_TIMEOUT_MS),
+  compactTimeoutMs: z.number().int().min(COMPACT_TIMEOUT_MIN_MS).max(COMPACT_TIMEOUT_MAX_MS).default(COMPACT_TIMEOUT_DEFAULT_MS),
   settleWindowMs: z.number().int().min(500).max(5000).default(1000),
   resumeObservationTimeoutMs: z.number().int().min(30000).max(3600000).default(600000),
   maxRecoveriesPerHourPerAgent: z.number().int().min(1).max(20).default(3),
@@ -60,7 +75,7 @@ export function migratePreferences(values: unknown, fromVersion: number) {
 function raiseCompactTimeout(values: unknown) {
   if (!values || typeof values !== "object" || Array.isArray(values) || isFrozenHigherVersion(values)) return values;
   const stored = values as Record<string, unknown>;
-  return stored.compactTimeoutMs === PREVIOUS_COMPACT_TIMEOUT_MS ? { ...stored, compactTimeoutMs: COMPACT_TIMEOUT_MS } : values;
+  return stored.compactTimeoutMs === PREVIOUS_COMPACT_TIMEOUT_MS ? { ...stored, compactTimeoutMs: COMPACT_TIMEOUT_DEFAULT_MS } : values;
 }
 function migrateDocument(values: unknown, fromVersion: number) {
   if (fromVersion >= 2) return fromVersion < 7 ? migrateLegacyParameters(values) : values;

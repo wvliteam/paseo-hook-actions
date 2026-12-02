@@ -27,7 +27,7 @@ export class Controller {
   private stopped = false;
   private bootstrap: Promise<void> | undefined;
   readonly hooks: HookRunner;
-  constructor(readonly store: Store, readonly settings: () => Promise<RecoverySettings>, readonly pollMs = 2000) {
+  constructor(readonly store: Store, readonly settings: () => Promise<RecoverySettings>, readonly pollMs = 2000, readonly compactAbsoluteCapMs?: number) {
     this.hooks = new HookRunner(store, settings, agent => this.busy(agent), this.compactOwned.bind(this));
   }
 
@@ -59,7 +59,7 @@ export class Controller {
         await this.store.rememberRecoveryMessage(session.id, messageId);
         await this.store.writeThreshold(session.id, { messageId, epoch: baseline.epoch, baselineSeq: baseline.baselineSeq, startedAt: Date.now() });
         clearOnExit = true;
-      }, inbox => this.thresholdInboxes.set(session.id, inbox));
+      }, inbox => this.thresholdInboxes.set(session.id, inbox), this.compactAbsoluteCapMs);
     } catch (error) {
       // An ambiguous SDK submission keeps ownership after the in-process worker exits.
       if (error instanceof DeliveryUncertain) clearOnExit = false;
@@ -267,7 +267,8 @@ export class Controller {
       void session.publish(record).catch(() => {});
       worker.inbox = new Inbox(record, rule);
       await runRecovery(session, this.store, record, worker.inbox, rule, this.settings, signal, {
-        pollMs: this.pollMs, tryAcquireCompact: limit => this.tryAcquireCompact(limit),
+        pollMs: this.pollMs, compactAbsoluteCapMs: this.compactAbsoluteCapMs,
+        tryAcquireCompact: limit => this.tryAcquireCompact(limit),
         reserveNotification: limit => this.hooks.reserveNotification(session.id, rule.id, limit),
       });
     } finally {

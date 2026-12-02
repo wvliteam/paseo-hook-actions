@@ -6,7 +6,7 @@ import { NOTIFY_QUOTA_EXCEEDED, performSessionUpdate } from "./feedback";
 import { isCompletePage } from "./prompt-tracker";
 import { DeliveryUncertain } from "./types";
 import type { PaseoAgent } from "./sdk-types";
-import type { Phase, RecoverySettings } from "../shared/contracts";
+import { COMPACT_ABSOLUTE_CAP_MS, type Phase, type RecoverySettings } from "../shared/contracts";
 import { hash, type Journal, type Store } from "./store";
 import type { Entry, Live, Session, TurnEvent } from "./types";
 
@@ -80,11 +80,13 @@ export const delay = (ms: number, signal: AbortSignal) => bounded(new Promise<vo
 export class Inbox {
   armed = false;
   lost = false;
+  compactStartedAt: number | null = null;
   compactEndedAt: number | null = null;
   private latestSeq = -1;
   private compactAfterSeq = Infinity;
   private compactInputSeq: number | null = null;
   beginCompact() {
+    this.compactStartedAt = null;
     this.compactEndedAt = null;
     this.compactInputSeq = null;
     this.compactAfterSeq = Math.max(this.record.baselineSeq, this.latestSeq);
@@ -164,9 +166,11 @@ export class Inbox {
     }
     if (this.record.resumeSentAt) return;
     if (!this.rule.actions.some(isCompactAction)) return;
-    if (item.type === "compaction" && item.status === "completed" && seq > this.compactAfterSeq &&
-        (item.trigger === "manual" || (item.trigger === undefined && this.compactInputSeq !== null &&
-          this.compactInputSeq > this.compactAfterSeq && seq > this.compactInputSeq))) this.compactEndedAt ??= Date.now();
+    const matchesCurrentCompact = item.type === "compaction" && seq > this.compactAfterSeq &&
+      (item.trigger === "manual" || (item.trigger === undefined && this.compactInputSeq !== null &&
+        this.compactInputSeq > this.compactAfterSeq && seq > this.compactInputSeq));
+    if (matchesCurrentCompact && item.status === "loading") this.compactStartedAt ??= Date.now();
+    if (matchesCurrentCompact && item.status === "completed") this.compactEndedAt ??= Date.now();
     if (item.type === "error" || (item.type === "notification" && item.level === "error")) this.compactError = true;
     if (item.type === "assistant_message" && /^(?:\[Error\]\s*)?Failed to compact context:|^\[Error\]/i.test(item.text.trim())) this.compactError = true;
     this.changed();
@@ -209,6 +213,7 @@ export async function executeCompact(session: Session, messageId: string, settin
     submitting?: () => void;
     accepted?: () => Promise<void>;
     settling?: () => Promise<void>;
+    absoluteCapMs?: number;
   },
 ) {
   if (!await bounded(session.commands(), signal)) throw new Stop("paused", "当前会话未提供 compact 命令");
@@ -221,7 +226,9 @@ export async function executeCompact(session: Session, messageId: string, settin
   steps.submitting?.();
   await bounded(session.send("/compact", messageId), signal);
   await steps.accepted?.();
-  const deadline = Date.now() + settings.compactTimeoutMs;
+  const startedAt = Date.now();
+  const baseDeadline = startedAt + settings.compactTimeoutMs;
+  const absoluteDeadline = startedAt + Math.max(settings.compactTimeoutMs, steps.absoluteCapMs ?? COMPACT_ABSOLUTE_CAP_MS);
   let settling = false;
   while (true) {
     await fence();
@@ -234,9 +241,18 @@ export async function executeCompact(session: Session, messageId: string, settin
         return;
       }
     }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Stop("uncertain", "未在限定时间内确认压缩结束，已暂停自动续执行");
-    const untilSettled = ended === null ? remaining : Math.max(1, ended + settings.settleWindowMs - Date.now());
+    const now = Date.now();
+    const activeDeadline = inbox.compactStartedAt !== null || ended !== null ? absoluteDeadline : baseDeadline;
+    const remaining = activeDeadline - now;
+    if (remaining <= 0) {
+      throw new Stop(
+        "uncertain",
+        inbox.compactStartedAt !== null && ended === null
+          ? "压缩已开始但超过最长等待上限仍未完成，已暂停自动续执行"
+          : "未在限定时间内确认压缩结束，已暂停自动续执行",
+      );
+    }
+    const untilSettled = ended === null ? remaining : Math.max(1, ended + settings.settleWindowMs - now);
     await inbox.waitForChange(Math.min(pollMs, remaining, untilSettled), signal);
   }
 }
@@ -244,7 +260,7 @@ export async function executeCompact(session: Session, messageId: string, settin
 export async function runRecovery(
   session: Session, store: Store, record: Journal, inbox: Inbox,
   rule: RecoveryRule, readSettings: () => Promise<RecoverySettings>, signal: AbortSignal,
-  options: { pollMs?: number; tryAcquireCompact?: (limit: number) => (() => void) | undefined; reserveNotification?: (limit: number) => Promise<boolean> } = {},
+  options: { pollMs?: number; compactAbsoluteCapMs?: number; tryAcquireCompact?: (limit: number) => (() => void) | undefined; reserveNotification?: (limit: number) => Promise<boolean> } = {},
 ) {
   const pollMs = options.pollMs ?? 500;
   const scan = timelineScanner(session, inbox, signal);
@@ -346,6 +362,7 @@ export async function runRecovery(
         continue;
       }
       const needsCompact = isCompactAction(action);
+      inbox.compactStartedAt = null;
       inbox.compactEndedAt = null;
       inbox.compactError = false;
       record.resumeSentAt = null;
@@ -370,6 +387,7 @@ export async function runRecovery(
               await step("compact_waiting");
             },
             settling: () => step("settling"),
+            absoluteCapMs: options.compactAbsoluteCapMs,
           });
         } finally { releaseCompact(); }
       }

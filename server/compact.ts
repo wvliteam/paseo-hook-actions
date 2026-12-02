@@ -5,7 +5,7 @@ import { DeliveryUncertain, type Live, type Session } from "./types";
 
 export async function runThresholdCompact(
   session: Session, messageId: string, settings: RecoverySettings, signal: AbortSignal, pollMs: number,
-  prepare: () => Promise<void>, onInbox: (inbox: Inbox) => void,
+  prepare: () => Promise<void>, onInbox: (inbox: Inbox) => void, compactAbsoluteCapMs?: number,
 ): Promise<void> {
   const initial = await bounded(session.snapshot(), signal);
   assertUsable(initial, settings);
@@ -45,7 +45,7 @@ export async function runThresholdCompact(
       return current;
     };
     await executeCompact(session, messageId, settings, signal, active, pollMs, fence, {
-      prepare, submitting: () => { submitted = true; },
+      prepare, submitting: () => { submitted = true; }, absoluteCapMs: compactAbsoluteCapMs,
     });
   } catch (error) {
     if (submitted) throw new DeliveryUncertain(error instanceof Error ? error.message : "压缩已提交，结果待确认");

@@ -122,3 +122,18 @@ test("an unattributed cancellation from the lifecycle hook stops a threshold com
   });
   await assert.rejects(f.run(), /取消/);
 });
+
+test("threshold compact extends past compactTimeoutMs while compaction loading is in progress", async t => {
+  const f = await fixture(t);
+  f.config.compactTimeoutMs = 35;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  t.after(() => { if (timer) clearTimeout(timer); });
+  f.onSend(() => {
+    f.add({ type: "compaction", trigger: "manual", status: "loading" });
+    timer = setTimeout(() => {
+      f.add({ type: "compaction", trigger: "manual", status: "completed" });
+    }, 70);
+  });
+  await f.run();
+  assert.deepEqual(f.sent, ["/compact"]);
+});
