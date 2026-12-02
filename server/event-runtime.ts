@@ -315,7 +315,7 @@ export class EventRuntime {
         return "上下文已压缩";
       }
       throw new Error("此事件不支持该动作");
-    }, ruleId);
+    }, ruleId, sessionFor(this.api!, agent.id));
   }
   async permission(event: RequestEvent) {
     const safeEvent = requestSnapshot(event)?.value as RequestEvent | undefined;
@@ -348,7 +348,7 @@ export class EventRuntime {
       }
       await writeAtomic(path, { done: true, facts: old?.facts });
       await this.forget(this.reminderPath(agent.id, "slowRequest", requestId));
-      await this.runner.resolved(agent.id, requestId, { behavior: resolution.behavior, selectedActionId: resolution.selectedActionId });
+      await this.runner.resolved(agent.id, requestId, { behavior: resolution.behavior, selectedActionId: resolution.selectedActionId }, sessionFor(this.api!, agent.id));
       const resolutionKeys = eventSpecificKeys("resolved").filter(k => !requestFieldKeys.includes(k));
       await this.dispatch("resolved", agent, requestId, { ...old?.facts, "request.id": requestId,
         ...projectFields({ resolution }, resolutionKeys) }, signal);

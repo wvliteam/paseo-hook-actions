@@ -12,7 +12,7 @@ import type { Entry, Live, Session, TurnEvent } from "./types";
 
 export { DEFAULT_CONTINUATION_PROMPT as RESUME_PROMPT } from "../shared/rules";
 export class Stop extends Error {
-  constructor(readonly phase: Phase, message: string) { super(message); }
+  constructor(readonly phase: Phase, message: string, readonly silent = false) { super(message); }
 }
 export function stable(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
@@ -50,9 +50,9 @@ export function inputTurnId(entry: Entry | undefined, record?: Journal | null) {
   return null;
 }
 export function assertUsable(agent: PaseoAgent, settings: RecoverySettings) {
-  if (!settings.enabled) throw new Stop("paused", "自动恢复已关闭");
-  if (agent.background) throw new Stop("paused", "后台会话不在恢复范围内");
-  if (agent.archivedAt || agent.status === "closed") throw new Stop("paused", "会话已关闭或归档");
+  if (!settings.enabled) throw new Stop("paused", "自动恢复已关闭", true);
+  if (agent.background) throw new Stop("paused", "后台会话不在恢复范围内", true);
+  if (agent.archivedAt || agent.status === "closed") throw new Stop("paused", "会话已关闭或归档", true);
 }
 export function assertIdle(agent: PaseoAgent) {
   if (agent.activeTurn || agent.status === "running" || agent.status === "initializing") throw new Stop("paused", "会话已有运行请求，未提交自动恢复消息");

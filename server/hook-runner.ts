@@ -14,6 +14,7 @@ import { executionSchema, eventFields, boundList, hookActions, hookMatches, rend
 import type { RecoverySettings } from "../shared/contracts";
 import { hash, Store, writeAtomic } from "./store";
 import { assertIdle, assertUsable, bounded, latestInput, ruleVersion, sessionConfigHash } from "./recovery";
+import { hookExecutionStatusForRecord, publishHookExecutionSafely } from "./paseo-session";
 import type { Page, Session, TurnEvent } from "./types";
 
 import { isCompletePage, PromptTracker, messageIds, readJson } from "./prompt-tracker";
@@ -154,7 +155,7 @@ export class HookRunner {
         const record = executionSchema.parse(await readJson(this.path(agent, origin.receipt.execution)));
         if ((record.state === "pending" || record.state === "uncertain" || record.state === "settled") &&
             record.deliveryId && messageIds(origin.input).includes(record.deliveryId)) {
-          await this.prompts.finish(agent, model, record, terminal);
+          await this.prompts.finish(session, agent, model, record, terminal);
         }
         return true;
       }
@@ -172,7 +173,7 @@ export class HookRunner {
       const skip = async (reason: string) => {
         record.state = "skipped"; record.reason = reason;
         if (record.steps[0]) record.steps[0].state = "未提交";
-        await save(); return false;
+        await save(); this.publishExecutionStatus(session, record); return false;
       };
       const invalidChain = chainIssue("completed", actions);
       if (invalidChain) return skip(invalidChain);
@@ -188,7 +189,7 @@ export class HookRunner {
           await this.executeSteps(agent, path, record, actions, facts, select, (action, delivery, current, signal) => performSessionUpdate(action, {
             session, delivery, config: current, signal, event: "completed", agentId: agent,
             workspaceId: event.agent.workspaceId, append, unsupportedMessage: "成功反馈规则包含模型动作",
-          }), signal);
+          }), signal, session);
           return false;
         }
         if (!origin || !page) return skip("模型动作需要 /hook-input 确认轮次来源");
@@ -205,7 +206,7 @@ export class HookRunner {
           session, store: this.store, tracker: this.prompts, actions: renderActions(actions, facts, "completed"),
           workspace: event.agent.workspaceId, sessionConfig: sessionConfigHash(snapshot), origin: { epoch: page.epoch, seq: origin.input.seqEnd },
           current, compact: this.compact, append,
-          save: async row => { row.updatedAt = Date.now(); await writeAtomic(path, row); },
+          save: async row => { row.updatedAt = Date.now(); await writeAtomic(path, row); this.publishExecutionStatus(session, row); },
           receipt: delivery => writeAtomic(this.receipt(agent, delivery), { execution: id } satisfies Receipt),
           reserveNotify: limit => this.reserveNotification(agent, rule.id, limit),
           runForAgent: work => this.runForAgent(agent, work),
@@ -223,7 +224,7 @@ export class HookRunner {
   }
 
   async dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, details: Facts,
-    perform: Perform, ruleId?: string) {
+    perform: Perform, ruleId?: string, session?: Session) {
     if (agent.background || this.abort.signal.aborted) return;
     const lane = isRequestLaneEvent(event) ? requestLane(agent.id, identity) : agent.id;
     return this.runForAgent(agent.id, signal => this.serial(lane, async () => {
@@ -252,18 +253,18 @@ export class HookRunner {
         requestId: identity, decision: response.decision, option: response.option, submission: "not_sent",
       };
       await this.executeSteps(agent.id, path, record, actions, facts, current =>
-        current.hookRules.find(r => (!ruleId || r.id === ruleId) && hookMatches(r, event, agent.provider, agent.workspaceId, facts, current.actionLists)), perform, signal);
+        current.hookRules.find(r => (!ruleId || r.id === ruleId) && hookMatches(r, event, agent.provider, agent.workspaceId, facts, current.actionLists)), perform, signal, session);
     }));
   }
 
   private async executeSteps(agent: string, path: string, record: Execution, actions: HookAction[], facts: Facts,
-    winner: (settings: RecoverySettings) => HookRuleIdentity | undefined, perform: Perform, signal: AbortSignal) {
+    winner: (settings: RecoverySettings) => HookRuleIdentity | undefined, perform: Perform, signal: AbortSignal, session?: Session) {
     record.steps = actions.map((action, i) => {
       const stepId = stepIdentity(action, i);
       return { type: action.type, completion: completionFor(action), stepId, deliveryId: "hook-" + record.id + "-" + stepId, state: "未提交" };
     });
     record.deliveryId = record.steps[0]?.deliveryId;
-    const save = async () => { record.updatedAt = Date.now(); await writeAtomic(path, record); };
+    const save = async () => { record.updatedAt = Date.now(); await writeAtomic(path, record); this.publishExecutionStatus(session, record); };
     let activeStep: Execution["steps"][number] | undefined;
     try {
       const invalidChain = chainIssue(record.event, actions);
@@ -316,6 +317,11 @@ export class HookRunner {
     await save();
   }
 
+  private publishExecutionStatus(session: Session | undefined, record: Execution, stateOverride?: import("../shared/contracts").HookExecutionStatus["state"]) {
+    if (!session?.publishHookExecution) return;
+    publishHookExecutionSafely(session, hookExecutionStatusForRecord(record, stateOverride));
+  }
+
   reserveNotification(agent: string, rule: string, limit: number) {
     const path = join(this.dir(agent), "notify-" + hash(rule) + ".json");
     return this.serial(JSON.stringify(["notify-budget", agent, rule]), async () => {
@@ -342,10 +348,10 @@ export class HookRunner {
       session, delivery, config: latest, signal, event: "failed", agentId: agent,
       workspaceId: typeof facts["workspace.id"] === "string" ? facts["workspace.id"] : null,
       append, unsupportedMessage: "失败反馈规则包含不支持的动作",
-    }), signal);
+    }), signal, session);
   }
 
-  async resolved(agent: string, requestId: string, final: PermissionResult) {
+  async resolved(agent: string, requestId: string, final: PermissionResult, session?: Session) {
     return this.serial(requestLane(agent, requestId), async () => {
       const path = this.path(agent, hash(JSON.stringify([agent, "permission", requestId])));
       const row = await readJson(path);
@@ -361,10 +367,11 @@ export class HookRunner {
       record.reason = `${record.reason} · 请求最终 ${final.behavior}`;
       record.updatedAt = Date.now();
       await writeAtomic(path, record);
+      this.publishExecutionStatus(session, record);
     });
   }
 
-  async open(request: PluginSessionOpenRequest) {
+  async open(request: PluginSessionOpenRequest, session?: Session) {
     if (request.background || request.reason === "import" || request.purpose !== "interactive" || this.abort.signal.aborted) return;
     const event = request.reason;
     const config = await this.settings();
@@ -372,16 +379,22 @@ export class HookRunner {
     const rule = config.enabled && config.hookRules.find(r => hookMatches(r, event, request.provider, request.workspaceId, facts));
     if (!rule) return;
     const list = boundList(rule, config.actionLists);
+    const actions = hookActions(rule, config.actionLists);
     const id = event === "create" ? hash(JSON.stringify([event, request.agentId])) : randomUUID();
-    const record: Execution = { schemaVersion: 3, contract: snapshotContract(event, request.agentId, id, rule, hookActions(rule, config.actionLists), request), id, event, ruleId: rule.id, source: "creation", turnId: null, configHash: ruleVersion(rule, config.actionLists),
+    const record: Execution = { schemaVersion: 3, contract: snapshotContract(event, request.agentId, id, rule, actions, request), id, event, ruleId: rule.id, source: "creation", turnId: null, configHash: ruleVersion(rule, config.actionLists),
       updatedAt: Date.now(), startedAt: Date.now(), actionListId: list?.id, revision: list?.revision,
-      state: "confirmed", reason: "已加入本次启动请求", steps: [] };
+      state: "pending", reason: "正在应用启动动作", steps: actions.map((action, i) => ({
+        stepId: stepIdentity(action, i), type: action.type, completion: completionFor(action), state: "未提交",
+      })) };
+    const path = this.path(request.agentId, id);
+    const save = async () => { record.updatedAt = Date.now(); await writeAtomic(path, record); this.publishExecutionStatus(session, record); };
     let result = request;
     try {
-      const actions = renderActions(hookActions(rule, config.actionLists), facts, event);
-      const invalidChain = chainIssue(event, actions);
+      await save();
+      const rendered = renderActions(actions, facts, event);
+      const invalidChain = chainIssue(event, rendered);
       if (invalidChain) throw new Error(invalidChain);
-      for (const [i, action] of actions.entries()) {
+      for (const [i, action] of rendered.entries()) {
         switch (action.type) {
           case "instruction": result = { ...result, appendSystemPrompt: [...new Set([...(result.appendSystemPrompt ?? []), action.text])] }; break;
           case "env": result = { ...result, env: { ...result.env, [action.key]: action.value } }; break;
@@ -398,14 +411,17 @@ export class HookRunner {
           }
           default: throw new Error("启动事件的动作无效");
         }
-        record.steps.push({ stepId: stepIdentity(action, i), type: action.type, completion: completionFor(action), state: "已加入请求" });
+        record.steps[i].state = "已加入请求";
+        if (i + 1 < rendered.length) record.reason = "等待下一步";
+        await save();
       }
+      record.state = "confirmed"; record.reason = "已加入本次启动请求";
     } catch (e) {
       record.state = "skipped"; record.reason = (e as Error).message;
-      record.steps = hookActions(rule, config.actionLists).map((a, i) => ({ stepId: stepIdentity(a, i), type: a.type, completion: completionFor(a), state: "未应用" }));
+      for (const step of record.steps) step.state = "未应用";
       result = request;
     }
-    await writeAtomic(this.path(request.agentId, id), record);
+    await save();
     return result;
   }
 }

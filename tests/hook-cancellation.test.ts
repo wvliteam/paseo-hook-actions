@@ -30,7 +30,8 @@ for (const stop of ["close", "archive", "cancel"]) {
     const runtime = new EventRuntime(join(dir, "events"), controller.hooks, controller, settings);
     const entered = latch(), ack = latch();
     const notes: string[] = [];
-    runtime.connect({ agents: { ref: () => ({ timeline: { append: async (row: { data: { text: string } }) => {
+    runtime.connect({ agents: { ref: () => ({ timeline: { append: async (row: { kind: string; data: { text?: string } }) => {
+      if (row.kind !== "hook-note" || typeof row.data.text !== "string") return;
       notes.push(row.data.text);
       if (notes.length === 1) { entered.release(); await ack.waiting; }
     } } }) } } as unknown as PaseoApi);

@@ -76,7 +76,7 @@ export default function contribute(server: PluginServerContext) {
     if (signal?.aborted) return;
     runtime.connect(paseo);
     if (request.purpose === "interactive") runtime.opened(request.agentId);
-    try { return await hooks.open(request); }
+    try { return await hooks.open(request, sessionFor(paseo, request.agentId)); }
     catch { console.error("Skipped startup instructions", { agentId: request.agentId }); }
   });
   const subscriptions = [

@@ -36,7 +36,9 @@ async function setup(t: TestContext, hookRules: unknown[]) {
       writes.push(patch);
       for (const [key, value] of Object.entries(patch)) { if (value === null) delete metadata[key]; else metadata[key] = value; }
     },
-    timeline: { append: async (item: {data: {text: string}}) => { notes.push(item.data.text); } },
+    timeline: { append: async (item: {kind: string; data: {text?: string}}) => {
+      if (item.kind === "hook-note" && typeof item.data.text === "string") notes.push(item.data.text);
+    } },
     respondToPermission: async (args: {response: {behavior: string}}) => { decisions.push(args.response.behavior); },
   };
   runtime.connect({ agents: { ref: () => handle, list: async () => ({ entries: [], pageInfo: {} }) } } as unknown as PaseoApi);

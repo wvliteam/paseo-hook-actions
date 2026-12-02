@@ -6,6 +6,7 @@ import { executionSchema, type Execution } from "../shared/hook-actions";
 import { assertIdle, bounded, latestInput } from "./recovery";
 import { hash, writeAtomic } from "./store";
 import type { Entry, Page, Session, TurnEvent } from "./types";
+import { hookExecutionStatusForRecord, publishHookExecutionSafely } from "./paseo-session";
 
 export type Model = { agentId?: string; pending: string | null; attempts: { at: number; rule: string; execution?: string; stepId?: string }[] };
 type Outcome = { turnId: string; kind: TurnEvent["outcome"]["kind"] };
@@ -54,6 +55,10 @@ export class PromptTracker {
   private save(agent: string, row: Execution) {
     row.updatedAt = Date.now();
     return writeAtomic(this.path(agent, row.id), row);
+  }
+  private publishExecutionStatus(session: Session, row: Execution) {
+    if (!session.publishHookExecution) return;
+    publishHookExecutionSafely(session, hookExecutionStatusForRecord(row));
   }
   close(agent: string, id: string, delivery?: string) {
     const watch = this.watches.get(agent);
@@ -161,7 +166,7 @@ export class PromptTracker {
     const terminal = evidence.outcomes?.find(entry => entry.turnId === evidence.observedTurnId);
     if (terminal && sameTimeline) {
       if (Date.now() >= evidence.deadlineAt) this.cancelNext(agent);
-      await this.finish(agent, model, row, terminal);
+      await this.finish(session, agent, model, row, terminal);
       return row;
     }
     if (Date.now() >= evidence.deadlineAt && row.state === "pending") {
@@ -169,13 +174,16 @@ export class PromptTracker {
       row.state = "uncertain";
       row.reason = activeStep(row).state = "成功提示观察已超时，提交结果待核对";
     }
-    if (JSON.stringify([row.prompt, row.state]) !== previous) await this.save(agent, row);
+    if (JSON.stringify([row.prompt, row.state]) !== previous) {
+      await this.save(agent, row);
+      this.publishExecutionStatus(session, row);
+    }
     if (row.state === "uncertain") this.close(agent, row.id);
     else this.watch(session, row);
     return row;
   }
 
-  async finish(agent: string, model: Model, row: Execution, terminal: Outcome) {
+  async finish(session: Session, agent: string, model: Model, row: Execution, terminal: Outcome) {
     this.close(agent, row.id);
     const step = activeStep(row);
     step.observation = { ...step.observation, epoch: row.prompt?.epoch, baselineSeq: row.prompt?.baselineSeq,
@@ -190,6 +198,7 @@ export class PromptTracker {
       row.reason = "本步骤轮次已完成，剩余步骤已停止";
     }
     await this.save(agent, row);
+    this.publishExecutionStatus(session, row);
     await writeAtomic(this.terminalPath(agent, terminal.turnId), row.id);
     const canContinue = next && this.nextSteps.get(agent) === next && next.delivery === row.deliveryId && !this.lifetime.aborted;
     this.cancelNext(agent);
@@ -215,6 +224,7 @@ export class PromptTracker {
         row.state = "uncertain";
         row.reason = activeStep(row).state = "成功提示观察已取消，提交结果待核对";
         await this.save(agent, row);
+        this.publishExecutionStatus(session, row);
       } else if (typeof action === "object") {
         const live = await bounded(session.snapshot(), this.lifetime);
         assertIdle(live);
@@ -227,6 +237,7 @@ export class PromptTracker {
         this.close(agent, row.id);
         row.state = "settled"; row.reason = activeStep(row).state = "已人工核对并解除占用，原轮次结果未知";
         await this.save(agent, row);
+        this.publishExecutionStatus(session, row);
         model.pending = null; await this.saveModel(agent, model);
       }
       return row;

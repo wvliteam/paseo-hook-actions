@@ -113,3 +113,12 @@ export const phaseLabels: Record<Phase, string> = {
 export const historyRpc = defineRpc({ name: "hooks.history", input, output: z.array(executionSchema) });
 export const userInputRpc = defineRpc({ name: "hooks.user-input", input, output: z.string() });
 export const noteSchema = z.object({ text: z.string() });
+export const hookExecutionStatusSchema = z.object({
+  executionId: z.string().min(1).max(256),
+  state: z.enum(["running", "waiting", "confirmed", "settled", "skipped", "failed", "canceled", "uncertain", "paused"]),
+  updatedAt: z.number().int().nonnegative(),
+  step: z.string().max(64).optional(),
+  summary: z.string().max(240),
+});
+export type HookExecutionStatus = z.infer<typeof hookExecutionStatusSchema>;
+export const timelineStatusSchema = z.union([hookExecutionStatusSchema, statusSchema]);

@@ -57,7 +57,9 @@ async function fixture(t: TestContext, rules: HookRule[]) {
   const handle = { refresh: async () => ({ agent: snapshot }),
     subscribe: (fn: typeof update) => { update = fn; return () => { update = undefined; }; },
     respondToPermission: async (p: unknown) => { responses.push(p); },
-    timeline: { append: async (row: {id: string; data: { text: string }}) => { notes.set(row.id, row.data.text); },
+    timeline: { append: async (row: {id: string; kind: string; data: { text?: string }}) => {
+      if (row.kind === "hook-note" && typeof row.data.text === "string") notes.set(row.id, row.data.text);
+    },
       subscribe: (fn: typeof live) => { live = fn; return Object.assign(() => { live = undefined; }, { ready: Promise.resolve() }); },
       refetch: async () => ({ entries: [], window: {maxSeq:0}, epoch:"e" }) } };
   runtime.connect({ agents:{ ref: () => handle, list: async () => ({entries:[],pageInfo:{nextCursor:null}}) } } as unknown as PaseoApi);

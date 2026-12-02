@@ -14,6 +14,7 @@ export interface Session {
   send(text: string, messageId: string): Promise<void>;
   setMetadata?: PaseoAgentHandle["setMetadata"];
   appendNote(id: string, text: string): Promise<void>;
+  publishHookExecution?(status: import("../shared/contracts").HookExecutionStatus): Promise<void>;
   publish(status: import("./store").Journal): Promise<void>;
 }
 

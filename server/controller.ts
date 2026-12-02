@@ -6,11 +6,11 @@ import { boundList, failureFields, renderActions, resolveFailure } from "../shar
 import { runThresholdCompact } from "./compact";
 import { randomUUID } from "node:crypto";
 import type { PaseoApi } from "./sdk-types";
-import type { RecoverySettings, RecoveryStatus } from "../shared/contracts";
+import type { HookExecutionStatus, RecoverySettings, RecoveryStatus } from "../shared/contracts";
 import { isCompactAction, isSessionUpdate, matchesRuleError, stepIdentity } from "../shared/rules";
 import { assertIdle, assertUsable, bounded, hasUnconfirmedSubmission, Inbox, inputTurnId, latestInput, matchRecoveryRule, ruleVersion, runRecovery, sessionConfigHash, Stop, userSeq } from "./recovery";
 import { hash, Store, terminal, type Journal } from "./store";
-import { sessionFor } from "./paseo-session";
+import { hookExecutionStatusForRecovery, publishHookExecutionSafely, sessionFor } from "./paseo-session";
 import { DeliveryUncertain, type Session, type TurnEvent } from "./types";
 
 type Running = {
@@ -20,6 +20,11 @@ type Running = {
   feedback: boolean;
   queued: { event: TurnEvent; session: Session }[];
 };
+
+function publishHookReminder(session: Session, status: HookExecutionStatus) {
+  publishHookExecutionSafely(session, status);
+}
+
 export class Controller {
   private running = new Map<string, Running>();
   private compactCount = 0;
@@ -152,17 +157,52 @@ export class Controller {
     if (this.running.has(session.id) || this.stopped) return;
     const worker: Running = { abort: new AbortController(), done: Promise.resolve(), feedback: false, queued: [] };
     this.running.set(session.id, worker);
+    let current: { event: TurnEvent; session: Session; manual: boolean } = { event, session, manual };
     const drain = async () => {
-      let next: { event: TurnEvent; session: Session; manual: boolean } | undefined = { event, session, manual };
-      while (next && !worker.abort.signal.aborted) {
+      while (!worker.abort.signal.aborted) {
         worker.feedback = false;
-        await this.execute(next.event, next.session, next.manual, worker);
+        await this.execute(current.event, current.session, current.manual, worker);
         const queued = worker.queued.shift();
-        next = queued ? { ...queued, manual: false } : undefined;
+        if (!queued) return;
+        current = { ...queued, manual: false };
       }
     };
     worker.done = drain()
-      .catch(() => console.error("Recovery worker stopped before dispatch", { agentId: session.id }))
+      .catch(async error => {
+        if (worker.abort.signal.aborted || error instanceof Stop && error.silent) return;
+        const failed = current;
+        console.error("Recovery worker stopped before dispatch", { agentId: failed.session.id });
+        let journal: Journal | null = null;
+        let unreadable = false;
+        try { journal = await this.store.read(failed.session.id); } catch { unreadable = true; }
+        const executionId = failed.event.turnId ? hash(failed.session.id + ":" + failed.event.turnId) : hash(failed.session.id + ":recovery:" + Date.now());
+        const matching = journal && failed.event.turnId && journal.failedTurnId === failed.event.turnId ? journal : null;
+        if (matching && ["recovered", "accepted", "paused", "uncertain", "tripped"].includes(matching.phase)) {
+          publishHookReminder(failed.session, hookExecutionStatusForRecovery(matching));
+        } else if (matching) {
+          const hasSubmission = matching.steps?.some(step => step.submission !== undefined) ?? false;
+          const uncertain = hasUnconfirmedSubmission(matching);
+          publishHookReminder(failed.session, {
+            executionId: matching.incidentId,
+            state: uncertain ? "uncertain" : "failed",
+            updatedAt: Date.now(),
+            summary: uncertain
+              ? "提交结果无法确认，未自动重发；请先核对原会话。"
+              : hasSubmission
+                ? "自动恢复已停止；请查看已提交步骤的结果。"
+                : "自动恢复在提交前停止；没有发出压缩或接续请求。",
+          });
+        } else {
+          publishHookReminder(failed.session, {
+            executionId,
+            state: unreadable ? "uncertain" : "skipped",
+            updatedAt: Date.now(),
+            summary: unreadable
+              ? "恢复记录无法读取，不能确认是否已提交；请先核对原会话。"
+              : "自动恢复未能开始；没有提交新的压缩或接续请求。",
+          });
+        }
+      })
       .finally(() => this.running.delete(session.id));
   }
   private async execute(event: TurnEvent, session: Session, manual: boolean, worker: Running) {
@@ -227,9 +267,25 @@ export class Controller {
         page.epoch === old.epoch && !!input &&
         input.seqEnd > Math.max(old.baselineSeq, old.resumeUserSeq ?? old.baselineSeq) &&
         inputTurnId(input, old) === event.turnId;
-      if (!manual && old && (old.processed.includes(key) || old.phase === "tripped" ||
-        (!terminal.has(old.phase) && old.phase !== "uncertain") ||
-        (old.phase === "uncertain" && !supersedesUncertain))) return;
+      if (!manual && old) {
+        const alreadyProcessed = old.processed.includes(key);
+        const blockedByState = old.phase === "tripped" || (!terminal.has(old.phase) && old.phase !== "uncertain");
+        const blockedByUncertain = old.phase === "uncertain" && !supersedesUncertain;
+        if (alreadyProcessed || blockedByState || blockedByUncertain) {
+          if (!alreadyProcessed) {
+            const summary = blockedByUncertain
+              ? "此次自动恢复未开始：之前的接续结果仍待核对。为避免重复发送，没有发出新的压缩或接续请求。"
+              : old.phase === "tripped"
+                ? "自动恢复已停止；此次失败没有触发新的自动动作。"
+                : "已有自动恢复任务；此次失败没有启动新的自动动作。";
+            publishHookReminder(session, {
+              executionId: hash("blocked:" + session.id + ":" + (old.incidentId || "active")),
+              state: "skipped", updatedAt: Date.now(), summary,
+            });
+          }
+          return;
+        }
+      }
       releaseWorkflow = await this.store.claimWorkflow(session.id, "recovery");
       const attempts = (old?.attempts ?? []).filter(at => Date.now() - at < 3600000);
       if (attempts.length >= settings.maxRecoveriesPerHourPerAgent) {

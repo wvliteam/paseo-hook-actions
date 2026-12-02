@@ -7,7 +7,7 @@ import { useAgent, useRpc, type PluginAgentPanelProps, type PluginTimelineItemPr
 import { SettingsAction, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
-import { cancelRpc, historyRpc, inspectRpc, phaseLabels, releaseRpc, retryRpc, STATUS_KEY, statusSchema, type Phase, type RecoveryStatus } from "../shared/contracts";
+import { cancelRpc, historyRpc, inspectRpc, phaseLabels, releaseRpc, retryRpc, STATUS_KEY, statusSchema, type HookExecutionStatus, type Phase, type RecoveryStatus } from "../shared/contracts";
 
 const ACTIVE_PHASES = new Set<Phase>([
   "detected", "checking", "compact_dispatching", "compact_waiting",
@@ -33,7 +33,26 @@ function formatUpdatedAt(timestamp: number): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
-export function RecoveryRow({ item, theme }: PluginTimelineItemProps<RecoveryStatus>) {
+function HookExecutionStatusView({ data, theme }: { data: HookExecutionStatus; theme: PluginAgentPanelProps["theme"] }) {
+  const colors = theme.colors;
+  const tone = data.state === "confirmed" || data.state === "settled"
+    ? { color: colors.statusSuccess, label: data.state === "settled" ? "已接收" : "已完成" }
+    : data.state === "failed" ? { color: colors.statusDanger, label: "失败" }
+    : data.state === "uncertain" || data.state === "paused" ? { color: colors.statusWarning, label: data.state === "uncertain" ? "待核对" : "已暂停" }
+    : data.state === "skipped" || data.state === "canceled" ? { color: colors.foregroundMuted, label: data.state === "skipped" ? "未执行" : "已取消" }
+    : { color: colors.accent, label: data.state === "waiting" ? "等待结果" : "进行中" };
+  return <View style={{ paddingVertical: 10, gap: 4 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <Text style={{ color: colors.foreground, fontWeight: "600" }}>自动规则</Text>
+      <StatusPill label={tone.label} color={tone.color} theme={theme} muted={tone.color === colors.foregroundMuted} />
+    </View>
+    {!!data.step && <Text style={{ color: colors.foregroundMuted }}>当前步骤：{data.step}</Text>}
+    {!!data.summary && <Text style={{ color: colors.foregroundMuted }}>{data.summary}</Text>}
+  </View>;
+}
+
+export function RecoveryRow({ item, theme }: PluginTimelineItemProps<RecoveryStatus | HookExecutionStatus>) {
+  if ("executionId" in item.data) return <HookExecutionStatusView data={item.data} theme={theme} />;
   const tone = phaseTone(item.data.phase, theme.colors);
   return <View style={{ paddingVertical: 10, gap: 4 }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
