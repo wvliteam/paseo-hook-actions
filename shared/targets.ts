@@ -22,8 +22,12 @@ export const targetSchema = z.object({
   if (target.kind === "webhook" && target.transport) issue("Webhook 不接受 MCP transport");
   if (target.kind === "webhook" && target.alwaysLoad !== undefined) issue("alwaysLoad 仅适用于 MCP");
   if (target.kind === "mcp" && (target.method || target.body !== undefined || target.timeoutMs !== undefined)) issue("MCP 不接受 Webhook 参数");
+  const seenHeaders = new Set<string>();
   for (const [name, value] of Object.entries(target.headers ?? {})) {
-    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || ["host", "content-length", "connection", "idempotency-key"].includes(name.toLowerCase())) issue("HTTP header 名称无效或由运行时管理");
+    const lower = name.toLowerCase();
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || ["host", "content-length", "connection", "idempotency-key"].includes(lower)) issue("HTTP header 名称无效或由运行时管理");
+    if (seenHeaders.has(lower)) issue(`HTTP header 名称存在大小写重复（${lower}），请只保留一项`);
+    seenHeaders.add(lower);
     if (typeof value === "string" && /[\r\n]/.test(value)) issue("HTTP header 值不能包含换行");
   }
 });

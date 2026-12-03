@@ -96,3 +96,14 @@ export function useWorkspaces() { return [{ id: "preview-workspace" }]; }
 export function useWorkspace(id: string, select: (w: { title: string; name: string }) => string) {
   return id === "preview-workspace" ? select({ title: "预览工作区", name: "预览工作区" }) : null;
 }
+
+export function useRpc(contract: { name: string }) {
+  return async (input: unknown) => {
+    const custom = (globalThis as { __paseoPreviewRpc?: (name: string, payload: unknown) => Promise<unknown> }).__paseoPreviewRpc;
+    if (custom) return custom(contract.name, input);
+    if (contract.name === "targets.test-webhook") {
+      return { ok: true, status: 200, durationMs: 42, message: "预览模式模拟测试成功（HTTP 200，耗时 42 ms）" };
+    }
+    throw new Error(`预览模式未实现 RPC：${contract.name}`);
+  };
+}

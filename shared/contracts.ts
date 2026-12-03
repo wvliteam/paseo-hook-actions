@@ -26,6 +26,16 @@ export const COMPACT_TIMEOUT_DEFAULT_MS = 600000;
 export const COMPACT_ABSOLUTE_CAP_MS = 1800000;
 const PREVIOUS_COMPACT_TIMEOUT_MS = 120000;
 
+export function parseIntegerRange(raw: string, min: number, max: number, label: string, unit = ""): { value?: number; error?: string } {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return { error: `请输入 ${min}–${max} 之间的整数${unit}（${label}）。` };
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    return { error: `${label}须在 ${min}–${max}${unit} 之间。` };
+  }
+  return { value };
+}
+
 export function parseCompactTimeoutSeconds(raw: string): { ms?: number; error?: string } {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) return { error: "请输入 30–600 之间的整数秒（30 秒至 10 分钟）。" };
@@ -68,14 +78,40 @@ function isFrozenHigherVersion(values: unknown) {
 }
 export function migratePreferences(values: unknown, fromVersion: number) {
   if (isFrozenHigherVersion(values)) return values;
-  const migrated = migrateDocument(values, fromVersion);
-  return fromVersion < 8 ? raiseCompactTimeout(migrated) : migrated;
+  let migrated = migrateDocument(values, fromVersion);
+  if (fromVersion < 8) migrated = raiseCompactTimeout(migrated);
+  if (fromVersion < 9) migrated = migrateTargetHeaders(migrated);
+  return migrated;
 }
 // Stored settings hold every default explicitly, so only the old default is raised; other saved timeouts stay as chosen.
 function raiseCompactTimeout(values: unknown) {
   if (!values || typeof values !== "object" || Array.isArray(values) || isFrozenHigherVersion(values)) return values;
   const stored = values as Record<string, unknown>;
   return stored.compactTimeoutMs === PREVIOUS_COMPACT_TIMEOUT_MS ? { ...stored, compactTimeoutMs: COMPACT_TIMEOUT_DEFAULT_MS } : values;
+}
+// Legacy v8 settings allowed case-insensitive duplicate HTTP headers; runtime connectionValues() normalized
+// header names to lowercase with last-entry-wins. Preserve that exact semantics before strict v9 validation.
+function migrateTargetHeaders(values: unknown) {
+  if (!values || typeof values !== "object" || Array.isArray(values) || isFrozenHigherVersion(values)) return values;
+  const stored = values as Record<string, unknown>;
+  if (!Array.isArray(stored.targets)) return values;
+  let changed = false;
+  const targets = stored.targets.map(target => {
+    if (!target || typeof target !== "object" || Array.isArray(target)) return target;
+    const record = target as Record<string, unknown>;
+    const rawHeaders = record.headers;
+    if (!rawHeaders || typeof rawHeaders !== "object" || Array.isArray(rawHeaders)) return target;
+    const entries = Object.entries(rawHeaders as Record<string, unknown>);
+    const normalizedEntries = entries.map(([key, value]) => [key.toLowerCase(), value] as const);
+    const normalized = Object.fromEntries(normalizedEntries);
+    const needsUpdate =
+      Object.keys(normalized).length !== entries.length ||
+      entries.some(([key]) => key !== key.toLowerCase());
+    if (!needsUpdate) return target;
+    changed = true;
+    return { ...record, headers: normalized };
+  });
+  return changed ? { ...stored, targets } : values;
 }
 function migrateDocument(values: unknown, fromVersion: number) {
   if (fromVersion >= 2) return fromVersion < 7 ? migrateLegacyParameters(values) : values;
@@ -94,7 +130,7 @@ export const recoveryCatalog = versionedCatalog(settingsSchema, [
   { name: "rules", key: "id", limit: 20 }, { name: "hookRules", key: "id", limit: 20 }, { name: "actionLists", key: "id", limit: 40 },
 ]);
 export const viewRecovery = (data: Record<string, unknown>) => recoveryCatalog.view(data, { enabled: false, rules: [] });
-export const preferences = defineSettings({ id: "recovery", scope: "host", version: 8, schema: recoveryCatalog.schema, migrate: migratePreferences });
+export const preferences = defineSettings({ id: "recovery", scope: "host", version: 9, schema: recoveryCatalog.schema, migrate: migratePreferences });
 const input = z.object({ agentId: z.string().min(1).max(256) });
 export const inspectRpc = defineRpc({ name: "recovery.inspect", input, output: statusSchema });
 export const retryRpc = defineRpc({ name: "recovery.retry", input, output: statusSchema });
@@ -112,6 +148,18 @@ export const phaseLabels: Record<Phase, string> = {
 
 export const historyRpc = defineRpc({ name: "hooks.history", input, output: z.array(executionSchema) });
 export const userInputRpc = defineRpc({ name: "hooks.user-input", input, output: z.string() });
+export const webhookTestResultSchema = z.object({
+  ok: z.boolean(),
+  status: z.number().int().optional(),
+  durationMs: z.number().int().nonnegative(),
+  message: z.string(),
+});
+export type WebhookTestResult = z.infer<typeof webhookTestResultSchema>;
+export const testWebhookRpc = defineRpc({
+  name: "targets.test-webhook",
+  input: z.object({ target: targetSchema }),
+  output: webhookTestResultSchema,
+});
 export const noteSchema = z.object({ text: z.string() });
 export const hookExecutionStatusSchema = z.object({
   executionId: z.string().min(1).max(256),

@@ -1,6 +1,7 @@
-import type { RecoverySettings } from "../shared/contracts";
+import { randomUUID } from "node:crypto";
+import type { RecoverySettings, WebhookTestResult } from "../shared/contracts";
 import type { HookEvent } from "../shared/event-catalog";
-import type { HookAction } from "../shared/hook-actions";
+import type { HookAction, Target } from "../shared/hook-actions";
 import { isFeedback } from "../shared/rules";
 import { DeliveryUncertain, type Session } from "./types";
 import { bounded } from "./recovery";
@@ -12,6 +13,103 @@ export type SessionUpdateAction = Extract<HookAction, { type: "note" | "notify" 
 export const NOTIFY_QUOTA_EXCEEDED = "通知已达到此规则每小时上限";
 
 export type FeedbackEvent = HookEvent | "failed" | "tool.hook_notify";
+
+const DNS_ERROR_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "EAI_FAIL", "EAI_NONAME"]);
+const TIMEOUT_ERROR_CODES = new Set([
+  "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ABORT_ERR",
+]);
+const TLS_ERROR_CODES = new Set([
+  "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "ERR_TLS_CERT_ALTNAME_INVALID", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "CERT_NOT_YET_VALID", "ERR_SSL_WRONG_VERSION_NUMBER",
+]);
+
+function extractNetworkErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const direct = (error as { code?: unknown }).code;
+  if (typeof direct === "string" && direct) return direct;
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause && typeof cause === "object") {
+    const nested = (cause as { code?: unknown }).code;
+    if (typeof nested === "string" && nested) return nested;
+  }
+  return undefined;
+}
+
+export function classifyWebhookNetworkError(
+  error: unknown,
+  timeoutMs: number,
+  abortedByTimeout: boolean,
+  abortedByCaller: boolean,
+): string {
+  if (abortedByTimeout) return `请求超时（>${timeoutMs} ms）`;
+  if (abortedByCaller) return "测试请求已取消";
+  const code = extractNetworkErrorCode(error);
+  if (code) {
+    if (DNS_ERROR_CODES.has(code)) return "无法解析目标域名，请检查服务地址";
+    if (code === "ECONNREFUSED") return "目标服务拒绝连接，请检查端口与服务状态";
+    if (code === "ECONNRESET" || code === "EPIPE" || code === "UND_ERR_SOCKET") return "与目标服务的连接被中断，请稍后重试";
+    if (TIMEOUT_ERROR_CODES.has(code)) return "连接目标服务超时，请检查网络连通性";
+    if (TLS_ERROR_CODES.has(code) || code.startsWith("ERR_TLS_") || code.startsWith("ERR_SSL_")) {
+      return "TLS 证书校验失败，请检查目标 HTTPS 配置";
+    }
+  }
+  if (error instanceof TypeError && !code) {
+    return "请求地址或请求头格式无效，请检查目标配置";
+  }
+  return "网络请求失败，请检查地址与网络连通性";
+}
+
+export async function testWebhookTarget(target: Target, signal?: AbortSignal): Promise<WebhookTestResult> {
+  const startedAt = Date.now();
+  const elapsed = () => Math.max(0, Date.now() - startedAt);
+  if (target.kind !== "webhook") {
+    return { ok: false, durationMs: elapsed(), message: "仅支持对 Webhook 类型目标发送测试通知" };
+  }
+  if (!target.url) {
+    return { ok: false, durationMs: elapsed(), message: "请先填写通知目标的 HTTP/HTTPS 地址" };
+  }
+  const delivery = "test-" + randomUUID();
+  const envelope = { text: "Paseo Hook Actions Webhook 连通性测试通知", event: "test", agentId: "test", deliveryId: delivery };
+  let body: string;
+  let headers: Record<string, string>;
+  try {
+    body = JSON.stringify(target.body === undefined ? envelope : webhookBody(target.body, envelope));
+    headers = { "content-type": "application/json", ...connectionValues(target.headers, true), "idempotency-key": delivery };
+  } catch (error) {
+    return { ok: false, durationMs: elapsed(), message: error instanceof Error ? error.message : "请求配置解析失败" };
+  }
+  const abort = new AbortController();
+  const stop = () => abort.abort();
+  signal?.addEventListener("abort", stop, { once: true });
+  const timeoutMs = target.timeoutMs ?? 10000;
+  const timeout = setTimeout(stop, timeoutMs);
+  try {
+    if (signal?.aborted) return { ok: false, durationMs: elapsed(), message: "测试请求已取消" };
+    const response = await fetch(target.url, {
+      method: target.method ?? "POST",
+      signal: abort.signal,
+      redirect: "manual",
+      headers,
+      body,
+    });
+    await response.body?.cancel().catch(() => {});
+    if (response.status >= 300 && response.status < 400) {
+      return { ok: false, status: response.status, durationMs: elapsed(), message: `目标返回重定向 HTTP ${response.status}（不支持自动跳转）` };
+    }
+    if (!response.ok) {
+      return { ok: false, status: response.status, durationMs: elapsed(), message: `目标返回 HTTP ${response.status}` };
+    }
+    return { ok: true, status: response.status, durationMs: elapsed(), message: `测试通知已送达（HTTP ${response.status}，耗时 ${elapsed()} ms）` };
+  } catch (error) {
+    const abortedByTimeout = abort.signal.aborted && !signal?.aborted;
+    const message = classifyWebhookNetworkError(error, timeoutMs, abortedByTimeout, !!signal?.aborted);
+    return { ok: false, durationMs: elapsed(), message };
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", stop);
+  }
+}
 
 export async function deliverFeedback(action: Feedback, delivery: string, config: RecoverySettings, signal: AbortSignal,
   event: FeedbackEvent, agentId: string, append: (id: string, text: string) => Promise<void>) {

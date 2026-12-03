@@ -4,9 +4,10 @@ import { join, resolve } from "node:path";
 import { EventRuntime } from "./server/event-runtime";
 import type { PaseoApi } from "./server/sdk-types";
 import { Controller } from "./server/controller";
+import { testWebhookTarget } from "./server/feedback";
 import { sessionFor } from "./server/paseo-session";
 import { Store } from "./server/store";
-import { cancelRpc, historyRpc, userInputRpc, inspectRpc, PLUGIN_ID, preferences, releaseRpc, retryRpc } from "./shared/contracts";
+import { cancelRpc, historyRpc, userInputRpc, inspectRpc, PLUGIN_ID, preferences, releaseRpc, retryRpc, testWebhookRpc } from "./shared/contracts";
 
 import { viewRecovery, type RecoverySettings } from "./shared/contracts";
 import { actionTemplates, resolveShortcutSettings, viewTemplates, type ActionTemplate } from "./shared/action-templates";
@@ -112,6 +113,7 @@ export default function contribute(server: PluginServerContext) {
     return hooks.history(agentId);
   });
   server.handle(userInputRpc, ({ agentId }, { paseo }) => { runtime.connect(paseo); return hooks.userInput(agentId); });
+  server.handle(testWebhookRpc, ({ target }) => testWebhookTarget(target));
   server.handle(inspectRpc, async ({ agentId }, { paseo }) => {
     await controller.connect(paseo, id => sessionWithEvents(paseo, id));
     return controller.inspect(agentId, sessionWithEvents(paseo, agentId));
