@@ -1,12 +1,14 @@
 import { useRef, useState } from "react";
-import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Modal } from "@getpaseo/plugin/client/ui";
-import { Pressable, Text, View } from "react-native";
+import { useWorkspaces, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { Icon, Modal } from "@getpaseo/plugin/client/ui";
+import { Pressable, Text, TextInput, View } from "react-native";
 import { ConditionGroups, RuleCard, RuleForm } from "./rule-form";
-import { isHovered, SegmentedControl, UiButton, withAlpha } from "./ui-primitives";
+import { ActionStepPills, RuleStatusFilter } from "./rule-list-views";
+import { isHovered, SegmentedControl, StatusPill, UiButton, withAlpha } from "./ui-primitives";
 import { RuleSelect } from "./rule-select";
 import { isCompactAction, newStepId, explainRecoveryRules, type RuleSample } from "../shared/rules";
 import { customFieldKeysFromConfig, eventFields, failureFields, hookActions, hookMatches, hookSkipReason, renderActions, resolveFailure, newHookAction, type Target, type HookAction, type HookConfig, type HookRule } from "../shared/hook-actions";
+import { duplicateHookRuleEntry, filterHookRulesForEditor } from "./hook-editor-state";
 
 import { isPresence, permissionBinding, testPredicate, timings, hookEvents, eventNames, eventActions, defaultTests, fieldForKey, fieldKeys, fields, operators, type Predicate, type HookEvent, type Facts } from "../shared/event-catalog";
 
@@ -14,8 +16,8 @@ import { conditionIssue, draftActions, hookDraftIssues, missingThreshold } from 
 import { PredicateInput } from "./predicate-input";
 import { canonicalPredicate, conditionValueIssue } from "../shared/event-catalog";
 import { RuleActions } from "./rule-actions";
-import { Field, Picker } from "./action-parameters";
-import type { ActionTemplate } from "../shared/action-templates";
+import { actionLabels, Field, Picker } from "./action-parameters";
+import { shortcutIdFor, type ActionTemplate } from "../shared/action-templates";
 import { moveRuleToIndex } from "./rule-order";
 import { RuleOrderHandle, useRuleDrag } from "./rule-order-control";
 
@@ -42,9 +44,16 @@ function displaySample(value: Facts[string], nullable?: boolean) {
   if (nullable && value === "null") return '"null"';
   return String(value);
 }
+const PRIMARY_DRY_RUN_FIELDS = new Set([
+  "request.kind", "tool.name", "request.command", "resolution",
+  "wait.minutes", "context.percent", "tool.failures", "cancel.reason", "recovery.reason", "archive.time",
+]);
+
 export function DryRun({ config, sample, change, theme }: { config: HookConfig; sample: RuleSample; change(s: RuleSample): void; theme: Theme }) {
   const [event, setEvent] = useState<"failed" | HookEvent>("failed");
   const [extra, setExtra] = useState<Facts>({});
+  const [showMoreFields, setShowMoreFields] = useState(false);
+  const workspaces = useWorkspaces();
   const setFact = (key: string, input: string) => {
     const field = fieldForKey(key);
     if (!field) return;
@@ -76,22 +85,34 @@ export function DryRun({ config, sample, change, theme }: { config: HookConfig; 
       });
     }
   } catch (e) { preview = [(e as Error).message]; }
+  const extraKeys = [...new Set([...fieldKeys(event), ...customFieldKeysFromConfig(config)])]
+    .filter(k => !["provider", "workspace.id", "agent.title", "outcome.kind", "error.code", "outcome.error.code", "error.message"].includes(k));
+  const primaryExtraKeys = extraKeys.filter(k => PRIMARY_DRY_RUN_FIELDS.has(k) || k.startsWith("metadata.custom."));
+  const secondaryExtraKeys = extraKeys.filter(k => !PRIMARY_DRY_RUN_FIELDS.has(k) && !k.startsWith("metadata.custom."));
+  const renderExtraField = (k: string) => {
+    const field = fieldForKey(k);
+    if (!field) return null;
+    const label = fieldChoice(k, event).label + (event === "resolved" && field.fromRequest ? "（来自原请求）" : field.source === "derived" ? "（派生值）" : "");
+    return field.values
+      ? <Picker key={k} label={label} value={String(extra[k] ?? "")} choices={["", ...field.values]} choice={value => enumChoice(k, value)} theme={theme} change={v => setFact(k, v)} />
+      : <Field key={k} label={label} value={displaySample(extra[k], field.nullable)} onChange={v => setFact(k, v)} theme={theme} />;
+  };
   return <View style={{ gap: 8 }}>
-    <TimingPicker label="预览时机" value={event} choices={["failed", ...hookEvents]} theme={theme} change={v => { setEvent(v); setExtra({}); }} />
+    <TimingPicker label="预览时机" value={event} choices={["failed", ...hookEvents]} theme={theme} change={v => { setEvent(v); setExtra({}); setShowMoreFields(false); }} />
     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>仅预览匹配结果和参数，不执行动作。字段留空表示未提供；输入 {'""'} 表示空字符串，可为空的字段可输入 null。</Text>
-    {[...new Set([...fieldKeys(event), ...customFieldKeysFromConfig(config)])].filter(k => !["provider", "workspace.id", "agent.title", "outcome.kind", "error.code", "outcome.error.code", "error.message"].includes(k)).map(k => {
-      const field = fieldForKey(k);
-      if (!field) return null;
-      const label = fieldChoice(k, event).label + (event === "resolved" && field.fromRequest ? "（来自原请求）" : field.source === "derived" ? "（派生值）" : "");
-      return field.values
-        ? <Picker key={k} label={label} value={String(extra[k] ?? "")} choices={["", ...field.values]} choice={value => enumChoice(k, value)} theme={theme} change={v => setFact(k, v)} />
-        : <Field key={k} label={label} value={displaySample(extra[k], field.nullable)} onChange={v => setFact(k, v)} theme={theme} />;
-    })}
     <Field label="会话引擎" value={sample.provider} onChange={provider => change({ ...sample, provider })} theme={theme} />
+    {workspaces.length > 0 && <RuleSelect label="快速选择工作区" value={workspaces.some(w => w.id === sample.workspaceId) ? (sample.workspaceId ?? "") : ""}
+      options={[{ value: "", label: "不限 / 手动填写工作区 ID" }, ...workspaces.map(w => ({ value: w.id, label: w.id }))]} theme={theme}
+      onSelect={id => change({ ...sample, workspaceId: id || undefined })} />}
     <Field label="工作区 ID" value={displaySample(sample.workspaceId, true)} onChange={input => change({ ...sample, workspaceId: sampleText(input, true) })} theme={theme} />
     <Field label="会话标题" value={displaySample(sample.title, true)} onChange={input => change({ ...sample, title: sampleText(input, true) })} theme={theme} />
     {failed && <><Field label="错误码" value={sample.error.code ?? ""} onChange={code => change({ ...sample, error: { ...sample.error, code } })} theme={theme} />
       <Field label="错误文本" value={sample.error.message} onChange={message => change({ ...sample, error: { ...sample.error, message } })} theme={theme} /></>}
+    {primaryExtraKeys.map(renderExtraField)}
+    {secondaryExtraKeys.length > 0 && <View style={{ flexDirection: "row" }}>
+      <ActionButton theme={theme} label={showMoreFields ? "收起更多事件字段" : `展开更多事件字段（${secondaryExtraKeys.length}）`} onPress={() => setShowMoreFields(v => !v)} />
+    </View>}
+    {showMoreFields && secondaryExtraKeys.map(renderExtraField)}
     {failed ? result?.rows.map(row => <Text key={row.id} style={{ color: theme.colors.foreground }}>{row.id} · {row.outcome} · {row.reason}</Text>) :
       config.hookRules.map(rule => {
         const reason = hookSkipReason(rule, event, sample.provider, sample.workspaceId, facts, config.actionLists)
@@ -202,9 +223,12 @@ export function EventForm({ rule, config, theme, compact, templates, change }: {
       <RuleActions actions={actions} event={rule.event} theme={theme} compact={compact}
       templates={templates} targets={config.targets ?? []} change={actions => patch({ actions, actionListId: undefined })} /></>} />;
 }
-export function HookEditor({ config, theme, compact, templates, change }: { templates: ActionTemplate[]; config: HookConfig; theme: Theme; compact: boolean; change(patch: Partial<HookConfig>): void }) {
+export function HookEditor({ config, theme, compact, templates, reservedRuleIds = [], change }: { templates: ActionTemplate[]; config: HookConfig; theme: Theme; compact: boolean; reservedRuleIds?: readonly string[]; change(patch: Partial<HookConfig>): void }) {
   const [editing, setEditing] = useState<number | null>(null);
   const [orderingRuleId, setOrderingRuleId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [eventFilter, setEventFilter] = useState<string>("all");
   // Retain all timings while this rule is being edited, including shared-list bindings.
   const drafts = useRef(new WeakMap<HookRule, Map<HookEvent, HookRule>>());
   const moveHookRule = (id: string, targetIndex: number) => {
@@ -214,10 +238,25 @@ export function HookEditor({ config, theme, compact, templates, change }: { temp
     change({ hookRules: next });
     if (editingId) setEditing(next.findIndex(r => r.id === editingId));
   };
+  const duplicateHookRule = (index: number) => {
+    const duplicated = duplicateHookRuleEntry(config.hookRules, config.rules, index, statusFilter, reservedRuleIds);
+    if (!duplicated) return;
+    change({ hookRules: duplicated.hookRules });
+    if (duplicated.nextStatusFilter !== statusFilter) setStatusFilter(duplicated.nextStatusFilter);
+    setEditing(duplicated.nextEditing);
+  };
+  const activeEventFilter = eventFilter === "all" || config.hookRules.some(r => r.event === eventFilter) ? eventFilter : "all";
+  const hasFilters = searchQuery.trim().length > 0 || statusFilter !== "all" || activeEventFilter !== "all";
+  const visibleRows = filterHookRulesForEditor(config.hookRules, {
+    searchQuery,
+    statusFilter,
+    eventFilter: activeEventFilter,
+    editing,
+  });
   const ruleDrag = useRuleDrag(
-    config.hookRules.map(rule => rule.id),
-    editing !== null || orderingRuleId !== null || config.hookRules.length < 2,
-    `${config.hookRules.length}:${editing ?? "none"}`,
+    visibleRows.map(({ rule }) => rule.id),
+    editing !== null || orderingRuleId !== null || config.hookRules.length < 2 || hasFilters,
+    `${config.hookRules.length}:${editing ?? "none"}:${searchQuery}:${statusFilter}:${activeEventFilter}`,
     (id, targetId) => moveHookRule(id, config.hookRules.findIndex(rule => rule.id === targetId)),
   );
   const scoped = config.hookRules.filter(rule => {
@@ -226,10 +265,36 @@ export function HookEditor({ config, theme, compact, templates, change }: { temp
       kind !== "tool" && group.every(test => !["request.kind", "tool.name"].includes(test.field) ||
         testPredicate(test, { "request.kind": kind }, "permission"))));
   });
+  const actionStepNames = (rule: HookRule) => draftActions(rule, config.actionLists).map(action => {
+    if (action.shortcutId) return templates.find(entry => shortcutIdFor(entry) === action.shortcutId)?.name ?? "失效的已保存动作";
+    return isCompactAction(action) ? "/compact" : actionLabels[canonicalType(action)] ?? action.type;
+  });
+  const presentEvents = [...new Set(config.hookRules.map(r => r.event))];
   return <View style={{ gap: 10 }}>
     {!!scoped.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>仅在工具请求时应答的规则：{scoped.map(rule => rule.id).join("、")}。其他请求继续匹配后续规则。</Text>}
+    {config.hookRules.length > 0 && <View style={{ gap: 8 }}>
+      <View style={{ flexDirection: compact ? "column" : "row", alignItems: compact ? "stretch" : "center", gap: 8 }}>
+        <View style={{ flex: compact ? undefined : 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, minHeight: 38, paddingHorizontal: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.surface0 }}>
+          <Icon name="Search" size={14} color={theme.colors.foregroundMuted} />
+          <TextInput accessibilityLabel="搜索事件规则" value={searchQuery} onChangeText={setSearchQuery} placeholder="搜索规则标识或触发时机…" placeholderTextColor={theme.colors.foregroundMuted} style={{ flex: 1, minWidth: 0, paddingVertical: 5, color: theme.colors.foreground, fontSize: 13 }} />
+          {!!searchQuery && <Pressable accessibilityRole="button" accessibilityLabel="清空搜索" onPress={() => setSearchQuery("")} style={{ padding: 4 }}>
+            <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+          </Pressable>}
+        </View>
+        <RuleStatusFilter value={statusFilter} disabled={false} theme={theme} onValueChange={setStatusFilter} />
+      </View>
+      {presentEvents.length > 1 && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+        {["all", ...presentEvents].map(ev => <ActionButton key={ev} theme={theme}
+          label={(activeEventFilter === ev ? "✓ " : "") + (ev === "all" ? "全部时机" : eventNames[ev as HookEvent])}
+          onPress={() => setEventFilter(ev)} />)}
+      </View>}
+    </View>}
     {!config.hookRules.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>暂无其他事件规则。返回后点击“新增规则”，选择触发时机即可创建。</Text>}
-    {config.hookRules.map((rule, i) => {
+    {config.hookRules.length > 0 && !visibleRows.length && <View style={{ gap: 8, paddingVertical: 12 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>没有符合当前筛选条件的事件规则。</Text>
+      <View style={{ flexDirection: "row" }}><ActionButton label="清空筛选" theme={theme} onPress={() => { setSearchQuery(""); setStatusFilter("all"); setEventFilter("all"); }} /></View>
+    </View>}
+    {visibleRows.map(({ rule, index: i }) => {
       const timingsDraft = drafts.current.get(rule) ?? new Map<HookEvent, HookRule>();
       const edit = (next: HookRule) => {
         drafts.current.delete(rule); drafts.current.set(next, timingsDraft);
@@ -239,19 +304,26 @@ export function HookEditor({ config, theme, compact, templates, change }: { temp
       const dropMarker = ruleDrag.drag?.targetId === rule.id && !dragging ? <View pointerEvents="none"
         style={{ position: "absolute", left: 0, right: 0, height: 2, opacity: 0.9, backgroundColor: theme.colors.accent, ...(ruleDrag.drag.after ? { bottom: 0 } : { top: 0 }) }} /> : null;
       return <View key={rule.id || i} ref={node => ruleDrag.register(rule.id, node)} collapsable={false}
-        style={[{ gap: 6, paddingVertical: 6, borderTopWidth: 1, borderColor: dragging ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface0 }, ruleDrag.rowStyle(rule.id, theme)]}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        style={[{ gap: 6, paddingVertical: 8, borderTopWidth: 1, borderColor: dragging ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface0 }, ruleDrag.rowStyle(rule.id, theme)]}>
+        <View style={{ flexDirection: "row", flexWrap: compact ? "wrap" : "nowrap", alignItems: "center", gap: 8 }}>
           <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{i + 1}</Text>
           </View>
-          <View style={{ flex: 1, minWidth: 0 }}>
+          <View style={{ flex: 1, minWidth: 140 }}>
             <ActionButton theme={theme} label={rule.id + " · " + eventNames[rule.event]} onPress={() => setEditing(editing === i ? null : i)} />
           </View>
+          <StatusPill label={rule.enabled ? "已启用" : "已停用"} color={rule.enabled ? theme.colors.statusSuccess : theme.colors.foregroundMuted} muted={!rule.enabled} theme={theme} />
+          <ActionButton theme={theme} label={rule.enabled ? "停用" : "启用"} onPress={() => edit({ ...rule, enabled: !rule.enabled })} />
+          <ActionButton theme={theme} label="复制" disabled={config.hookRules.length >= 20} onPress={() => duplicateHookRule(i)} />
           <RuleOrderHandle id={rule.id} index={i} total={config.hookRules.length} theme={theme}
             disabled={config.hookRules.length < 2 || editing !== null} active={dragging}
             onChoosePosition={() => setOrderingRuleId(rule.id)} onStart={() => ruleDrag.start(rule.id)}
             onMove={ruleDrag.move} onEnd={ruleDrag.end} />
         </View>
+        {editing !== i && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingLeft: 4 }}>
+          <ActionStepPills steps={actionStepNames(rule)} theme={theme} muted={!rule.enabled} />
+          {!!rule.workspaceIds?.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>限定 {rule.workspaceIds.length} 个工作区</Text>}
+        </View>}
         {editing !== i && hookDraftIssues(rule, config.actionLists).all.map(issue => <Text key={issue} accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{issue}</Text>)}
         {editing === i && <>
           <TimingPicker value={rule.event} choices={hookEvents} theme={theme}

@@ -14,7 +14,7 @@ import { actionLabels } from "./action-parameters";
 import { type HookEvent, hookEvents } from "../shared/event-catalog";
 import { resolveFailure, type Target, type HookRule, type HookConfig } from "../shared/hook-actions";
 import type { RuleSample } from "../shared/rules";
-import type { RulePreset } from "../shared/rule-presets";
+import { uniqueRuleId, type RulePreset } from "../shared/rule-presets";
 import { RulePresetPicker } from "./rule-presets";
 import { RuleBuilder } from "./rule-builder";
 import { RuleOrderHandle, useRuleDrag } from "./rule-order-control";
@@ -24,13 +24,31 @@ import { Icon, Modal, SettingsCard, SettingsSection, SettingsSwitch, useToast } 
 import { useEffect, useRef, useState } from "react";
 import { Platform, Pressable, Text, TextInput, View, type ViewStyle } from "react-native";
 import { conditionsExpression } from "../shared/conditions";
-import { parseCompactTimeoutSeconds, preferences, settingsSchema, viewRecovery, type RecoverySettings } from "../shared/contracts";
+import { parseCompactTimeoutSeconds, parseIntegerRange, preferences, settingsSchema, viewRecovery, type RecoverySettings } from "../shared/contracts";
 import { editableActions, isCompactAction, newAction, newStepId, MAX_RECOVERY_RULES, recoveryRuleSchema, ruleExpression, ruleProviderSummary, type RecoveryRule } from "../shared/rules";
 
+import {
+  advancedDraftEqual,
+  advancedDraftFromSettings,
+  reconcileAdvancedDraft,
+  reconcileStandaloneDraft,
+  type AdvancedGuardDraft,
+} from "./settings-draft";
+
 type EventSettings = Pick<RecoverySettings, "hookRules" | "actionLists" | "targets" | "maxHookTurnsPerHour">;
+const advancedGuardLabels: Record<keyof AdvancedGuardDraft, string> = {
+  maxRecoveriesPerHourPerAgent: "每小时单会话恢复上限",
+  maxConcurrentCompactions: "全局最大并发压缩数",
+  resumeObservationTimeoutSec: "续执行观察超时",
+  settleWindowMs: "压缩稳定核对窗口",
+  maxHookTurnsPerHour: "成功后提示上限",
+};
 
 export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = catalogState<typeof settingsSchema>(useSettings(preferences), viewRecovery);
+  const reservedRuleIds = (settings.unavailable ?? [])
+    .filter(entry => entry.collection === "rules" || entry.collection === "hookRules")
+    .map(entry => entry.key);
   const library = catalogState<typeof templateLibrarySchema>(useSettings(actionTemplates), viewTemplates);
   const templates = library.status === "ready" ? library.values.templates : [];
   const toast = useToast();
@@ -66,7 +84,19 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [ruleWidth, setRuleWidth] = useState(0);
   const compactRules = layout.compact || ruleWidth < 720;
   const [compactTimeoutInput, setCompactTimeoutInput] = useState("");
+  const [compactTimeoutBase, setCompactTimeoutBase] = useState<string | null>(null);
+  const [compactTimeoutConflict, setCompactTimeoutConflict] = useState(false);
   const [compactTimeoutError, setCompactTimeoutError] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedInputs, setAdvancedInputs] = useState<AdvancedGuardDraft>({
+    maxRecoveriesPerHourPerAgent: "3",
+    maxConcurrentCompactions: "2",
+    resumeObservationTimeoutSec: "600",
+    settleWindowMs: "1000",
+    maxHookTurnsPerHour: "3",
+  });
+  const [advancedBase, setAdvancedBase] = useState<AdvancedGuardDraft | null>(null);
+  const [advancedError, setAdvancedError] = useState("");
 
   const syncDraftFromSettings = (rawValues: RecoverySettings, revision: string) => {
     const values = editableShortcutSettings(rawValues, templates);
@@ -81,11 +111,32 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   }, [settings.status === "ready" ? settings.revision : settings.status, library.status === "ready" ? library.revision : library.status, isEditing]);
 
   useEffect(() => {
-    if (settings.status === "ready") {
-      setCompactTimeoutInput(String(Math.round(settings.values.compactTimeoutMs / 1000)));
-      setCompactTimeoutError("");
-    }
-  }, [settings.status === "ready" ? settings.values.compactTimeoutMs : null, settings.status === "ready" ? settings.revision : null]);
+    if (settings.status !== "ready") return;
+    const remoteCompact = String(Math.round(settings.values.compactTimeoutMs / 1000));
+    const nextCompact = reconcileStandaloneDraft({
+      draft: compactTimeoutInput,
+      base: compactTimeoutBase,
+      remote: remoteCompact,
+      equals: (a, b) => a.trim() === b.trim(),
+    });
+    if (nextCompact.draft !== compactTimeoutInput) setCompactTimeoutInput(nextCompact.draft);
+    if (nextCompact.base !== compactTimeoutBase) setCompactTimeoutBase(nextCompact.base);
+    setCompactTimeoutConflict(nextCompact.conflict);
+    if (!nextCompact.conflict && nextCompact.draft === remoteCompact) setCompactTimeoutError("");
+  }, [settings.status === "ready" ? settings.revision : settings.status]);
+
+  useEffect(() => {
+    if (settings.status !== "ready") return;
+    const remoteAdvanced = advancedDraftFromSettings(settings.values);
+    const nextAdvanced = reconcileAdvancedDraft({
+      draft: advancedInputs,
+      base: advancedBase,
+      remote: remoteAdvanced,
+    });
+    if (!advancedDraftEqual(nextAdvanced.draft, advancedInputs)) setAdvancedInputs(nextAdvanced.draft);
+    if (!advancedBase || !advancedDraftEqual(nextAdvanced.base, advancedBase)) setAdvancedBase(nextAdvanced.base);
+    if (!nextAdvanced.conflicts.length && advancedDraftEqual(nextAdvanced.draft, remoteAdvanced)) setAdvancedError("");
+  }, [settings.status === "ready" ? settings.revision : settings.status, advancedInputs, advancedBase]);
 
   const moveRule = (id: string, target: number) => {
     if (!isEditing || settings.status !== "ready" || settings.saving || moveRuleToIndex(rulesDraft, id, target) === rulesDraft) return;
@@ -140,8 +191,9 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const save = (patch: Partial<typeof settings.values>) => { void settings.save({ ...settings.values, ...patch }, settings.revision); };
 
+  const remoteCompactTimeout = String(Math.round(settings.values.compactTimeoutMs / 1000));
   const parsedCompactTimeout = parseCompactTimeoutSeconds(compactTimeoutInput);
-  const compactTimeoutDirty = compactTimeoutInput.trim() !== String(Math.round(settings.values.compactTimeoutMs / 1000));
+  const compactTimeoutDirty = compactTimeoutBase !== null && compactTimeoutInput.trim() !== compactTimeoutBase.trim();
   const saveCompactTimeout = async () => {
     if (settings.saving || isEditing) return;
     if (parsedCompactTimeout.error || parsedCompactTimeout.ms === undefined) {
@@ -150,7 +202,61 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     }
     setCompactTimeoutError("");
     if (await settings.save({ ...settings.values, compactTimeoutMs: parsedCompactTimeout.ms }, settings.revision)) {
+      const saved = String(Math.round(parsedCompactTimeout.ms / 1000));
+      setCompactTimeoutInput(saved);
+      setCompactTimeoutBase(saved);
+      setCompactTimeoutConflict(false);
       toast.show("压缩等待时长已保存", { variant: "success" });
+    }
+  };
+
+  const remoteAdvanced = advancedDraftFromSettings(settings.values);
+  const advancedState = reconcileAdvancedDraft({ draft: advancedInputs, base: advancedBase, remote: remoteAdvanced });
+  const mergedAdvancedInputs = advancedState.draft;
+  const advancedConflicts = advancedState.conflicts;
+  const adoptLatestAdvancedConflicts = () => {
+    const draft = { ...advancedState.draft };
+    const base = { ...advancedState.base };
+    for (const field of advancedConflicts) {
+      draft[field] = remoteAdvanced[field];
+      base[field] = remoteAdvanced[field];
+    }
+    setAdvancedInputs(draft);
+    setAdvancedBase(base);
+    setAdvancedError("");
+  };
+  const parsedMaxRecoveries = parseIntegerRange(mergedAdvancedInputs.maxRecoveriesPerHourPerAgent, 1, 20, "每小时恢复上限", "次");
+  const parsedMaxConcurrent = parseIntegerRange(mergedAdvancedInputs.maxConcurrentCompactions, 1, 8, "最大并发压缩数", "个");
+  const parsedResumeObs = parseIntegerRange(mergedAdvancedInputs.resumeObservationTimeoutSec, 30, 3600, "续执行观察超时", "秒");
+  const parsedSettleWindow = parseIntegerRange(mergedAdvancedInputs.settleWindowMs, 500, 5000, "压缩稳定窗口", "毫秒");
+  const parsedMaxHookTurns = parseIntegerRange(mergedAdvancedInputs.maxHookTurnsPerHour, 1, 20, "成功后提示上限", "次");
+  const advancedValidationError = parsedMaxRecoveries.error ?? parsedMaxConcurrent.error ?? parsedResumeObs.error ?? parsedSettleWindow.error ?? parsedMaxHookTurns.error ?? "";
+  const advancedDirty = advancedBase !== null && !advancedDraftEqual(mergedAdvancedInputs, advancedState.base);
+  const saveAdvancedGuards = async () => {
+    if (settings.saving || isEditing) return;
+    if (advancedValidationError) {
+      setAdvancedError(advancedValidationError);
+      return;
+    }
+    setAdvancedError("");
+    const nextSaved: AdvancedGuardDraft = {
+      maxRecoveriesPerHourPerAgent: String(parsedMaxRecoveries.value!),
+      maxConcurrentCompactions: String(parsedMaxConcurrent.value!),
+      resumeObservationTimeoutSec: String(parsedResumeObs.value!),
+      settleWindowMs: String(parsedSettleWindow.value!),
+      maxHookTurnsPerHour: String(parsedMaxHookTurns.value!),
+    };
+    if (await settings.save({
+      ...settings.values,
+      maxRecoveriesPerHourPerAgent: parsedMaxRecoveries.value!,
+      maxConcurrentCompactions: parsedMaxConcurrent.value!,
+      resumeObservationTimeoutMs: parsedResumeObs.value! * 1000,
+      settleWindowMs: parsedSettleWindow.value!,
+      maxHookTurnsPerHour: parsedMaxHookTurns.value!,
+    }, settings.revision)) {
+      setAdvancedInputs(nextSaved);
+      setAdvancedBase(nextSaved);
+      toast.show("高级执行保护设置已保存", { variant: "success" });
     }
   };
 
@@ -349,6 +455,26 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     setEditRuleError("");
   };
 
+  const duplicateRuleAt = (index: number) => {
+    if (atRuleLimit || settings.saving) return;
+    const target = rulesDraft[index];
+    if (!target) return;
+    const existingIds = [...rulesDraft.map(r => r.id), ...hookDraft.hookRules.map(r => r.id), ...reservedRuleIds];
+    const copy: RecoveryRule = {
+      ...structuredClone(target),
+      id: uniqueRuleId(`${target.id}-copy`, existingIds),
+      enabled: false,
+    };
+    setRulesDraft(current => {
+      const next = [...current];
+      next.splice(index + 1, 0, copy);
+      return next;
+    });
+    if (statusFilter === "enabled") setStatusFilter("all");
+    setDirty(true);
+    setRulesError("");
+  };
+
   const deleteRuleAt = (index: number) => {
     const target = rulesDraft[index];
     if (!target) return;
@@ -395,10 +521,15 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const table = settingsTableStyles(theme, settings.saving);
 
   const rowActions = (rule: RecoveryRule, index: number) => isEditing && (
-    <View style={{ width: compactRules ? undefined : 124, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 4 }}>
+    <View style={{ width: compactRules ? undefined : 156, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 4 }}>
       <Pressable accessibilityRole="button" accessibilityLabel={"编辑规则 " + rule.id} accessibilityHint="打开规则编辑器"
         disabled={settings.saving} onPress={() => startEditRule(index)} style={table.action}>
         <Icon name="Pencil" size={15} color={theme.colors.accent} />
+      </Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel={"复制规则 " + rule.id} accessibilityHint="复制一份停用的规则草稿"
+        disabled={settings.saving || atRuleLimit} onPress={() => duplicateRuleAt(index)}
+        style={s => [table.action(s), { opacity: settings.saving || atRuleLimit ? 0.4 : table.action(s).opacity }]}>
+        <Icon name="Copy" size={15} color={theme.colors.foregroundMuted} />
       </Pressable>
       <Pressable accessibilityRole="button" accessibilityLabel={"删除规则 " + rule.id} accessibilityHint="从待保存的规则列表中删除"
         disabled={settings.saving} onPress={() => deleteRuleAt(index)} style={table.action}>
@@ -482,6 +613,66 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           </View>
         </View>
         {!!compactTimeoutError && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{compactTimeoutError}</Text>}
+        {compactTimeoutConflict && <AlertBanner tone="warning" theme={theme} action={<ActionButton theme={theme} label="采用最新值" onPress={() => { setCompactTimeoutInput(remoteCompactTimeout); setCompactTimeoutBase(remoteCompactTimeout); setCompactTimeoutConflict(false); setCompactTimeoutError(""); }} />}>压缩等待时长已在其他位置更新为 {remoteCompactTimeout} 秒，当前保留你的未保存输入；点击「保存」将覆盖，或采用最新值。</AlertBanner>}
+      </View>
+      <View style={{ paddingHorizontal: layout.compact ? 16 : 20, paddingVertical: 14, borderTopWidth: 1, borderColor: theme.colors.border, gap: 12 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+          <View style={{ flex: 1, gap: 3 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>高级执行保护</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>调整单会话恢复限频、压缩并发数、续执行观察超时与稳定窗口。</Text>
+          </View>
+          <ActionButton theme={theme} label={advancedOpen ? "收起" : "展开设置"} onPress={() => setAdvancedOpen(v => !v)} />
+        </View>
+        {advancedOpen && <View style={{ gap: 12, paddingTop: 4 }}>
+          <View style={{ flexDirection: layout.compact ? "column" : "row", gap: 12 }}>
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>每小时单会话恢复上限（1–20 次）</Text>
+              <RuleInput label="每小时单会话恢复上限" value={advancedInputs.maxRecoveriesPerHourPerAgent} placeholder="3" theme={theme}
+                disabled={settings.saving || isEditing} invalid={!!parsedMaxRecoveries.error}
+                onChange={v => { setAdvancedError(""); setAdvancedInputs(prev => ({ ...prev, maxRecoveriesPerHourPerAgent: v })); }} />
+            </View>
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>全局最大并发压缩数（1–8 个）</Text>
+              <RuleInput label="全局最大并发压缩数" value={advancedInputs.maxConcurrentCompactions} placeholder="2" theme={theme}
+                disabled={settings.saving || isEditing} invalid={!!parsedMaxConcurrent.error}
+                onChange={v => { setAdvancedError(""); setAdvancedInputs(prev => ({ ...prev, maxConcurrentCompactions: v })); }} />
+            </View>
+          </View>
+          <View style={{ flexDirection: layout.compact ? "column" : "row", gap: 12 }}>
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>续执行观察超时（30–3600 秒）</Text>
+              <RuleInput label="续执行观察超时（秒）" value={advancedInputs.resumeObservationTimeoutSec} placeholder="600" theme={theme}
+                disabled={settings.saving || isEditing} invalid={!!parsedResumeObs.error}
+                onChange={v => { setAdvancedError(""); setAdvancedInputs(prev => ({ ...prev, resumeObservationTimeoutSec: v })); }} />
+            </View>
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>压缩稳定核对窗口（500–5000 毫秒）</Text>
+              <RuleInput label="压缩稳定核对窗口（毫秒）" value={advancedInputs.settleWindowMs} placeholder="1000" theme={theme}
+                disabled={settings.saving || isEditing} invalid={!!parsedSettleWindow.error}
+                onChange={v => { setAdvancedError(""); setAdvancedInputs(prev => ({ ...prev, settleWindowMs: v })); }} />
+            </View>
+          </View>
+          <View style={{ flexDirection: layout.compact ? "column" : "row", alignItems: layout.compact ? "stretch" : "flex-end", gap: 12 }}>
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>成功后提示上限（1–20 次/小时）</Text>
+              <RuleInput label="成功后提示上限（次/小时）" value={advancedInputs.maxHookTurnsPerHour} placeholder="3" theme={theme}
+                disabled={settings.saving || isEditing} invalid={!!parsedMaxHookTurns.error}
+                onChange={v => { setAdvancedError(""); setAdvancedInputs(prev => ({ ...prev, maxHookTurnsPerHour: v })); }} />
+            </View>
+            <Pressable accessibilityRole="button" accessibilityLabel="保存高级执行保护设置"
+              disabled={settings.saving || isEditing || !advancedDirty || !!advancedValidationError}
+              onPress={() => void saveAdvancedGuards()}
+              style={s => {
+                const disabled = settings.saving || isEditing || !advancedDirty || !!advancedValidationError;
+                const hovered = isHovered(s);
+                return [buttonStyle(true), { minHeight: 42, opacity: disabled ? 0.45 : s.pressed ? 0.85 : hovered ? 0.92 : 1 }];
+              }}>
+              <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>保存保护参数</Text>
+            </Pressable>
+          </View>
+          {!!(advancedError || (advancedDirty && advancedValidationError)) && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{advancedError || advancedValidationError}</Text>}
+          {!!advancedConflicts.length && <AlertBanner tone="warning" theme={theme} action={<ActionButton theme={theme} label="采用最新值" onPress={adoptLatestAdvancedConflicts} />}>{advancedConflicts.map(field => advancedGuardLabels[field]).join("、")}已在其他位置更新，当前保留你的未保存输入；点击「保存保护参数」将覆盖这些冲突字段，或采用最新值。其他字段的修改已合并。</AlertBanner>}
+        </View>}
       </View>
     </SettingsCard></SettingsSection>
 
@@ -589,7 +780,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             <Text style={[table.heading, { flex: 1.7 }]}>匹配条件</Text>
             <Text style={[table.heading, { flex: 1.05 }]}>执行步骤</Text>
             <Text style={[table.heading, { width: 88 }]}>状态</Text>
-            {isEditing && <Text style={[table.heading, { width: 124, textAlign: "right" }]}>操作</Text>}
+            {isEditing && <Text style={[table.heading, { width: 156, textAlign: "right" }]}>操作</Text>}
           </View>
           {visibleRules.map(({ rule, index }) => {
             const codes = rule.conditions ? "[" + conditionsExpression(rule.conditions) + "]" : rule.trigger.errorCodes.length ? rule.trigger.errorCodes.join(", ") : "任意错误码";
@@ -701,7 +892,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     <Modal title="其他事件规则" open={editingEvents !== null} onOpenChange={open => { if (!open) setEditingEvents(null); }}>
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         {editingEvents && <RuleEditorScroll theme={theme} compact={layout.compact} testID={editingEvents.hookRules.length ? undefined : "compact-modal-viewport"}>
-          <HookEditor templates={templates} compact={layout.compact} config={{ ...editingEvents, rules: rulesDraft }} theme={theme} change={patch => {
+          <HookEditor templates={templates} compact={layout.compact} reservedRuleIds={reservedRuleIds} config={{ ...editingEvents, rules: rulesDraft }} theme={theme} change={patch => {
             setEventError(""); setEditingEvents({ ...editingEvents, ...patch });
           }} />
           <View style={{ gap: 6 }}>

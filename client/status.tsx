@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ActionButton } from "./hook-settings";
+import { classifyExecutionRecord, matchesExecutionFilter, type ExecutionStateFilter } from "./status-classification";
 import { SkeletonLines, StatusPill, useDelayedFlag } from "./ui-primitives";
 import { eventNames } from "../shared/event-catalog";
 import type { Execution } from "../shared/hook-actions";
@@ -35,8 +36,9 @@ function formatUpdatedAt(timestamp: number): string {
 
 function HookExecutionStatusView({ data, theme }: { data: HookExecutionStatus; theme: PluginAgentPanelProps["theme"] }) {
   const colors = theme.colors;
-  const tone = data.state === "confirmed" || data.state === "settled"
-    ? { color: colors.statusSuccess, label: data.state === "settled" ? "已接收" : "已完成" }
+  const tone = data.state === "confirmed"
+    ? { color: colors.statusSuccess, label: "已完成" }
+    : data.state === "settled" ? { color: colors.accent, label: "已接收（未等待结束）" }
     : data.state === "failed" ? { color: colors.statusDanger, label: "失败" }
     : data.state === "uncertain" || data.state === "paused" ? { color: colors.statusWarning, label: data.state === "uncertain" ? "待核对" : "已暂停" }
     : data.state === "skipped" || data.state === "canceled" ? { color: colors.foregroundMuted, label: data.state === "skipped" ? "未执行" : "已取消" }
@@ -189,10 +191,24 @@ function permissionHistory(evidence: NonNullable<Execution["permission"]>) {
     .filter(Boolean).join("\n");
 }
 
+function executionBadgeTone(
+  row: Pick<Execution, "state" | "steps" | "permission" | "reason">,
+  colors: PluginAgentPanelProps["theme"]["colors"],
+) {
+  const classified = classifyExecutionRecord(row);
+  const color = classified.tone === "success" ? colors.statusSuccess
+    : classified.tone === "accent" ? colors.accent
+    : classified.tone === "warning" ? colors.statusWarning
+    : classified.tone === "danger" ? colors.statusDanger
+    : colors.foregroundMuted;
+  return { color, label: classified.label, muted: classified.tone === "muted" };
+}
+
 function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAgentPanelProps["theme"] }) {
   const load = useRpc(historyRpc);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [filter, setFilter] = useState<string>("全部");
+  const [stateFilter, setStateFilter] = useState<ExecutionStateFilter>("all");
   const historyQuery = useQuery<Execution[]>({
     queryKey: ["paseo-hook-actions", "hooks-history", agentId],
     queryFn: () => load({ agentId }),
@@ -209,29 +225,48 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
   }, [filter, rows]);
   const showSkeleton = useDelayedFlag(loading && !rows.length && !error, 300, 500, !!error);
   const holdingSkeleton = showSkeleton && !error;
-  const visible = rows.filter(r => activeFilter === "全部" || r.event === activeFilter);
+  const visible = rows.filter(r => (activeFilter === "全部" || r.event === activeFilter) && matchesExecutionFilter(r, stateFilter));
+  const stateFilters: Array<{ value: ExecutionStateFilter; label: string }> = [
+    { value: "all", label: "全部状态" },
+    { value: "confirmed", label: "已完成" },
+    { value: "settled", label: "已解除/已结束" },
+    { value: "failed", label: "失败" },
+    { value: "uncertain", label: "待核对/进行中" },
+    { value: "skipped", label: "已跳过/取消" },
+  ];
   return <SettingsSection title="最近执行"><SettingsCard><View style={{ padding: 12, gap: 8 }} aria-busy={loading || refreshing || holdingSkeleton || undefined}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
       {["全部", ...new Set(rows.map(r => r.event))].map(f => <ActionButton key={f} label={(activeFilter === f ? "✓ " : "") + (eventNames[f as Execution["event"]] ?? f)} theme={theme} onPress={() => setFilter(f)} />)}
       <ActionButton label={refreshing ? "刷新中…" : "刷新记录"} disabled={loading || refreshing} theme={theme} onPress={() => void historyQuery.refetch()} />
     </View>
+    {rows.length > 0 && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+      {stateFilters.map(item => <ActionButton key={item.value} label={(stateFilter === item.value ? "✓ " : "") + item.label} theme={theme} onPress={() => setStateFilter(item.value)} />)}
+    </View>}
     {!!error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{error}</Text>}
     {holdingSkeleton && <SkeletonLines theme={theme} rows={2} />}
     {!holdingSkeleton && loading && !rows.length && !error && <View style={{ minHeight: 38 }} />}
-    {visible.map(row => <View key={row.id} style={{ gap: 6 }}>
-      <ActionButton label={formatUpdatedAt(row.startedAt) + " · " + row.ruleId + " · " + (phaseLabels[row.reason as Phase] ?? row.reason)} theme={theme} onPress={() => setExpanded(id => id === row.id ? null : row.id)} />
-      {expanded === row.id && <Text selectable style={{ color: theme.colors.foreground, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, padding: 10, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}>{[row.event + " · " + row.source,
-        row.contract && `目录 v${row.contract.definitionVersion} · ${row.contract.hook}`,
-        row.contract && [row.contract.provider, row.contract.workspaceId, "Agent " + row.contract.agentId,
-          row.contract.eventId && "事件 " + row.contract.eventId].filter(Boolean).join(" · "),
-        row.contract?.conditions.length ? row.contract.conditions.map(group => group.map(x => x.field + " " + x.op + (x.threshold === undefined ? "" : " " + x.threshold)).join(" AND ")).join(" OR ") : null,
-        row.cursor && `时间线 ${row.cursor.epoch} · 基线 ${row.cursor.baselineSeq}`,
-        (row.prompt?.observedTurnId || row.cursor?.observedTurnId) && "已观察轮次 " + (row.prompt?.observedTurnId ?? row.cursor?.observedTurnId),
-        row.actionListId && row.actionListId + " · 修订 " + row.revision, row.permission && permissionHistory(row.permission),
-        ...row.steps.map((step, i) => [(i + 1) + ". " + step.type, step.stepId, step.completion, step.submission && submissionLabels[step.submission], step.state,
-          step.observation?.turnId && "轮次 " + step.observation.turnId, step.observation?.outcome, step.deliveryId].filter(Boolean).join(" · ")),
-        !row.steps.some(step => step.deliveryId === row.deliveryId) && row.deliveryId].filter(Boolean).join("\n")}</Text>}
-    </View>)}
-    {!loading && !error && !visible.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>暂无执行记录</Text>}
+    {visible.map(row => {
+      const tone = executionBadgeTone(row, theme.colors);
+      return <View key={row.id} style={{ gap: 6 }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          <StatusPill label={tone.label} color={tone.color} muted={tone.color === theme.colors.foregroundMuted} theme={theme} />
+          <View style={{ flex: 1, minWidth: 160 }}>
+            <ActionButton label={formatUpdatedAt(row.startedAt) + " · " + row.ruleId + " · " + (phaseLabels[row.reason as Phase] ?? row.reason)} theme={theme} onPress={() => setExpanded(id => id === row.id ? null : row.id)} />
+          </View>
+        </View>
+        {expanded === row.id && <Text selectable style={{ color: theme.colors.foreground, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, padding: 10, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}>{[row.event + " · " + row.source,
+          row.contract && `目录 v${row.contract.definitionVersion} · ${row.contract.hook}`,
+          row.contract && [row.contract.provider, row.contract.workspaceId, "Agent " + row.contract.agentId,
+            row.contract.eventId && "事件 " + row.contract.eventId].filter(Boolean).join(" · "),
+          row.contract?.conditions.length ? row.contract.conditions.map(group => group.map(x => x.field + " " + x.op + (x.threshold === undefined ? "" : " " + x.threshold)).join(" AND ")).join(" OR ") : null,
+          row.cursor && `时间线 ${row.cursor.epoch} · 基线 ${row.cursor.baselineSeq}`,
+          (row.prompt?.observedTurnId || row.cursor?.observedTurnId) && "已观察轮次 " + (row.prompt?.observedTurnId ?? row.cursor?.observedTurnId),
+          row.actionListId && row.actionListId + " · 修订 " + row.revision, row.permission && permissionHistory(row.permission),
+          ...row.steps.map((step, i) => [(i + 1) + ". " + step.type, step.stepId, step.completion, step.submission && submissionLabels[step.submission], step.state,
+            step.observation?.turnId && "轮次 " + step.observation.turnId, step.observation?.outcome, step.deliveryId].filter(Boolean).join(" · ")),
+          !row.steps.some(step => step.deliveryId === row.deliveryId) && row.deliveryId].filter(Boolean).join("\n")}</Text>}
+      </View>;
+    })}
+    {!loading && !error && !visible.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{rows.length ? "没有符合当前筛选条件的执行记录" : "暂无执行记录"}</Text>}
   </View></SettingsCard></SettingsSection>;
 }
