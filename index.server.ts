@@ -128,6 +128,7 @@ export default function contribute(server: PluginServerContext) {
     const ready = controller.connect(paseo, id => sessionWithEvents(paseo, id));
     return controller.cancel(agentId, sessionWithEvents(paseo, agentId), ready);
   });
+  hooks.startMaintenance();
   console.info("Turn limit recovery initialized", { home });
   return async () => { remove(); removeOpen(); subscriptions.forEach(remove => remove()); stopSettings(); stopLibrary(); await Promise.all([runtime.stop(), controller.dispose()]); };
 }

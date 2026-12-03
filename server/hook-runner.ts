@@ -3,8 +3,9 @@ import { completionFor, chainIssue, isModelAction } from "../shared/action-bindi
 import { runSuccessChain, type OwnedCompact } from "./success-chain";
 import { NOTIFY_QUOTA_EXCEEDED, performSessionUpdate } from "./feedback";
 import { randomUUID } from "node:crypto";
-import { readdir } from "node:fs/promises";
+import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { z } from "zod";
 import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { createBuiltinTools } from "./builtin-tools";
 import { stepIdentity, type RecoveryRule } from "../shared/rules";
@@ -26,20 +27,59 @@ type Perform = (action: HookAction, id: string, config: RecoverySettings, signal
       beforePermission: (attempt: PermissionResult) => Promise<void>) => Promise<string | { state: Execution["state"]; reason: string }>;
 
 type Receipt = { user: true; turn?: string; issuedAt?: number } | { execution: string } | { recovery: true };
+const dedupEntrySchema = z.strictObject({
+  ruleId: z.string().min(1).max(128),
+  event: z.string().min(1).max(64),
+  at: z.number().finite().nonnegative(),
+});
+const dedupLedgerSchema = z.record(z.string().min(1).max(256), dedupEntrySchema);
+type DedupLedger = z.infer<typeof dedupLedgerSchema>;
+const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+export class DedupLedgerError extends Error {
+  constructor(message = "去重账本不可读或已损坏，已停止依赖该账本的自动执行与历史清理；原文件已保留供排查。") {
+    super(message);
+    this.name = "DedupLedgerError";
+  }
+}
 const modelLane = (agent: string) => JSON.stringify(["success", agent]);
 export const requestLane = (agent: string, request: string) => JSON.stringify(["permission", agent, request]);
+const MAX_HISTORY_RECORDS_PER_AGENT = 100;
+const HISTORY_RETENTION_MS = 30 * 86400000;
+const MESSAGE_RECEIPT_RETENTION_MS = 7 * 86400000;
+const MAINTENANCE_INTERVAL_MS = 6 * 3600000;
+const MAINTENANCE_INITIAL_DELAY_MS = 60000;
+const MAINTENANCE_LOCK_RETRY_MS = 25;
+const MAINTENANCE_LOCK_TIMEOUT_MS = 5000;
+const AGENT_HASH_DIR = /^[a-f0-9]{64}$/;
 
 // A replacement runner can receive an event while its predecessor is finishing a journal write.
 const journalQueues = new Map<string, Promise<unknown>>();
+// Cross-instance in-process queue for maintenance locks, paired with Store file locks for cross-process exclusivity.
+const maintenanceQueues = new Map<string, Promise<unknown>>();
 export class HookRunner {
   private tasks = new Set<Promise<unknown>>();
+  private maintenanceTimer?: ReturnType<typeof setTimeout>;
   private abort = new AbortController();
+  private readRecordFile: (path: string) => Promise<unknown>;
+  private readDedupRawFile: (path: string) => Promise<string>;
+  private onMaintenanceLockRetry?: (agentHash: string) => void;
   private read<T>(promise: Promise<T>) { return bounded(promise, this.abort.signal); }
   private locks: Store;
+  private maintenanceLocks: Store;
   private builtinTool: ReturnType<typeof createBuiltinTools>;
   readonly prompts: PromptTracker;
-  constructor(private store: Store, private settings: () => Promise<RecoverySettings>, private busy: (agentId: string) => boolean, private compact?: OwnedCompact) {
+  constructor(
+    private store: Store,
+    private settings: () => Promise<RecoverySettings>,
+    private busy: (agentId: string) => boolean,
+    private compact?: OwnedCompact,
+    options?: { readRecordFile?: (path: string) => Promise<unknown>; readDedupRawFile?: (path: string) => Promise<string>; onMaintenanceLockRetry?: (agentHash: string) => void },
+  ) {
+    this.readRecordFile = options?.readRecordFile ?? readJson;
+    this.readDedupRawFile = options?.readDedupRawFile ?? (path => readFile(path, "utf8"));
+    this.onMaintenanceLockRetry = options?.onMaintenanceLockRetry;
     this.locks = new Store(join(store.directory, "hooks", "locks"));
+    this.maintenanceLocks = new Store(join(store.directory, "hooks", "maintenance-locks"));
     this.prompts = new PromptTracker(store.directory, settings, (agent, work) => this.serial(modelLane(agent), work), this.abort.signal);
     this.builtinTool = createBuiltinTools({
       store,
@@ -93,7 +133,268 @@ export class HookRunner {
     }
   }
   cancelAll() { this.prompts.cancelAllNext(); for (const agent of this.agentWork.keys()) this.cancelAgent(agent); }
-  async stop() { this.abort.abort(); this.prompts.stop(); this.cancelAll(); await Promise.allSettled(this.tasks); }
+  async stop() {
+    if (this.maintenanceTimer) { clearTimeout(this.maintenanceTimer); this.maintenanceTimer = undefined; }
+    this.abort.abort(); this.prompts.stop(); this.cancelAll(); await Promise.allSettled(this.tasks);
+  }
+  private dedupPath(agentDir: string) { return join(agentDir, "dedup.json"); }
+  private async readDedup(agentDir: string): Promise<DedupLedger> {
+    let text: string;
+    try {
+      text = await this.readDedupRawFile(this.dedupPath(agentDir));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return Object.create(null) as DedupLedger;
+      throw new DedupLedgerError();
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      throw new DedupLedgerError();
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new DedupLedgerError();
+    }
+    for (const key of Object.keys(raw as Record<string, unknown>)) {
+      if (RESERVED_KEYS.has(key)) throw new DedupLedgerError();
+    }
+    const parsed = dedupLedgerSchema.safeParse(raw);
+    if (!parsed.success) throw new DedupLedgerError();
+    return Object.assign(Object.create(null), parsed.data) as DedupLedger;
+  }
+  private async recordDedup(agentDir: string, entries: Array<{ id: string; ruleId: string; event: string; at: number }>) {
+    if (!entries.length) return;
+    const ledger = await this.readDedup(agentDir);
+    let changed = false;
+    for (const entry of entries) {
+      if (RESERVED_KEYS.has(entry.id)) continue;
+      if (!Object.hasOwn(ledger, entry.id)) {
+        ledger[entry.id] = { ruleId: entry.ruleId, event: entry.event, at: entry.at };
+        changed = true;
+      }
+    }
+    if (changed) await writeAtomic(this.dedupPath(agentDir), ledger);
+  }
+  private async executionRecord(agent: string, id: string): Promise<{ ruleId?: string } | null> {
+    const live = await readJson(this.path(agent, id));
+    if (live && typeof live === "object" && !Array.isArray(live)) return live as { ruleId?: string };
+    const ledger = await this.readDedup(this.dir(agent));
+    return Object.hasOwn(ledger, id) ? ledger[id] : null;
+  }
+  private async acquireMaintenanceLock(agentHash: string): Promise<() => Promise<void>> {
+    const deadline = Date.now() + MAINTENANCE_LOCK_TIMEOUT_MS;
+    while (true) {
+      if (this.abort.signal.aborted) throw new Error("历史维护已停止");
+      try {
+        return await this.maintenanceLocks.acquire(agentHash);
+      } catch (error) {
+        const busy = error instanceof Error && error.message === "另一个恢复任务持有会话锁";
+        if (!busy || Date.now() >= deadline) throw error;
+        this.onMaintenanceLockRetry?.(agentHash);
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            this.abort.signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, MAINTENANCE_LOCK_RETRY_MS);
+          const onAbort = () => {
+            clearTimeout(timer);
+            reject(new Error("历史维护已停止"));
+          };
+          this.abort.signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+    }
+  }
+  private waitForPredecessor(previous: Promise<unknown>): Promise<void> {
+    if (this.abort.signal.aborted) return Promise.reject(new Error("历史维护已停止"));
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        reject(new Error("历史维护已停止"));
+      };
+      this.abort.signal.addEventListener("abort", onAbort, { once: true });
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        this.abort.signal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      void previous.then(done, done);
+    });
+  }
+  private serializePrune<T>(agentHash: string, fn: () => Promise<T>): Promise<T> {
+    const key = join(this.maintenanceLocks.directory, hash(agentHash));
+    const previous = maintenanceQueues.get(key) ?? Promise.resolve();
+    let releaseTurn!: () => void;
+    const turnDone = new Promise<void>(resolve => { releaseTurn = resolve; });
+    // Keep subsequent runners (C) ordered behind both `previous` (A) and this turn (B).
+    // If B aborts while queued behind A, B resolves its own turnDone immediately so B.stop() completes,
+    // while `tail` stays pending until A finishes so C never overtakes A.
+    const tail = previous.catch(() => {}).then(() => turnDone);
+    maintenanceQueues.set(key, tail);
+    void tail.finally(() => {
+      if (maintenanceQueues.get(key) === tail) maintenanceQueues.delete(key);
+    }).catch(() => {});
+
+    const task = (async () => {
+      try {
+        await this.waitForPredecessor(previous);
+        if (this.abort.signal.aborted) throw new Error("历史维护已停止");
+        const release = await this.acquireMaintenanceLock(agentHash);
+        try {
+          if (this.abort.signal.aborted) throw new Error("历史维护已停止");
+          return await fn();
+        } finally {
+          await release();
+        }
+      } finally {
+        releaseTurn();
+      }
+    })();
+    this.tasks.add(task);
+    void task.finally(() => {
+      this.tasks.delete(task);
+    }).catch(() => {});
+    return task;
+  }
+  private async pruneAgentHash(agentHash: string, options: { maxRecords?: number; retentionMs?: number; receiptRetentionMs?: number; now?: number } = {}) {
+    return this.serializePrune(agentHash, async () => {
+      const now = options.now ?? Date.now();
+      const maxRecords = options.maxRecords ?? MAX_HISTORY_RECORDS_PER_AGENT;
+      const cutoff = now - (options.retentionMs ?? HISTORY_RETENTION_MS);
+      const receiptCutoff = now - (options.receiptRetentionMs ?? MESSAGE_RECEIPT_RETENTION_MS);
+      const agentDir = join(this.store.directory, "hooks", agentHash);
+      const runsDir = join(agentDir, "runs");
+      const messagesDir = join(agentDir, "messages");
+      const historyDir = join(this.store.directory, "history", agentHash);
+
+      // Validate dedup ledger BEFORE any deletion (messages, runs, or history) so a corrupted ledger leaves all files untouched.
+      await this.readDedup(agentDir);
+
+      const modelRaw = await readJson(join(agentDir, "model.json")).catch(() => null);
+      const pendingModelId = modelRaw && typeof modelRaw === "object" && typeof (modelRaw as { pending?: unknown }).pending === "string"
+        ? (modelRaw as { pending: string }).pending : null;
+
+      // Step 1: Collect live/protected execution IDs from runs/ so message pruning never drops receipts for active runs.
+      const activeExecutionIds = new Set<string>(pendingModelId ? [pendingModelId] : []);
+      const inspectRuns = async (directory: string) => {
+        let files: string[];
+        try { files = await readdir(directory); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return [] as { path: string; record: Execution }[]; throw e; }
+        const parsed: { path: string; record: Execution }[] = [];
+        for (const file of files) {
+          if (!file.endsWith(".json")) continue;
+          const path = join(directory, file);
+          const raw = await readJson(path).catch(() => null);
+          if (!raw) continue;
+          const checked = executionSchema.safeParse(raw);
+          if (!checked.success) continue;
+          parsed.push({ path, record: checked.data });
+        }
+        return parsed;
+      };
+      const runEntries = await inspectRuns(runsDir);
+      for (const { record } of runEntries) {
+        if (record.state === "pending" || record.state === "uncertain") activeExecutionIds.add(record.id);
+      }
+
+      // Step 2: Prune expired message receipts (skipping receipts for active/pending executions) and collect still-live execution references.
+      const referencedExecutionIds = new Set<string>();
+      let removedMessages = 0;
+      const msgFiles = await readdir(messagesDir).catch((e: NodeJS.ErrnoException) => { if (e.code === "ENOENT") return [] as string[]; throw e; });
+      for (const file of msgFiles) {
+        if (!file.endsWith(".json")) continue;
+        const path = join(messagesDir, file);
+        const [info, receipt] = await Promise.all([stat(path).catch(() => null), readJson(path).catch(() => null)]);
+        const execRef = receipt && typeof receipt === "object" && typeof (receipt as { execution?: unknown }).execution === "string"
+          ? (receipt as { execution: string }).execution : null;
+        const expired = !!info && info.mtimeMs < receiptCutoff;
+        if (expired && (!execRef || !activeExecutionIds.has(execRef))) {
+          await rm(path, { force: true }).catch(() => {});
+          removedMessages++;
+        } else if (execRef) {
+          referencedExecutionIds.add(execRef);
+        }
+      }
+
+      // Step 3: Prune runs/ (protecting pending, uncertain, model.pending, and any record referenced by a live receipt).
+      // Combination semantics: unprotected terminal records are retained ONLY when BOTH index < maxRecords AND updatedAt >= cutoff.
+      // Before removing a runs/ file, persist its compact idempotency entry in dedup.json so replayed events never re-execute.
+      const unprotectedRuns = runEntries.filter(({ record }) =>
+        record.state !== "pending" && record.state !== "uncertain" &&
+        record.id !== pendingModelId && !referencedExecutionIds.has(record.id));
+      unprotectedRuns.sort((a, b) => b.record.startedAt - a.record.startedAt || b.record.updatedAt - a.record.updatedAt);
+      const toPruneRuns = unprotectedRuns.filter((entry, index) => index >= maxRecords || entry.record.updatedAt < cutoff);
+      if (toPruneRuns.length) {
+        await this.recordDedup(agentDir, toPruneRuns.map(({ record }) => ({
+          id: record.id, ruleId: record.ruleId, event: record.event, at: record.updatedAt,
+        })));
+        for (const entry of toPruneRuns) {
+          await rm(entry.path, { force: true }).catch(() => {});
+        }
+      }
+
+      // Step 4: Prune recovery display history/ (recovery idempotency lives in Journal.processed, not history/).
+      const historyEntries = await inspectRuns(historyDir);
+      const unprotectedHistory = historyEntries.filter(({ record }) => record.state !== "pending" && record.state !== "uncertain");
+      unprotectedHistory.sort((a, b) => b.record.startedAt - a.record.startedAt || b.record.updatedAt - a.record.updatedAt);
+      const toPruneHistory = unprotectedHistory.filter((entry, index) => index >= maxRecords || entry.record.updatedAt < cutoff);
+      for (const entry of toPruneHistory) {
+        await rm(entry.path, { force: true }).catch(() => {});
+      }
+
+      return { runs: toPruneRuns.length, history: toPruneHistory.length, messages: removedMessages };
+    });
+  }
+  async pruneHistory(agent: string, options: { maxRecords?: number; retentionMs?: number; receiptRetentionMs?: number; now?: number } = {}) {
+    return this.pruneAgentHash(hash(agent), options);
+  }
+  async pruneAllAgents(options: { maxRecords?: number; retentionMs?: number; receiptRetentionMs?: number; now?: number } = {}) {
+    const roots = [join(this.store.directory, "hooks"), join(this.store.directory, "history")];
+    const agentHashes = new Set<string>();
+    for (const root of roots) {
+      const names = await readdir(root).catch((e: NodeJS.ErrnoException) => { if (e.code === "ENOENT") return [] as string[]; throw e; });
+      for (const name of names) {
+        if (AGENT_HASH_DIR.test(name)) agentHashes.add(name);
+      }
+    }
+    const totals = { agents: 0, runs: 0, history: 0, messages: 0 };
+    for (const agentHash of agentHashes) {
+      if (this.abort.signal.aborted) break;
+      try {
+        const result = await this.pruneAgentHash(agentHash, options);
+        totals.agents++;
+        totals.runs += result.runs;
+        totals.history += result.history;
+        totals.messages += result.messages;
+      } catch {
+        console.error("Hook history maintenance failed", { directory: agentHash });
+      }
+    }
+    return totals;
+  }
+  startMaintenance(intervalMs = MAINTENANCE_INTERVAL_MS, initialDelayMs = MAINTENANCE_INITIAL_DELAY_MS) {
+    if (this.maintenanceTimer || this.abort.signal.aborted) return;
+    const schedule = (delay: number) => {
+      if (this.abort.signal.aborted) return;
+      const timer = setTimeout(() => {
+        this.maintenanceTimer = undefined;
+        if (this.abort.signal.aborted) return;
+        const sweep = this.pruneAllAgents().catch(() => {
+          console.error("Hook periodic maintenance sweep failed");
+        }).finally(() => {
+          if (!this.abort.signal.aborted) schedule(intervalMs);
+        });
+        this.tasks.add(sweep);
+        void sweep.finally(() => this.tasks.delete(sweep));
+      }, Math.max(1, delay));
+      timer.unref();
+      this.maintenanceTimer = timer;
+    };
+    schedule(initialDelayMs);
+  }
   private async records(directory: string) {
     let files: string[];
     try { files = await readdir(directory); }
@@ -101,9 +402,18 @@ export class HookRunner {
     const recent: Execution[] = [];
     const records = files.filter(file => file.endsWith(".json"));
     for (let offset = 0; offset < records.length; offset += 20) {
-      const batch = await Promise.all(records.slice(offset, offset + 20).map(async file =>
-        executionSchema.parse(await readJson(join(directory, file)))));
-      recent.push(...batch);
+      const batch = await Promise.all(records.slice(offset, offset + 20).map(async file => {
+        try {
+          const raw = await this.readRecordFile(join(directory, file));
+          if (!raw) return null;
+          const parsed = executionSchema.safeParse(raw);
+          return parsed.success ? parsed.data : null;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+          return null;
+        }
+      }));
+      for (const item of batch) if (item) recent.push(item);
       recent.sort((a, b) => b.startedAt - a.startedAt || b.updatedAt - a.updatedAt);
       recent.splice(20);
     }
@@ -152,17 +462,21 @@ export class HookRunner {
       if (pending?.prompt?.observedTurnId && pending.prompt.observedTurnId === event.turnId) return true;
       if (origin && "recovery" in origin.receipt) return true;
       if (origin && "execution" in origin.receipt && terminal) {
-        const record = executionSchema.parse(await readJson(this.path(agent, origin.receipt.execution)));
-        if ((record.state === "pending" || record.state === "uncertain" || record.state === "settled") &&
-            record.deliveryId && messageIds(origin.input).includes(record.deliveryId)) {
-          await this.prompts.finish(session, agent, model, record, terminal);
+        const raw = await readJson(this.path(agent, origin.receipt.execution));
+        const parsed = raw ? executionSchema.safeParse(raw) : null;
+        if (parsed?.success) {
+          const record = parsed.data;
+          if ((record.state === "pending" || record.state === "uncertain" || record.state === "settled") &&
+              record.deliveryId && messageIds(origin.input).includes(record.deliveryId)) {
+            await this.prompts.finish(session, agent, model, record, terminal);
+          }
         }
         return true;
       }
       if (!config || !rule || event.outcome.kind !== "completed") return false;
       const id = hash(JSON.stringify(["completed", agent, event.turnId ?? ["unidentified", page?.epoch, page?.window.maxSeq]]));
       const path = this.path(agent, id);
-      if (await readJson(path)) return false;
+      if (await this.executionRecord(agent, id)) return false;
       const list = boundList(rule, config.actionLists);
       const actions = hookActions(rule, config.actionLists);
       const record: Execution = { schemaVersion: 3, contract: snapshotContract("completed", agent, event.turnId, rule, actions, event.agent),
@@ -237,12 +551,12 @@ export class HookRunner {
       // Honor that receipt when upgrading to per-rule escalation identities.
       const previousIdentity = event === "slowTurn" ? details["turn.id"] : event === "slowRequest" ? details["request.id"] : undefined;
       if (ruleId && typeof previousIdentity === "string") {
-        const previous = await readJson(this.path(agent.id, hash(JSON.stringify([agent.id, event, previousIdentity]))));
-        if (previous && typeof previous === "object" && "ruleId" in previous && previous.ruleId === rule.id) return;
+        const previous = await this.executionRecord(agent.id, hash(JSON.stringify([agent.id, event, previousIdentity])));
+        if (previous && previous.ruleId === rule.id) return;
       }
       const id = hash(JSON.stringify([agent.id, event, identity]));
       const path = this.path(agent.id, id);
-      if (await readJson(path)) return;
+      if (await this.executionRecord(agent.id, id)) return;
       const list = boundList(rule, config.actionLists);
       const actions = hookActions(rule, config.actionLists);
       const record: Execution = { schemaVersion: 3, contract: snapshotContract(event, agent.id, identity, rule, actions, agent), id, event, ruleId: rule.id, source: "event", actionListId: list?.id, revision: list?.revision,
@@ -332,7 +646,7 @@ export class HookRunner {
     });
   }
 
-  async hasFailureFeedback(agent: string, incident: string) { return !!await readJson(this.path(agent, incident)); }
+  async hasFailureFeedback(agent: string, incident: string) { return !!(await this.executionRecord(agent, incident)); }
 
   async failed(agent: string, id: string, turnId: string | null, rule: RecoveryRule, config: RecoverySettings, facts: Facts,
     winner: (settings: RecoverySettings) => RecoveryRule | undefined, append: (id: string, text: string) => Promise<void>, signal: AbortSignal, session?: Session) {
