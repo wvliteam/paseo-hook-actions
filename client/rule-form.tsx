@@ -1,3 +1,4 @@
+import { useI18n } from "./i18n";
 import { useWorkspace, useWorkspaces, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useState, type ReactNode } from "react";
@@ -9,17 +10,19 @@ type Theme = PluginSurfaceProps["theme"];
 
 type ScopeProps = { ids?: string[]; theme: Theme; change(ids?: string[]): void };
 function WorkspaceName({ id }: { id: string }) {
+  const { tx, locale, builtin } = useI18n();
   const name = useWorkspace(id, workspace => workspace.title || workspace.name);
-  return <>{name || id}{name === null ? "（绑定已失效）" : ""}</>;
+  return <>{name || id}{name === null ? tx("（绑定已失效）") : ""}</>;
 }
 function WorkspaceScope({ ids, theme, change }: ScopeProps) {
+  const { tx, locale, builtin } = useI18n();
   const [open, setOpen] = useState(false);
   const closeMenu = useCloseRuleMenu();
   const workspaces = useWorkspaces();
   const options = [...new Set([...workspaces.map(w => w.id), ...ids ?? []])];
   const colors = theme.colors;
-  const summary = ids === undefined ? "所有工作区" : !ids.length ? "请选择工作区" :
-    ids.length === 1 ? <WorkspaceName id={ids[0]} /> : `已选 ${ids.length} 个工作区`;
+  const summary = ids === undefined ? tx("所有工作区") : !ids.length ? tx("请选择工作区") :
+    ids.length === 1 ? <WorkspaceName id={ids[0]} /> : tx("已选 {{p0}} 个工作区", { p0: ids.length });
   const row = (checked: boolean, name: ReactNode, onPress: () => void, key?: string) =>
     <Pressable key={key} accessibilityRole="checkbox" accessibilityState={{ checked }} aria-checked={checked} onPress={onPress}
       style={state => {
@@ -40,7 +43,7 @@ function WorkspaceScope({ ids, theme, change }: ScopeProps) {
       <Text style={{ flex: 1, color: colors.foreground, fontSize: 13 }}>{name}</Text>
     </Pressable>;
   return <View style={{ gap: 6 }}>
-    <Pressable accessibilityRole="button" accessibilityLabel="工作区范围" accessibilityState={{ expanded: open }} aria-expanded={open}
+    <Pressable accessibilityRole="button" accessibilityLabel={tx("工作区范围")} accessibilityState={{ expanded: open }} aria-expanded={open}
       onPress={() => { closeMenu(); setOpen(!open); }}
       style={state => {
         const hovered = isHovered(state);
@@ -58,13 +61,13 @@ function WorkspaceScope({ ids, theme, change }: ScopeProps) {
         };
       }}>
       <View style={{ flex: 1, gap: 2 }}>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>工作区范围</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>{tx("工作区范围")}</Text>
         <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13 }}>{summary}</Text>
       </View>
       <Icon name={open ? "ChevronUp" : "ChevronDown"} size={14} color={colors.foregroundMuted} />
     </Pressable>
     {open && <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled" style={{ maxHeight: 220, borderWidth: 1, borderColor: colors.border, borderRadius: 8, backgroundColor: colors.surface0 }}>
-      {row(ids === undefined, "所有工作区", () => change(undefined))}
+      {row(ids === undefined, tx("所有工作区"), () => change(undefined))}
       {options.map(id => row(ids?.includes(id) ?? false, <WorkspaceName id={id} />,
         () => change(ids?.includes(id) ? ids.filter(other => other !== id) : [...ids ?? [], id]), id))}
     </ScrollView>}
@@ -88,6 +91,27 @@ export function RuleButton(props: { label: string; onPress(): void; theme: Theme
   return <UiButton {...props} minHeight={38} />;
 }
 
+export function RuleStringListInput({ label, values, onChange, theme, disabled = false }: {
+  label: string; values: string[]; onChange(values: string[]): void; theme: Theme; disabled?: boolean;
+}) {
+  const { tx, locale, builtin } = useI18n();
+  const rows = values.length ? values : [""];
+  return <View style={{ gap: 6 }}>
+    {rows.map((value, index) => <View key={index} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <RuleInput label={`${label} ${index + 1}`} value={value} theme={theme} disabled={disabled} invalid={!value.trim()}
+          onChange={next => onChange(rows.map((old, row) => row === index ? next : old))} />
+      </View>
+      <RuleButton label={tx("移除值 {{p0}}", { p0: index + 1 })} disabled={disabled || rows.length === 1} theme={theme}
+        onPress={() => onChange(rows.filter((_, row) => row !== index))} />
+    </View>)}
+    <View style={{ flexDirection: "row" }}>
+      <RuleButton label={tx("添加候选值")} disabled={disabled || rows.length >= 64} theme={theme} onPress={() => onChange([...rows, ""])} />
+    </View>
+    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("每项填写一个完整文本值；任意一项相等即可匹配，区分大小写。")}</Text>
+  </View>;
+}
+
 export function RuleCard({ theme, children }: { theme: Theme; children: ReactNode }) {
   return <View style={{ padding: 14, gap: 12, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, backgroundColor: theme.colors.surface1 }}>{children}</View>;
 }
@@ -100,6 +124,7 @@ export function ConditionGroups<T>({ groups, theme, compact, disabled = false, a
   onAddGroup(): void; onAddCondition(group: number): void; onDelete(group: number, index: number): void;
   controls(condition: T, group: number, index: number): ConditionControls;
 }) {
+  const { tx, locale, builtin } = useI18n();
   const colors = theme.colors;
   const closeMenu = useCloseRuleMenu();
   return <>
@@ -107,7 +132,7 @@ export function ConditionGroups<T>({ groups, theme, compact, disabled = false, a
       {groupIndex > 0 && <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         <View style={{ flex: 1, height: 1, backgroundColor: colors.border }} />
         <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, borderWidth: 1, borderColor: withAlpha(colors.accent, 0.3), backgroundColor: withAlpha(colors.accent, 0.08) }}>
-          <Text style={{ color: colors.accent, fontWeight: "600", fontSize: 11 }}>或者</Text>
+          <Text style={{ color: colors.accent, fontWeight: "600", fontSize: 11 }}>{tx("或者")}</Text>
         </View>
         <View style={{ flex: 1, height: 1, backgroundColor: colors.border }} />
       </View>}
@@ -115,7 +140,7 @@ export function ConditionGroups<T>({ groups, theme, compact, disabled = false, a
         {group.map((condition, conditionIndex) => {
           const { field, operator, target, validationMessage } = controls(condition, groupIndex, conditionIndex);
           const deleteDisabled = disabled || (!allowEmpty && groups.length === 1 && group.length === 1);
-          const deleteButton = <Pressable accessibilityRole="button" accessibilityLabel="删除条件" accessibilityState={{ disabled: deleteDisabled }} disabled={deleteDisabled}
+          const deleteButton = <Pressable accessibilityRole="button" accessibilityLabel={tx("删除条件")} accessibilityState={{ disabled: deleteDisabled }} disabled={deleteDisabled}
             onPress={() => {
               closeMenu();
               onDelete(groupIndex, conditionIndex);
@@ -140,7 +165,7 @@ export function ConditionGroups<T>({ groups, theme, compact, disabled = false, a
           </Pressable>;
           return <View key={conditionIndex} style={{ width: "100%", minWidth: 0, gap: 6 }}>
             {conditionIndex > 0 && <View style={{ alignSelf: "flex-start", paddingHorizontal: 7, paddingVertical: 2, borderRadius: 5, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 10.5, fontWeight: "600" }}>并且</Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 10.5, fontWeight: "600" }}>{tx("并且")}</Text>
             </View>}
             {compact ? <View style={{ gap: 8 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -159,29 +184,30 @@ export function ConditionGroups<T>({ groups, theme, compact, disabled = false, a
           </View>;
         })}
         <View style={{ flexDirection: "row" }}>
-          <RuleButton theme={theme} label="添加条件" onPress={() => onAddCondition(groupIndex)} disabled={disabled || group.length >= 16} />
+          <RuleButton theme={theme} label={tx("添加条件")} onPress={() => onAddCondition(groupIndex)} disabled={disabled || group.length >= 16} />
         </View>
       </RuleCard>
     </View>)}
     <View style={{ flexDirection: "row" }}>
-      <RuleButton theme={theme} label={groups.length ? "添加另一组" : "添加匹配条件"} onPress={onAddGroup} disabled={disabled || groups.length >= maxGroups} />
+      <RuleButton theme={theme} label={groups.length ? tx("添加另一组") : tx("添加匹配条件")} onPress={onAddGroup} disabled={disabled || groups.length >= maxGroups} />
     </View>
   </>;
 }
 
-export function RuleForm({ id, enabled, workspaceIds, theme, disabled = false, onId, onEnabled, onScope,
+export function RuleForm({ id, idError, enabled, workspaceIds, theme, disabled = false, onId, onEnabled, onScope,
   providerScope, conditions, actionTitle, actions, expression, scopeRequired = false }: {
-  id: string; enabled: boolean; workspaceIds?: string[]; theme: Theme; disabled?: boolean;
+  id: string; idError?: string; enabled: boolean; workspaceIds?: string[]; theme: Theme; disabled?: boolean;
   onId(id: string): void; onEnabled(enabled: boolean): void; onScope(ids?: string[]): void;
   providerScope?: ReactNode; conditions: ReactNode; actionTitle: string; actions: ReactNode; expression: string;
   scopeRequired?: boolean;
 }) {
+  const { tx, locale, builtin } = useI18n();
   const colors = theme.colors;
   const [showExpression, setShowExpression] = useState(false);
   const closeMenu = useCloseRuleMenu();
   const heading = (label: string) => <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{label}</Text>;
   return <View style={{ gap: 16 }}>
-    <Pressable accessibilityRole="checkbox" accessibilityLabel="启用规则" accessibilityState={{ checked: enabled, disabled }} aria-checked={enabled} disabled={disabled}
+    <Pressable accessibilityRole="checkbox" accessibilityLabel={tx("启用规则")} accessibilityState={{ checked: enabled, disabled }} aria-checked={enabled} disabled={disabled}
       onPress={() => { closeMenu(); onEnabled(!enabled); }}
       style={state => {
         const hovered = isHovered(state);
@@ -203,29 +229,30 @@ export function RuleForm({ id, enabled, workspaceIds, theme, disabled = false, o
         {enabled && <Icon name="Check" size={13} color={colors.accentForeground} />}
       </View>
       <View style={{ flex: 1, gap: 2 }}>
-        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>启用规则</Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>确认并点击“保存规则”后生效</Text>
+        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{tx("启用规则")}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{tx("确认并点击“保存规则”后生效")}</Text>
       </View>
     </Pressable>
 
     <View style={{ minWidth: 0, gap: 6 }}>
-      <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>规则标识</Text>
-      <RuleInput label="规则标识" value={id} onChange={onId} placeholder="例如 codex-turn-limit" disabled={disabled} theme={theme} />
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>以字母或数字开头，支持字母、数字及 . _ -</Text>
+      <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{tx("规则标识")}</Text>
+      <RuleInput label={tx("规则标识")} value={id} onChange={onId} placeholder={tx("例如 codex-turn-limit")} invalid={Boolean(idError)} disabled={disabled} theme={theme} />
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{tx("以字母或数字开头，支持字母、数字及 . _ -")}</Text>
+      {!!idError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12 }}>{builtin(idError || "")}</Text>}
     </View>
     {providerScope}
     <View style={{ gap: 10 }}>
-      {heading("匹配条件")}
+      {heading(tx("匹配条件"))}
       {conditions}
     </View>
     <WorkspaceScope theme={theme} ids={workspaceIds} change={onScope} />
-    {scopeRequired && <Text accessibilityRole={!workspaceIds?.length ? "alert" : undefined} style={{ color: !workspaceIds?.length ? colors.statusDanger : colors.foregroundMuted, fontSize: 12 }}>此规则必须指定至少一个工作区。</Text>}
+    {scopeRequired && <Text accessibilityRole={!workspaceIds?.length ? "alert" : undefined} style={{ color: !workspaceIds?.length ? colors.statusDanger : colors.foregroundMuted, fontSize: 12 }}>{tx("此规则必须指定至少一个工作区。")}</Text>}
     <View style={{ gap: 10 }}>
       {heading(actionTitle)}
       {actions}
     </View>
     <View style={{ gap: 6 }}>
-      <RuleButton label={showExpression ? "收起规则表达式" : "高级：规则表达式"} theme={theme} onPress={() => setShowExpression(value => !value)} />
+      <RuleButton label={showExpression ? tx("收起规则表达式") : tx("高级：规则表达式")} theme={theme} onPress={() => setShowExpression(value => !value)} />
       {showExpression && <Text selectable style={{ color: colors.foreground, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, padding: 12, borderRadius: 9, fontFamily: "monospace", fontSize: 12, lineHeight: 20 }}>{expression}</Text>}
     </View>
   </View>;
@@ -234,6 +261,7 @@ export function RuleForm({ id, enabled, workspaceIds, theme, disabled = false, o
 export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme, tone = "accent" }: {
   label: string; error: string; disabled: boolean; onCancel(): void; onConfirm(): void; theme: PluginSurfaceProps["theme"]; tone?: "accent" | "danger";
 }) {
+  const { tx } = useI18n();
   const colors = theme.colors;
   return <>
     {!!error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{error}</Text>}
@@ -251,7 +279,7 @@ export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme,
             backgroundColor: state.pressed ? colors.surface2 : hovered ? colors.surface1 : colors.surface0,
           };
         }}>
-        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>取消</Text>
+        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>{tx("取消")}</Text>
       </Pressable>
       <Pressable accessibilityRole="button" disabled={disabled} onPress={onConfirm}
         style={state => {

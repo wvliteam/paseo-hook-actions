@@ -15,7 +15,7 @@ export interface Session {
   setMetadata?: PaseoAgentHandle["setMetadata"];
   appendNote(id: string, text: string): Promise<void>;
   publishHookExecution?(status: import("../shared/contracts").HookExecutionStatus): Promise<void>;
-  publish(status: import("./store").Journal): Promise<void>;
+  publish(status: import("../shared/contracts").RecoveryStatus & Partial<Pick<import("./store").Journal, "resumeSentAt" | "steps">>): Promise<void>;
 }
 
 export class DeliveryUncertain extends Error {}

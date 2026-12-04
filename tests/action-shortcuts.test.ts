@@ -89,7 +89,7 @@ test("incomplete, unrelated form drafts pass through resolution intact", () => {
 
 test("a future entry reserves its explicit or legacy identity without hiding independent actions", () => {
   for (const id of ["explicit", "legacy:future"]) {
-    const hidden = { ...(id === "explicit" && { id }), name: "future", definitionVersion: 2, futureAction: {} };
+    const hidden = { ...(id === "explicit" && { id }), name: "future", definitionVersion: 3, futureAction: {} };
     const conflict = { ...preset, id, name: "other" };
     const wire = templateCatalog.schema.parse({ templates: [conflict, hidden, preset] });
     const view = viewTemplates(wire);

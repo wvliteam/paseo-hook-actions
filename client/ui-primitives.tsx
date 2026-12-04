@@ -1,3 +1,4 @@
+import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";
 import { Platform, Pressable, Text, View, type ViewStyle } from "react-native";
@@ -428,10 +429,11 @@ export function SkeletonLines({
   theme: Theme;
   rows?: number;
 }) {
+  const { tx, locale } = useI18n();
   const widths = ["78%", "92%", "64%", "85%"] as const;
   return (
     <View
-      accessibilityLabel="正在加载"
+      accessibilityLabel={tx("正在加载")}
       accessibilityState={{ busy: true }}
       aria-busy={true}
       testID="skeleton-lines"

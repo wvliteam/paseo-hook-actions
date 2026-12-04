@@ -1,3 +1,4 @@
+import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -134,6 +135,7 @@ type HandleProps = {
 };
 
 export function RuleOrderHandle(props: HandleProps) {
+  const { tx, locale } = useI18n();
   const latest = useRef(props);
   latest.current = props;
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -189,10 +191,10 @@ export function RuleOrderHandle(props: HandleProps) {
   // Only the handle owns the touch gesture; scrolling elsewhere stays host-owned.
   const webStyle = Platform.OS === "web" ? ({ touchAction: "none", userSelect: "none", cursor: props.disabled ? "default" : props.active ? "grabbing" : "grab" } as unknown as ViewStyle) : undefined;
   return <View {...responder.panHandlers} style={webStyle}>
-    <Pressable accessibilityRole="button" accessibilityLabel={"调整规则顺序 " + props.id}
-      accessibilityHint="长按并上下拖动排序；轻点选择匹配优先级" accessibilityState={{ disabled: props.disabled, selected: props.active }}
+    <Pressable accessibilityRole="button" accessibilityLabel={tx("调整规则顺序 ") + props.id}
+      accessibilityHint={tx("长按并上下拖动排序；轻点选择匹配优先级")} accessibilityState={{ disabled: props.disabled, selected: props.active }}
       accessibilityValue={{ text: `匹配优先级 ${props.index + 1}，共 ${props.total} 条规则` }}
-      aria-selected={props.active} aria-disabled={props.disabled} aria-valuetext={`匹配优先级 ${props.index + 1}，共 ${props.total} 条规则`}
+      aria-selected={props.active} aria-disabled={props.disabled} aria-valuetext={tx("匹配优先级 {{p0}}，共 {{p1}} 条规则", { p0: props.index + 1, p1: props.total })}
       disabled={props.disabled} onPress={event => {
         const detail = (event.nativeEvent as typeof event.nativeEvent & { detail?: number }).detail;
         if (!latest.current.disabled && (!suppressClick.current || detail === 0)) latest.current.onChoosePosition();

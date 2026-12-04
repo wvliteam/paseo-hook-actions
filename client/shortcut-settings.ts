@@ -43,7 +43,12 @@ function affectedItems(config: RecoverySettings, issue: ShortcutIssue) {
   return { rule, list };
 }
 
-export function validateRuleSettings(config: RecoverySettings, entries: ActionTemplate[], saved: RecoverySettings) {
+export function validateRuleSettings(
+  config: RecoverySettings,
+  entries: ActionTemplate[],
+  saved: RecoverySettings,
+  reservedRuleIds: readonly string[] = [],
+) {
   const result = resolveShortcutSettings(config, entries);
   if (result.issues.length) {
     const existing = resolveShortcutSettings(saved, entries).issues;
@@ -58,5 +63,16 @@ export function validateRuleSettings(config: RecoverySettings, entries: ActionTe
   }
   const checked = settingsSchema.safeParse(editableValues(config, result));
   if (!checked.success) return { error: checked.error.issues.map(issue => issue.path.join(".") + " · " + issue.message).join("\n") };
+  if (reservedRuleIds.length) {
+    const reserved = new Set(reservedRuleIds);
+    const conflicting = [...checked.data.rules, ...checked.data.hookRules].filter(rule => reserved.has(rule.id));
+    if (conflicting.length) {
+      return {
+        error: conflicting
+          .map(rule => `${rule.id} · 该规则标识已被高版本保留规则占用，请换用其他标识。`)
+          .join("\n"),
+      };
+    }
+  }
   return { values: checked.data };
 }

@@ -11,13 +11,18 @@
 | 插件设置 | 启用自动规则、压缩等待时长（30–600 秒）、折叠的高级执行保护 | 各表单独立保存；未保存输入不会因保存其他表单而被覆盖 |
 | 失败规则 | 新增、编辑、复制、启停、删除、排序失败恢复与反馈规则 | 确认弹窗后还需保存规则草稿 |
 | 动作管理 | 命名动作、选择内置类型、配置完整参数、编辑或删除 | 保存动作；引用规则使用最新参数 |
+| 共享动作链 | 创建、编辑、删除有序步骤；失败规则与事件规则可绑定同一链 | 应用动作链到草稿后保存规则；修改增加修订号 |
 | 管理通知目标和 MCP 服务 | 登记目标标识、种类及连接参数；Webhook 可发送草稿测试通知 | 保存后供动作引用；测试会直接发送当前草稿，不保存目标 |
-| 其他事件规则 | 编辑、复制、搜索与筛选其余 16 个 Hook 时机的事件规则及成功后提示次数上限 | 应用到草稿后保存 |
+| 其他事件规则 | 编辑、复制、搜索与筛选其余 16 个 Hook 时机的事件规则；只读展示成功后提示次数上限 | 应用到草稿后保存 |
 | 预览匹配 | 模拟事件字段，快速选择工作区，展开更多字段，预览匹配及参数解析 | 仅预览，不发送动作 |
 
 规则步骤可选已保存的快捷动作、适用的系统预设或自定义内联动作。系统预设包括压缩上下文、继续任务、事件备注、启动说明、会话信息工具和拒绝权限请求。内联步骤可用「编辑参数」就地修改；已保存动作可通过「转为内联编辑」复制当前参数，独立修改而不影响动作库及其他引用。菜单按 Hook、参数引用字段、目标有效性和步骤位置筛选动作。
 
 快捷动作名称去除首尾空白后为 1–128 字符，不能重名。规则通过稳定标识引用动作，改名不破坏引用，修改参数影响所有引用规则；仍被规则或共享链引用时不能直接删除。命名动作不能嵌套引用另一个命名动作。
+
+共享动作链最多 40 条，每条最多 8 步。新建后标识固定，编辑步骤增加 revision；绑定规则保存 actionListId 而不复制内联步骤。选择独立步骤来源会复制链的当前步骤并保留命名动作引用。仍被规则引用（含停用规则、待撤销删除项）的链不能删除；被高版本保留规则引用的链只读。链管理与规则编辑共用最终「保存规则」边界。界面跟随宿主简体中文/英文，切换语言保留草稿及用户名称、标识与正文。
+
+会话引擎的用户值、规则表达式、历史原因/步骤状态及来源不明的远端错误保持原文；只有固定标签和明确由插件产生的文案参与翻译。即使 provider 或错误内容等于“取消”“全部”等标签，也不会据此替换其显示。
 
 两类规则复制后均生成唯一 ID 并默认停用，ID 同时避开两类规则及保留的高版本条目。其他事件规则可按标识搜索、按时机与启停状态筛选，当前正在编辑的规则不会被筛选隐藏。筛选期间禁用拖动，仍可轻点或用键盘激活排序手柄，在包含隐藏项的完整列表中选择优先级。弹窗「应用到草稿」后仍需「保存规则」才会生效。
 
@@ -33,7 +38,7 @@
 | 压缩稳定核对窗口（毫秒） | settleWindowMs | 500–5000 毫秒，默认 1000 |
 | 成功后提示上限（次/小时） | maxHookTurnsPerHour | 每条规则、每个会话 1–20 次，默认 3 |
 
-「保存高级执行保护设置」只保存这组参数；压缩等待时长与规则编辑使用各自草稿。高级参数按字段合并外部修改，未改字段自动更新，外部值追平本地输入时清除未保存状态。双方修改同字段且值不同时保留本地草稿并提示冲突；「采用最新值」只替换冲突字段，保存本地值也保留其他字段的外部更新。「成功后提示上限」在事件规则编辑中也可调整，保存后使用同一设置值。
+「保存高级执行保护设置」只保存这组参数；压缩等待时长与规则编辑使用各自草稿。高级参数按字段合并外部修改，未改字段自动更新，外部值追平本地输入时清除未保存状态。双方修改同字段且值不同时保留本地草稿并提示冲突；「采用最新值」只替换冲突字段，保存本地值也保留其他字段的外部更新。事件规则编辑弹窗中该项仅只读展示当前配置并引导至「插件设置 → 高级执行保护」统一调整。
 
 ## 2. Hook 时机与动作兼容表
 
@@ -90,18 +95,17 @@
 | 字段类型 | 比较操作 | 存在性 / null 操作 |
 | --- | --- | --- |
 | 普通字符串 | equal、not_equal、contains、wildcard、regex | exists、not_exists；允许 null 的字段另有 is_null、not_null |
+| 失败规则 provider/error.code/error.message | equal、not_equal、contains、wildcard、regex、in | exists、not_exists |
 | 枚举 | equal、not_equal、in | 同上 |
 | 数字 | gte、lte、gt、lt、equal、not_equal | exists、not_exists |
 | 布尔 | equal、not_equal | exists、not_exists |
 | JSON | 无内容比较 | exists、not_exists、is_null、not_null |
 
-失败规则的 provider、error.code、error.message 特别保留五种字符串比较，不提供存在性操作。
-
 equal/not_equal 区分大小写；contains 忽略大小写；wildcard 仅把 * 解释为任意文本并匹配整个字符串；regex 使用 JavaScript 正则，保存时检查语法。失败错误码匹配还考虑结构化 code、JSON 包装和错误文本中的完整 token；缺失错误码不会命中 not_equal。
 
 普通比较遇到缺失、不可用、无效字段均不命中。not_exists 只匹配确认缺失；原权限请求未关联、类型错误或超限不等于不存在。exists 包含已提供的空字符串、0、false 和字段允许的 null。
 
-数字必须有限；除自定义数字元数据及 tool.exitCode 外，不接受负数；context.percent 条件值不超过 100。条件字符串最多 256 字符，in 接受 1–64 个有效枚举值。
+数字必须有限；除自定义数字元数据及 tool.exitCode 外，不接受负数；context.percent 条件值不超过 100。条件字符串最多 256 字符；枚举 in 接受 1–64 个有效枚举值，失败规则的上述三个字符串字段接受 1–64 个非空字符串候选。presence 操作符不填写比较值；错误码存在性只基于有效字段证据，不能把字段无效或来源未知当作缺失。
 
 ## 4. 可读取字段
 
@@ -270,15 +274,16 @@ command、tool.name、target、环境变量名、权限 decision/option、comple
 | id | string | 目标标识，1–64 字符 |
 | url | string，必填 | HTTP(S) URL |
 | headers | JSON 对象，可选 | 值为固定字符串或 {"env":"VARIABLE_NAME"} |
-| method | POST/PUT/PATCH，默认 POST | 请求方法 |
+| method | POST/PUT/PATCH/GET/HEAD/DELETE/OPTIONS，默认 POST | GET/HEAD 不发送正文，拒绝显式 body |
 | timeoutMs | integer，默认 10000 | 100–120000 毫秒 |
-| body | JSON，可选 | 留空使用默认信封；字符串值支持四个固定占位符 |
+| bodyFormat | json/text/form，可选，默认 json | JSON、纯文本或 URL 编码表单 |
+| body | JSON 或文本，可选 | JSON/form 留空使用默认信封；text 留空使用通知正文；GET/HEAD 禁用 |
 
 默认信封含 text、event、agentId、deliveryId。留空请求体与填写 JSON `null` 不同：前者使用默认信封，后者发送 JSON `null`。自定义 body 字符串值只支持 {{text}}、{{event}}、{{agentId}}、{{deliveryId}}，递归处理对象/数组的值，只替换一次；这不是完整 Hook 字段模板。
 
 例如 body 可填 {"content":"{{text}}","source":{"agent":"{{agentId}}"}}。
 
-默认发送 JSON，设置 content-type: application/json，并自动附加 idempotency-key。Header 名称须有效，不允许大小写重复，不能覆盖 Host、Content-Length、Connection、Idempotency-Key；值不能换行。不跟随 HTTP 重定向，非 2xx 视为失败；正式动作网络/超时造成送达不明时记录待确认，不自动重发。
+JSON 默认 Content-Type 为 application/json，文本为 text/plain; charset=utf-8，表单为 application/x-www-form-urlencoded；可用自定义 Content-Type 覆盖。表单填写扁平 JSON 对象，数组编码为同名重复键，默认信封含 text、event、agentId、deliveryId。GET/HEAD 不生成默认正文。省略 bodyFormat 保持旧 JSON 语义，文本中的四个固定占位符也只替换一次。自动附加 idempotency-key；Header 名称须有效，不允许大小写重复，不能覆盖 Host、Content-Length、Connection、Idempotency-Key，值不能换行。不跟随 HTTP 重定向，非 2xx 视为失败；正式动作网络/超时造成送达不明时记录待确认，不自动重发。
 
 目标编辑器的「发送测试通知」会使用当前未保存草稿，从 daemon 发起真实请求，不执行规则链或保存目标。测试信封的 text 为固定连通性通知，event 和 agentId 为 `test`，deliveryId 与幂等键使用独立的 `test-` ID；方法、请求体模板、Header、环境变量与超时解析同正式发送。界面显示 HTTP 状态码、耗时或 DNS、TLS、连接、超时等错误分类，不回显连接凭据。修改配置会清除旧结果，迟到响应不会覆盖当前结果；测试失败不会自动重试。
 
@@ -309,7 +314,7 @@ headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。�
 - command 固定等待压缩结算；permission 以应答提交为完成边界且只可放末步。其他类型完成条件固定，不提供任意完成策略配置。
 - contextHigh 含 command 时必须单步；纯 note/notify 可组合最多 8 步。
 - 同启动规则内 env.key、tool.name 和 MCP target 分别不能重复；任何启动参数或目标解析失败，整组修改不应用。
-- “成功后提示次数上限”可在事件规则编辑或「高级执行保护」设置：1–20，默认每条规则、每个会话每小时 3 次；每条 prompt/continue 模型消息计一次。
+- “成功后提示次数上限”统一在「插件设置 → 高级执行保护」设置，事件规则编辑中仅只读展示：1–20，默认每条规则、每个会话每小时 3 次；每条 prompt/continue 模型消息计一次。
 - failed 纯备注/通知/元数据链不使用恢复额度；含模型动作的链仍受恢复额度及执行占用保护。模型动作还要检查空闲状态、待处理权限及预算等运行条件。
 - 去重和提交凭据由插件管理，重复回调、重载或结果不明不会直接重发已记录提交。
 
@@ -340,7 +345,6 @@ headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。�
 以下实现内容不作为可直接配置能力展开：
 
 - 兼容 compact 别名、旧 trigger/errorCodes/messageContains、旧 substitute：新配置使用 command、条件构建器和值来源编辑器。
-- 共享动作链创建/修订接口：旧链可运行，当前没有独立新建入口；调整事件规则步骤会复制到当前规则。
 - definitionVersion、stepId、shortcutId、revision、快照、delivery/message ID、历史状态和内部 RPC 参数。
 - 历史保留条数、保留时间与维护周期：由执行器管理，当前不提供界面编辑；策略见 [架构设计第 3.1 节](DESIGN.md#31-历史保留与去重账本)。压缩等待与高级执行保护的可编辑参数见第 1.1 节。
 - optionDenyReason：仅兼容旧 option 动作，旧值存在时可能显示，不是新建动作常规参数。
@@ -359,10 +363,12 @@ headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。�
 | 快捷动作、引用与内联解绑 | shared/action-templates.ts、client/action-template-panel.tsx、client/hook-editor-state.ts |
 | 参数编辑入口 | client/action-parameters.tsx、client/value-source.tsx、client/rule-actions.tsx |
 | 规则编辑入口 | client/settings.tsx、client/rule-builder.tsx、client/hook-settings.tsx |
-| 高级参数校验与草稿合并 | shared/contracts.ts、client/settings-draft.ts、client/settings.tsx |
+| 高级参数校验与草稿合并 | shared/contracts.ts、client/settings-draft.ts、client/execution-guards.tsx |
+| 共享动作链管理与绑定 | client/action-lists-editor.tsx、client/action-list-state.ts、client/action-list-binding.tsx |
 | 自定义字段入口 | client/event-field-picker.tsx |
 | 连接校验、迁移与测试结果隔离 | shared/targets.ts、shared/contracts.ts、client/target-connection-editor.tsx、client/webhook-test-guard.ts |
-| 启动、普通 Hook、通知预算及历史维护 | server/hook-runner.ts |
+| 启动、普通 Hook、通知预算 | server/hook-runner.ts |
+| 历史分页、缓存、维护与防重账本 | server/history-reader.ts、server/history-maintenance.ts、server/history-ledger.ts |
 | 历史分类与筛选 | client/status-classification.ts、client/status.tsx |
 | 超时、权限、工具失败、上下文越线 | server/event-runtime.ts |
 | 投递及连接解析 | server/feedback.ts、server/targets.ts |

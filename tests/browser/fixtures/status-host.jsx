@@ -2,11 +2,19 @@ import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RecoveryPanel } from "../../../client/status";
+import { UiLocaleProvider } from "../../../client/i18n";
 
 const requests = [];
 const callRpc = input => new Promise((resolve, reject) => requests.push({ input, resolve, reject }));
 const readHistory = async () => host.history;
-export const useRpc = contract => contract.name === "hooks.history" ? readHistory : callRpc;
+const readHistoryPage = async (input = {}) => {
+  host.historyCalls.push(input);
+  const start = input.rebuild ? 0 : Number(input.cursor ?? 0);
+  const limit = input.limit ?? 20;
+  const end = start + limit;
+  return { records: host.history.slice(start, end), nextCursor: end < host.history.length ? String(end) : null };
+};
+export const useRpc = contract => contract.name === "hooks.history" ? readHistory : contract.name === "hooks.history-page" ? readHistoryPage : callRpc;
 export const useWorkspaces = () => [];
 export const useWorkspace = () => null;
 export function useAgent() {
@@ -18,6 +26,9 @@ export function useAgent() {
 export const SettingsCard = ({ children }) => children;
 export const SettingsSection = SettingsCard;
 export const Icon = () => null;
+export const SettingsSwitch = () => null;
+export const Modal = Object.assign(SettingsCard, { Content: SettingsCard });
+export const useToast = () => ({ show() {} });
 export function SettingsAction({ disabled, onPress, actionLabel }) {
   return <button disabled={disabled} onClick={onPress}>{actionLabel}</button>;
 }
@@ -38,13 +49,19 @@ const defaultTheme = {
     statusDanger: "#dc2626",
   },
 };
+function Surface({ agentId, locale }) {
+  const [language, setLanguage] = useState(locale);
+  host.setLanguage = setLanguage;
+  return <UiLocaleProvider locale={language}><RecoveryPanel params={{ agentId }} theme={defaultTheme} layout={{ compact: false }} /></UiLocaleProvider>;
+}
 
 export const host = {
   requests,
   history: [],
+  historyCalls: [],
   publish: null,
-  open(agentId) {
+  open(agentId, locale = "zh-CN") {
     queryClient.clear();
-    root.render(<QueryClientProvider client={queryClient}><RecoveryPanel params={{ agentId }} theme={defaultTheme} layout={{ compact: false }} /></QueryClientProvider>);
+    root.render(<QueryClientProvider client={queryClient}><Surface key={agentId} agentId={agentId} locale={locale} /></QueryClientProvider>);
   },
 };

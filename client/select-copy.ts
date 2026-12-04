@@ -1,3 +1,4 @@
+import { uiText } from "../shared/i18n";
 import { canonicalType } from "../shared/action-bindings";
 import { comparisons, eventNames, extraActionNames, fieldDefinition, fieldForKey, timings, type HookEvent, type Predicate } from "../shared/event-catalog";
 import { actionTypes } from "../shared/rules";
@@ -44,11 +45,12 @@ const enumCopy: Record<string, Record<string, Copy>> = {
   },
 };
 
-export function enumChoice(fieldId: string, value: string): SelectOption {
-  if (value === "") return { value, label: "未提供", description: "预览事件不提供此字段；与 false、0、空字符串和 null 分开处理。" };
+export function enumChoice(fieldId: string, value: string, locale?: string): SelectOption {
+  const tx = (source: string) => uiText(source, locale);
+  if (value === "") return { value, label: tx("未提供"), description: tx("预览事件不提供此字段；与 false、0、空字符串和 null 分开处理。") };
   const copy = enumCopy[fieldId]?.[value] ?? (fieldForKey(fieldId)?.boolean && ["true", "false"].includes(value)
-    ? [value === "true" ? "是" : "否", "保存为布尔值 " + value + "；不同于字段未提供。"] : undefined);
-  return { value, label: copy?.[0] ?? value, description: (copy?.[1] ?? "未识别的枚举值，保留原值；请核对当前版本支持情况。") + " 字段：" + fieldId + "；原始值：" + value + "。" };
+    ? [value === "true" ? tx("是") : tx("否"), tx("保存为布尔值 ") + value + tx("；不同于字段未提供。")] : undefined);
+  return { value, label: (copy ? tx(copy[0]) : undefined) ?? value, description: ((copy ? tx(copy[1]) : undefined) ?? tx("未识别的枚举值，保留原值；请核对当前版本支持情况。")) + tx(" 字段：") + fieldId + tx("；原始值：") + value + "。" };
 }
 
 const typeCopy: Record<ValueType, Copy> = {
@@ -58,8 +60,9 @@ const typeCopy: Record<ValueType, Copy> = {
   json: ["JSON 值", "读取 JSON 值；条件仅支持字段存在性和 null 判断，参数可使用完整值。"],
 };
 export const valueTypes = Object.keys(typeCopy) as ValueType[];
-export function typeChoice(value: ValueType): SelectOption<ValueType> {
-  return { value, label: typeCopy[value][0], description: typeCopy[value][1] + " 类型：" + value + "。" };
+export function typeChoice(value: ValueType, locale?: string): SelectOption<ValueType> {
+  const tx = (source: string) => uiText(source, locale);
+  return { value, label: tx(typeCopy[value][0]), description: tx(typeCopy[value][1]) + tx(" 类型：") + value + "。" };
 }
 
 const fieldPurpose: Record<string, string> = {
@@ -118,27 +121,32 @@ const fieldPurpose: Record<string, string> = {
   "context.percent": "会话上报的上下文用量百分比，范围为 0–100。",
   "archive.time": "会话归档状态保存时记录的时间。",
 };
-export function fieldChoice(value: string, event?: Timing): SelectOption {
+export function fieldChoice(value: string, event?: Timing, locale?: string): SelectOption {
+  const tx = (source: string) => uiText(source, locale);
   const field = fieldForKey(value);
-  if (!field) return { value, label: value, description: "当前版本未识别此字段，请核对配置。字段：" + value + "。" };
+  if (!field) return { value, label: value, description: tx("当前版本未识别此字段，请核对配置。字段：") + value + "。" };
   const definition = event ? fieldDefinition(event, value) : undefined;
-  const type = field.valueType === "enum" ? "枚举" : typeCopy[field.valueType][0];
+  const type = field.valueType === "enum" ? tx("枚举") : tx(typeCopy[field.valueType][0]);
   const custom = value.startsWith("metadata.custom.");
   const limits = [
-    field.optional ? "可能未提供。" : "",
-    field.nullable ? "可为 null（空值），与未提供分开处理。" : "",
+    field.optional ? tx("可能未提供。") : "",
+    field.nullable ? tx("可为 null（空值），与未提供分开处理。") : "",
     field.fromRequest && event !== "toolFailed" ? event === "resolved"
-      ? "来自已关联的原请求；未成功关联时可能不可用。" : "请求处理后依赖已关联的原请求。" : "",
-    field.availableWhen === "tool" && event !== "toolFailed" ? "请求类事件中仅工具请求可用。" : "",
-    field.availableWhen === "deny" ? "仅在拒绝结果且上报此字段时可用。" : "",
-    field.json ? "条件仅可判断存在性与 null；参数可绑定完整 JSON 值。" : "",
+      ? tx("来自已关联的原请求；未成功关联时可能不可用。") : tx("请求处理后依赖已关联的原请求。") : "",
+    field.availableWhen === "tool" && event !== "toolFailed" ? tx("请求类事件中仅工具请求可用。") : "",
+    field.availableWhen === "deny" ? tx("仅在拒绝结果且上报此字段时可用。") : "",
+    field.json ? tx("条件仅可判断存在性与 null；参数可绑定完整 JSON 值。") : "",
   ].filter(Boolean).join("");
-  return { value, label: field.label, description: (fieldPurpose[value] ?? (custom ? "读取当前会话的自定义元数据；键名和类型须与保存值一致。" : field.label + "。")) +
-    " 类型：" + type + "。" + limits + " 字段：" + value + (definition && definition.displayPath !== value ? "；来源：" + definition.displayPath : "") + "。" };
+  const label = custom
+    ? uiText("自定义 {{key}} · {{type}}", locale, { key: value.split(".").slice(3).join("."), type })
+    : tx(field.label);
+  return { value, label, description: (fieldPurpose[value] ? tx(fieldPurpose[value]) : (custom ? tx("读取当前会话的自定义元数据；键名和类型须与保存值一致。") : label + "。")) +
+    tx(" 类型：") + type + "。" + limits + tx(" 字段：") + value + (definition && definition.displayPath !== value ? tx("；来源：") + definition.displayPath : "") + "。" };
 }
 
-export function timingChoice<Value extends Timing>(value: Value): SelectOption<Value> {
-  return { value, label: eventNames[value], description: timings[value].description + " 触发点：" + timings[value].label + "；配置 ID：" + value + "。" };
+export function timingChoice<Value extends Timing>(value: Value, locale?: string): SelectOption<Value> {
+  const tx = (source: string) => uiText(source, locale);
+  return { value, label: tx(eventNames[value]), description: tx(timings[value].description) + tx(" 触发点：") + tx(timings[value].label) + tx("；配置 ID：") + value + "。" };
 }
 
 export const actionLabels: Record<string, string> = { ...Object.fromEntries(actionTypes.map(t => [t.value, t.label])), ...extraActionNames };
@@ -155,9 +163,10 @@ const actionDescription: Record<string, string> = {
   tool: "为本次前台交互式启动添加插件内置工具（支持 session_context、hook_metadata_get、hook_metadata_set、hook_notify、hook_status），规则须指定工作区。",
   mcp: "把已登记的 MCP 服务加入本次前台启动，须指定工作区；此动作本身不调用 MCP 工具。",
 };
-export function actionChoice<Value extends string>(value: Value): SelectOption<Value> {
+export function actionChoice<Value extends string>(value: Value, locale?: string): SelectOption<Value> {
+  const tx = (source: string) => uiText(source, locale);
   const kind = canonicalType({ type: value });
-  return { value, label: actionLabels[kind] ?? value, description: (actionDescription[kind] ?? "当前版本未识别此动作，请核对配置。") + " 动作 ID：" + value + "。" };
+  return { value, label: (actionLabels[kind] ? tx(actionLabels[kind]) : undefined) ?? value, description: ((actionDescription[kind] ? tx(actionDescription[kind]) : undefined) ?? tx("当前版本未识别此动作，请核对配置。")) + tx(" 动作 ID：") + value + "。" };
 }
 
 const operatorDescription: Record<Predicate["op"], string> = {
@@ -174,10 +183,11 @@ const operatorDescription: Record<Predicate["op"], string> = {
   is_null: "字段已提供且值为 null；不包含未提供字段或空字符串。",
   not_null: "字段已提供且值不为 null；空字符串、0、false 仍可匹配。",
 };
-export function operatorChoice(fieldId: string, value: Predicate["op"], event?: Timing): SelectOption<Predicate["op"]> {
-  const legacyCode = event === "failed" && fieldId === "error.code" && ["equal", "not_equal"].includes(value)
-    ? " 失败规则会同时检查归一化错误码及错误文本中的完整代码词；不等于要求全部候选均不匹配。" : "";
-  return { value, label: comparisons[value], description: operatorDescription[value] + legacyCode + " 比较方式：" + value + "。" };
+export function operatorChoice(fieldId: string, value: Predicate["op"], event?: Timing, locale?: string): SelectOption<Predicate["op"]> {
+  const tx = (source: string) => uiText(source, locale);
+  const legacyCode = event === "failed" && fieldId === "error.code" && ["equal", "not_equal", "in"].includes(value)
+    ? tx(" 失败规则会同时检查归一化错误码及错误文本中的完整代码词；不等于要求全部候选均不匹配。") : "";
+  return { value, label: tx(comparisons[value]), description: tx(operatorDescription[value]) + legacyCode + tx(" 比较方式：") + value + "。" };
 }
 
 const connectionCopy: Record<string, Record<string, Copy>> = {
@@ -190,6 +200,15 @@ const connectionCopy: Record<string, Record<string, Copy>> = {
     POST: ["POST", "按目标接口文档选择 POST；请求体含义由目标接口决定。此处默认为 POST。"],
     PUT: ["PUT", "按目标接口文档选择 PUT；请求体含义由目标接口决定。"],
     PATCH: ["PATCH", "按目标接口文档选择 PATCH；请求体含义由目标接口决定。"],
+    GET: ["GET", "按目标接口文档选择 GET；不发送请求体。"],
+    HEAD: ["HEAD", "按目标接口文档选择 HEAD；不发送请求体，仅检查响应状态与请求头。"],
+    DELETE: ["DELETE", "按目标接口文档选择 DELETE；可按接口要求发送请求体。"],
+    OPTIONS: ["OPTIONS", "按目标接口文档选择 OPTIONS；可按接口要求发送请求体。"],
+  },
+  bodyFormat: {
+    json: ["JSON", "将请求体编码为 JSON；未填写时发送通知正文与事件、会话、投递标识。"],
+    text: ["纯文本", "按 UTF-8 原样发送文本；未填写时发送通知正文。"],
+    form: ["URL 编码表单", "将扁平对象编码为 application/x-www-form-urlencoded，数组值使用重复字段名。"],
   },
   alwaysLoad: {
     default: ["使用宿主默认", "省略 alwaysLoad 字段，由宿主决定处理方式。"],
@@ -202,12 +221,14 @@ const connectionCopy: Record<string, Record<string, Copy>> = {
     option: ["按选项 ID", "使用当前请求提供的选项 ID，按该选项的允许或拒绝行为应答。"],
   },
 };
-export function connectionChoice(kind: "transport" | "method" | "alwaysLoad" | "decision", value: string): SelectOption {
+export function connectionChoice(kind: "transport" | "method" | "bodyFormat" | "alwaysLoad" | "decision", value: string, locale?: string): SelectOption {
+  const tx = (source: string) => uiText(source, locale);
   const copy = connectionCopy[kind][value];
-  return { value, label: copy?.[0] ?? value, description: (copy?.[1] ?? "未识别的选项，请核对当前版本支持情况。") + " 配置：" + kind + " = " + value + "。" };
+  return { value, label: (copy ? tx(copy[0]) : undefined) ?? value, description: ((copy ? tx(copy[1]) : undefined) ?? tx("未识别的选项，请核对当前版本支持情况。")) + tx(" 配置：") + kind + " = " + value + "。" };
 }
-export function targetChoice(target: Target): SelectOption {
+export function targetChoice(target: Target, locale?: string): SelectOption {
+  const tx = (source: string) => uiText(source, locale);
   return { value: target.id, label: target.id, description: target.kind === "webhook"
-    ? "已登记的 Webhook 通知目标。目标标识：" + target.id + "。"
-    : "已登记的 MCP 服务。" + connectionChoice("transport", target.transport ?? "http").description + " 目标标识：" + target.id + "。" };
+    ? tx("已登记的 Webhook 通知目标。目标标识：") + target.id + "。"
+    : tx("已登记的 MCP 服务。") + connectionChoice("transport", target.transport ?? "http", locale).description + tx(" 目标标识：") + target.id + "。" };
 }

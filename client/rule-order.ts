@@ -1,3 +1,17 @@
+export type RuleDragDisableOptions = {
+  ruleCount: number;
+  hasFilters: boolean;
+  blocked?: boolean;
+};
+
+/**
+ * Disables pointer drag reordering when fewer than two rules exist, filters hide items,
+ * or another modal/inline editing state blocks list reordering.
+ */
+export function isRuleDragDisabled({ ruleCount, hasFilters, blocked = false }: RuleDragDisableOptions): boolean {
+  return blocked || hasFilters || ruleCount < 2;
+}
+
 export function moveRuleToIndex<T extends { id: string }>(rules: T[], id: string, target: number): T[] {
   const source = rules.findIndex(rule => rule.id === id);
   if (source < 0 || !Number.isInteger(target) || target < 0 || target >= rules.length || source === target) return rules;

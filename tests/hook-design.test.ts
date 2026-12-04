@@ -7,7 +7,7 @@ import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { settingsSchema, migratePreferences } from "../shared/contracts";
 import { editableActions, newStepId, explainRecoveryRules } from "../shared/rules";
 import { matchRecoveryRule } from "../server/recovery";
-import { ruleFromTemplate } from "../shared/templates";
+import { rulePresets } from "../shared/rule-presets";
 import { templateLibrarySchema, shortcutIssue } from "../shared/action-templates";
 import { newHookAction, supportsAction, renderActions, resolveFailure } from "../shared/hook-actions";
 import { HookRunner } from "../server/hook-runner";
@@ -31,13 +31,21 @@ test("action templates accept partial parameters and only match hooks with compa
 
 });
 
-test("template drafts have independent inline steps, samples and priorities", () => {
-  const a = ruleFromTemplate("codex-limit", []), b = ruleFromTemplate("codex-limit", [a.rule]);
+test("preset drafts have independent inline steps and priorities", () => {
+  const preset = rulePresets.find(preset => preset.id === "codex-turn-limit")!;
+  const a = preset.build([]), b = preset.build([a.rule.id]);
+  assert.equal(a.kind, "failed");
+  assert.equal(b.kind, "failed");
+  if (a.kind !== "failed" || b.kind !== "failed") return;
   assert.notEqual(a.rule.id, b.rule.id);
-  assert.deepEqual(a.rule.actions[0], { type: "command", command: "compact", stepId: "step-1" });
+  assert.equal(a.rule.actions[0].type, "command");
+  assert.ok(a.rule.actions[0].stepId);
+  assert.notEqual(a.rule.actions[0].stepId, b.rule.actions[0].stepId);
   a.rule.actions.splice(0, 1);
   assert.equal(b.rule.actions.length, 2);
-  const upstream = ruleFromTemplate("upstream", []);
+  const upstream = rulePresets.find(preset => preset.id === "transient-error-retry")!.build([]);
+  assert.equal(upstream.kind, "failed");
+  if (upstream.kind !== "failed") return;
   assert.equal(upstream.rule.enabled, false);
   const sample = { provider: "codex", error: { message: 'Wrapped {"error":{"code":"session_turn_limit_exceeded"}}' } };
   for (const rules of [[a.rule, b.rule, upstream.rule], [b.rule, a.rule, upstream.rule]]) {

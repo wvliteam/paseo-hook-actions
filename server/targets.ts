@@ -1,5 +1,6 @@
 import type { McpServerConfig } from "./sdk-types";
 import type { Target } from "../shared/hook-actions";
+import { webhookAllowsBody, webhookBodyIssue } from "../shared/targets";
 export function connectionValues(values: Target["headers"], header = false): Record<string, string> {
   return Object.fromEntries(Object.entries(values ?? {}).map(([key, value]) => {
     const resolved = typeof value === "string" ? value : process.env[value.env];
@@ -26,4 +27,32 @@ export function webhookBody(body: unknown, envelope: Record<string, string>): un
   if (Array.isArray(body)) return body.map(value => webhookBody(value, envelope));
   if (body && typeof body === "object") return Object.fromEntries(Object.entries(body).map(([key, value]) => [key, webhookBody(value, envelope)]));
   return body;
+}
+
+/** Builds the same method, bytes and headers for test and normal notifications. */
+export function webhookRequest(target: Target, envelope: Record<string, string>): { method: string; headers: Record<string, string>; body?: string } {
+  const issue = webhookBodyIssue(target);
+  if (issue) throw new Error(issue);
+  const method = target.method ?? "POST";
+  const headers = { ...connectionValues(target.headers, true), "idempotency-key": envelope.deliveryId };
+  if (!webhookAllowsBody(method)) return { method, headers };
+  const format = target.bodyFormat ?? "json";
+  const rendered = target.body === undefined ? format === "text" ? envelope.text : envelope : webhookBody(target.body, envelope);
+  let body: string;
+  let contentType: string;
+  if (format === "text") {
+    body = rendered as string;
+    contentType = "text/plain; charset=utf-8";
+  } else if (format === "form") {
+    const form = new URLSearchParams();
+    for (const [key, value] of Object.entries(rendered as Record<string, unknown>)) {
+      for (const item of Array.isArray(value) ? value : [value]) form.append(key, String(item));
+    }
+    body = form.toString();
+    contentType = "application/x-www-form-urlencoded; charset=utf-8";
+  } else {
+    body = JSON.stringify(rendered);
+    contentType = "application/json";
+  }
+  return { method, headers: { "content-type": contentType, ...headers }, body };
 }

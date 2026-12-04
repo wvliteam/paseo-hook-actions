@@ -5,6 +5,8 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { RecoverySettingsScreen } from "../client/settings";
 import { PreviewSettingsProvider, usePreviewSettings } from "./settings-store";
 import { PreviewToastViewport } from "./host-ui";
+import { UiLocaleProvider } from "../client/i18n";
+import { uiLocale, uiText, type UiLocale } from "../shared/i18n";
 import hookSvg from "../client/hook.svg?raw";
 import "./styles.css";
 
@@ -42,6 +44,8 @@ const themes: Record<"light" | "dark", PluginSurfaceProps["theme"]> = {
 };
 
 function App() {
+  const [language, setLanguage] = useState<UiLocale>(() => uiLocale(new URLSearchParams(window.location.search).get("lang") ?? undefined));
+  const tx = (source: string) => uiText(source, language);
   const [appearance, setAppearance] = useState<"light" | "dark">("light");
   const [compact, setCompact] = useState(() => window.innerWidth < 720);
   const { resetDemo, saved } = usePreviewSettings();
@@ -54,14 +58,15 @@ function App() {
   }, []);
   const theme = themes[appearance];
   const style = Object.fromEntries(Object.entries(theme.colors).map(([key, value]) => ["--" + key, value])) as CSSProperties;
-  return <div className="preview-app" data-theme={appearance} style={style}>
+  return <UiLocaleProvider locale={language}><div className="preview-app" data-theme={appearance} lang={language} style={style}>
     <div className="preview-toolbar">
       <div className="preview-toolbar-inner">
-        <span className="preview-env-pill"><span className="preview-dot" />H5 预览<span className="preview-note"> · 浏览器演示数据</span></span>
+        <span className="preview-env-pill"><span className="preview-dot" />{tx("H5 预览")}<span className="preview-note">{tx(" · 浏览器演示数据")}</span></span>
         <div className="preview-actions">
-          <span role="status" className={`save-status${saved ? " is-saved" : ""}`}>{saved ? "已保存预览数据" : "独立预览环境"}</span>
-          <button onClick={resetDemo}>重置演示</button>
-          <button aria-label="切换配色" aria-pressed={appearance === "dark"} onClick={() => setAppearance(appearance === "light" ? "dark" : "light")}>{appearance === "light" ? "深色模式" : "浅色模式"}</button>
+          <span role="status" className={`save-status${saved ? " is-saved" : ""}`}>{tx(saved ? "已保存预览数据" : "独立预览环境")}</span>
+          <button aria-label={tx("切换语言")} onClick={() => setLanguage(current => current === "en" ? "zh-CN" : "en")}>{language === "en" ? "简体中文" : "English"}</button>
+          <button onClick={resetDemo}>{tx("重置演示")}</button>
+          <button aria-label={tx("切换配色")} aria-pressed={appearance === "dark"} onClick={() => setAppearance(appearance === "light" ? "dark" : "light")}>{tx(appearance === "light" ? "深色模式" : "浅色模式")}</button>
         </div>
       </div>
     </div>
@@ -71,15 +76,15 @@ function App() {
         <div className="heading-copy">
           <div className="eyebrow">HOOKS · CONDITIONS · ACTIONS</div>
           <h1>Paseo Hook Actions</h1>
-          <p>配置自动化触发条件与可复用动作，按优先级顺序执行恢复与事件响应链。</p>
+          <p>{tx("配置自动化触发条件与可复用动作，按优先级顺序执行恢复与事件响应链。")}</p>
         </div>
       </header>
       <RecoverySettingsScreen theme={theme} layout={{ compact, platform: "web" }} host={{ id: "h5-preview", label: "H5 预览" }} />
-      <footer className="preview-footer">复用插件配置页与规则编辑器；宿主控件使用 Web 适配，保存仅作用于当前浏览器。</footer>
+      <footer className="preview-footer">{tx("复用插件配置页与规则编辑器；宿主控件使用 Web 适配，保存仅作用于当前浏览器。")}</footer>
     </main>
     <div id="preview-overlays" />
     <PreviewToastViewport />
-  </div>;
+  </div></UiLocaleProvider>;
 }
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });

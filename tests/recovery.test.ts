@@ -10,7 +10,7 @@ import { Store, hash } from "../server/store";
 import { RESUME_PROMPT } from "../server/recovery";
 import type { Entry, Live, Page, Session, TurnEvent } from "../server/types";
 import { migratePreferences, settingsSchema, type RecoverySettings, type RecoveryStatus } from "../shared/contracts";
-import { isTurnLimit, LIMIT_CODE } from "../shared/error";
+import { LIMIT_CODE } from "../shared/error";
 import { DEFAULT_RECOVERY_RULES, recoveryRulesSchema } from "../shared/rules";
 import { matchRecoveryRule } from "../server/recovery";
 
@@ -126,11 +126,33 @@ test("failed initialization can retry while concurrent calls share bootstrap", a
   assert.equal(attempts, 2);
 });
 test("strict errors and wrapped JSON", () => {
-  assert.equal(isTurnLimit({ code: LIMIT_CODE, message: "x" }), true);
-  assert.equal(isTurnLimit({ message: failure }), true);
-  assert.equal(isTurnLimit({ message: `HTTP 400: ${failure}` }), true);
-  for (const message of ["reached 100 turns", "session_turn_limit_exceeded_fake", "reached limit"]) assert.equal(isTurnLimit({ message }), false);
+  const matches = (error: { code?: string; message: string }) => !!matchRecoveryRule(DEFAULT_RECOVERY_RULES, "codex", error);
+  assert.equal(matches({ code: LIMIT_CODE, message: "x" }), true);
+  assert.equal(matches({ message: failure }), true);
+  assert.equal(matches({ message: "HTTP 400: " + failure }), true);
+  for (const message of ["reached 100 turns", "session_turn_limit_exceeded_fake", "reached limit"]) assert.equal(matches({ message }), false);
 });
+
+for (const snapshotIsEnvelope of [false, true]) {
+  test("correlated failure keeps the complete envelope for projected note text: snapshot=" + snapshotIsEnvelope, async t => {
+    const envelope = "Proxy outer wrapper: " + failure;
+    const rules = recoveryRulesSchema.parse([{
+      ...DEFAULT_RECOVERY_RULES[0],
+      id: "projected-error",
+      conditions: [[{ field: "error.message", op: "contains", value: "Proxy outer wrapper" }]],
+      actions: [{ type: "note", text: "{{error.message}}", substitute: true }],
+    }]);
+    const { controller, session } = await setup(t, { rules });
+    session.agent.lastError = snapshotIsEnvelope ? envelope : failure;
+    controller.turn(session.event("failed", {
+      kind: "failed", error: { message: snapshotIsEnvelope ? failure : envelope },
+    }), session);
+    await controller.waitIdle();
+    assert.equal(session.notes.length, 1);
+    assert.equal(session.notes[0].text, envelope);
+    assert.deepEqual(session.sent, []);
+  });
+}
 test("generic rules match providers, structured error codes and message fragments", () => {
   const rules = recoveryRulesSchema.parse([
     { id: "busy", providers: ["claude"], trigger: { errorCodes: ["upstream_busy"], messageContains: ["try later"] }, actions: [{ type: "continue", prompt: "Resume the task" }] },

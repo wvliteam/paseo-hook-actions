@@ -8,7 +8,7 @@ import type { PaseoApi, PaseoAgent, AgentPermissionRequest, AgentPermissionRespo
 import type { PluginHookAgent, PluginHookEvents } from "@getpaseo/plugin/server";
 import type { RecoverySettings, RecoveryStatus } from "../shared/contracts";
 import { eventFields, hookActions, hookMatches } from "../shared/hook-actions";
-import { eventSpecificKeys, isObserverEvent, isRequestLaneEvent, projectFields, requestFieldKeys, type HookEvent, type Facts } from "../shared/event-catalog";
+import { eventSpecificKeys, isObserverEvent, isRequestLaneEvent, projectFields, readField, requestFieldKeys, type HookEvent, type Facts } from "../shared/event-catalog";
 import { failedToolDetails, PERMISSION_FIELDS_VERSION } from "../shared/event-projection";
 import type { Controller } from "./controller";
 import { requestLane, type HookRunner } from "./hook-runner";
@@ -101,14 +101,24 @@ async function readState<T>(path: string): Promise<T | undefined> {
   try { return JSON.parse(await readFile(path, "utf8")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 }
+const EVENT_RETENTION_MS = 30 * 86400000;
+type AgentActivity = "active" | "inactive" | "unknown";
+
 export class EventRuntime {
   private permissionGuards = new Map<string, (settings: RecoverySettings | null) => void>();
   private observers = new Map<string, Observer>();
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private tasks = new Map<string, Promise<void>>();
+  private maintenanceTasks = new Set<Promise<unknown>>();
   private lifetime = new AbortController();
   private api?: PaseoApi;
   private openIds = new Map<string, string>();
+  private openWrites = new Map<string, Promise<void>>();
+  private requestFiles = {
+    stat: (path: string) => stat(path),
+    read: (path: string) => readState<{ agentId?: unknown; requestId?: unknown; done?: unknown; facts?: Facts }>(path),
+    remove: (path: string) => rm(path, { force: true }),
+  };
   private changes = Promise.resolve();
   constructor(private directory: string, private runner: HookRunner, private controller: Controller, private settings: () => Promise<RecoverySettings>) {}
 
@@ -145,27 +155,195 @@ export class EventRuntime {
       }
       let cursor: string | undefined;
       do {
-        const active = await this.api!.agents.list({ scope: "active", filter: { statuses: ["running"] }, page: { cursor, limit: 100 } });
+        const active = await this.api!.agents.list({ scope: "active", filter: { statuses: ["running", "idle"] }, page: { cursor, limit: 100 } });
         for (const entry of active.entries) await this.enqueue(entry.agent.id, signal => this.watch(asHookAgent(entry.agent), signal));
-        cursor = active.pageInfo.nextCursor ?? undefined;
-      } while (cursor && !this.lifetime.signal.aborted);
+        const nextCursor = active.pageInfo.nextCursor ?? undefined;
+        if (!nextCursor || nextCursor === cursor) break;
+        cursor = nextCursor;
+      } while (!this.lifetime.signal.aborted);
     }).catch(() => { if (!this.lifetime.signal.aborted) console.error("Unable to refresh event observers"); });
   }
-  opened(agentId: string) { this.openIds.set(agentId, randomUUID()); }
-  private async pruneRequests() {
-    const dir = join(this.directory, "requests");
+  private openPath(agentId: string) { return join(this.directory, "opens", hash(agentId) + ".json"); }
+  opened(agentId: string) {
+    if (this.lifetime.signal.aborted) return Promise.resolve();
+    const id = randomUUID();
+    this.openIds.set(agentId, id);
+    const prev = this.openWrites.get(agentId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(() => writeAtomic(this.openPath(agentId), { id, agentId, updatedAt: Date.now() }))
+      .catch(() => { if (!this.lifetime.signal.aborted) console.error("Unable to persist session open id", { agentId }); });
+    this.openWrites.set(agentId, next);
+    void next.finally(() => { if (this.openWrites.get(agentId) === next) this.openWrites.delete(agentId); });
+    return next;
+  }
+  private async reminderRequestPaths() {
+    const protectedPaths = new Set<string>();
+    const dir = join(this.directory, "reminders");
     let names: string[];
-    try { names = await readdir(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return; }
-    const cutoff = Date.now() - 30 * 86400000;
+    try { names = await readdir(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return protectedPaths; }
     for (const name of names) {
       if (!name.endsWith(".json")) continue;
-      const path = join(dir, name);
-      const info = await stat(path).catch(() => null);
-      if (info && info.mtimeMs < cutoff) await rm(path, { force: true }).catch(() => {});
+      const r = await readState<Reminder>(join(dir, name)).catch(() => undefined);
+      if (r?.agent?.id && r.id) protectedPaths.add(this.requestPath(r.agent.id, r.id));
+    }
+    return protectedPaths;
+  }
+  private async agentActivity(agentId: string): Promise<AgentActivity> {
+    if (!this.api || this.lifetime.signal.aborted) return "unknown";
+    try {
+      const snapshot = await bounded(sessionFor(this.api, agentId).snapshot(), this.lifetime.signal);
+      return snapshot.archivedAt || snapshot.status === "closed" ? "inactive" : "active";
+    } catch (error) {
+      return error instanceof Error && error.message === "会话不存在" ? "inactive" : "unknown";
     }
   }
+  private async pruneRequests(
+    cutoff: number,
+    protectedRequestPaths: Set<string>,
+  ): Promise<number> {
+    const dir = join(this.directory, "requests");
+    let names: string[];
+    try { names = await readdir(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return 0; }
+    const hasActiveLane = (id: string, reqId?: string) =>
+      this.tasks.has(id) || (reqId !== undefined && this.tasks.has(requestLane(id, reqId)));
+    let removed = 0;
+    for (const name of names) {
+      if (this.lifetime.signal.aborted) break;
+      if (!name.endsWith(".json")) continue;
+      const path = join(dir, name);
+      if (protectedRequestPaths.has(path)) continue;
+      const info = await this.requestFiles.stat(path).catch(() => null);
+      if (!info || info.mtimeMs >= cutoff) continue;
+      const data = await this.requestFiles.read(path).catch(() => undefined);
+      // Closing or archiving does not bound how late a permission.after callback
+      // can arrive, including after the agent reopens. Keep its joined facts until
+      // resolution; only settled request snapshots have a retention deadline.
+      if (data?.done !== true) continue;
+      const agentId = typeof data.agentId === "string" && data.agentId.length > 0 ? data.agentId : undefined;
+      const requestId = typeof data?.requestId === "string" && data.requestId.length > 0 ? data.requestId : undefined;
+      const confirmAndRemove = async (): Promise<boolean> => {
+        if (this.lifetime.signal.aborted || protectedRequestPaths.has(path)) return false;
+        const latestInfo = await this.requestFiles.stat(path).catch(() => null);
+        if (!latestInfo || latestInfo.mtimeMs >= cutoff) return false;
+        const latest = await this.requestFiles.read(path).catch(() => undefined);
+        if (latest?.done !== true || this.lifetime.signal.aborted) return false;
+        try {
+          await this.requestFiles.remove(path);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      if (agentId && hasActiveLane(agentId, requestId)) continue;
+      let deleted = false;
+      if (agentId && requestId) {
+        await this.enqueue(agentId, async () => {
+          deleted = await confirmAndRemove();
+        }, requestLane(agentId, requestId), true);
+      } else {
+        deleted = await confirmAndRemove();
+      }
+      if (deleted) removed++;
+    }
+    return removed;
+  }
+  /**
+   * Prunes expired EventRuntime state files while conservatively preserving active,
+   * unverified, or legacy agent-scoped files.
+   */
+  async pruneMaintenance(options: { now?: number; retentionMs?: number } = {}) {
+    const empty = { requests: 0, reminders: 0, usage: 0, opens: 0 };
+    if (this.lifetime.signal.aborted) return empty;
+    const task = (async () => {
+      const now = options.now ?? Date.now();
+      const cutoff = now - (options.retentionMs ?? EVENT_RETENTION_MS);
+      const inactiveCache = new Map<string, Promise<boolean>>();
+      const isAgentInactive = (agentId: string): Promise<boolean> => {
+        let check = inactiveCache.get(agentId);
+        if (!check) {
+          check = this.agentActivity(agentId).then(activity => activity === "inactive");
+          inactiveCache.set(agentId, check);
+        }
+        return check;
+      };
+
+      // 1. Prune orphaned reminders first so active/kept reminders protect their corresponding requests/*.json files.
+      const activeRequestPaths = new Set<string>();
+      let reminders = 0;
+      const remindersDir = join(this.directory, "reminders");
+      const reminderNames = await readdir(remindersDir).catch((e: NodeJS.ErrnoException) => {
+        if (e.code === "ENOENT") return [] as string[];
+        throw e;
+      });
+      for (const name of reminderNames) {
+        if (this.lifetime.signal.aborted) break;
+        if (!name.endsWith(".json")) continue;
+        const path = join(remindersDir, name);
+        const r = await readState<Reminder>(path).catch(() => undefined);
+        const reqPath = r?.agent?.id && r.id ? this.requestPath(r.agent.id, r.id) : undefined;
+        const info = await stat(path).catch(() => null);
+        const agentId = typeof r?.agent?.id === "string" && r.agent.id.length > 0 ? r.agent.id : undefined;
+        const keep =
+          this.timers.has(path) ||
+          !info ||
+          info.mtimeMs >= cutoff ||
+          !agentId ||
+          this.observers.has(agentId) ||
+          this.openIds.has(agentId) ||
+          !(await isAgentInactive(agentId)) ||
+          this.lifetime.signal.aborted ||
+          this.timers.has(path) ||
+          this.observers.has(agentId) ||
+          this.openIds.has(agentId);
+        if (keep) {
+          if (reqPath) activeRequestPaths.add(reqPath);
+          continue;
+        }
+        await rm(path, { force: true }).catch(() => {});
+        reminders++;
+      }
+
+      if (this.lifetime.signal.aborted) return { requests: 0, reminders, usage: 0, opens: 0 };
+
+      // 2. Prune usage/ and opens/ only when age > retentionMs, agentId is known, not actively watched/open, and confirmed inactive.
+      const pruneAgentScopedDir = async (subdir: "usage" | "opens"): Promise<number> => {
+        const dir = join(this.directory, subdir);
+        const names = await readdir(dir).catch((e: NodeJS.ErrnoException) => {
+          if (e.code === "ENOENT") return [] as string[];
+          throw e;
+        });
+        let removed = 0;
+        const activeInMemory = (agentId: string) =>
+          this.observers.has(agentId) || this.openIds.has(agentId) || (subdir === "opens" && this.openWrites.has(agentId));
+        for (const name of names) {
+          if (this.lifetime.signal.aborted) break;
+          if (!name.endsWith(".json")) continue;
+          const path = join(dir, name);
+          const info = await stat(path).catch(() => null);
+          if (!info || info.mtimeMs >= cutoff) continue;
+          const data = await readState<{ agentId?: unknown }>(path).catch(() => undefined);
+          const agentId = typeof data?.agentId === "string" && data.agentId.length > 0 ? data.agentId : undefined;
+          if (!agentId || activeInMemory(agentId)) continue;
+          if (!(await isAgentInactive(agentId))) continue;
+          if (this.lifetime.signal.aborted || activeInMemory(agentId)) continue;
+          await rm(path, { force: true }).catch(() => {});
+          removed++;
+        }
+        return removed;
+      };
+
+      const usage = await pruneAgentScopedDir("usage");
+      const opens = this.lifetime.signal.aborted ? 0 : await pruneAgentScopedDir("opens");
+      const requests = this.lifetime.signal.aborted
+        ? 0
+        : await this.pruneRequests(cutoff, activeRequestPaths);
+      return { requests, reminders, usage, opens };
+    })();
+    this.maintenanceTasks.add(task);
+    void task.finally(() => this.maintenanceTasks.delete(task)).catch(() => {});
+    return task;
+  }
   private async restore() {
-    await this.pruneRequests();
+    await this.pruneRequests(Date.now() - EVENT_RETENTION_MS, await this.reminderRequestPaths());
     const dir = join(this.directory, "reminders");
     let names: string[];
     try { names = await readdir(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return; }
@@ -205,7 +383,14 @@ export class EventRuntime {
           if (!current.enabled) { await this.forget(path); return; }
           let snapshot: PaseoAgent;
           try { snapshot = await sessionFor(this.api!, r.agent.id).snapshot(); }
-          catch { if (!signal.aborted) arm(30000); return; }
+          catch (error) {
+            if (error instanceof Error && error.message === "会话不存在") {
+              await this.forget(path);
+              return;
+            }
+            if (!signal.aborted) arm(30000);
+            return;
+          }
           const pending = r.event === "slowTurn" ? snapshot.activeTurn?.turnId === r.id : snapshot.pendingPermissions.some(p => p.id === r.id);
           if (!pending || snapshot.archivedAt || snapshot.status === "closed") { await this.forget(path); return; }
           const minutes = (Date.now() - state.start) / 60000;
@@ -328,9 +513,9 @@ export class EventRuntime {
       const config = await this.settings();
       if (agent.background || !config.enabled || !config.hookRules.some(r => r.enabled && isRequestLaneEvent(r.event))) return;
       const path = this.requestPath(agent.id, requestId);
-      if ((await readState<{ done: boolean }>(path))?.done) return;
+      if ((await readState<{ done?: boolean }>(path))?.done) return;
       const facts = requestFacts(request);
-      await writeAtomic(path, { done: false, facts });
+      await writeAtomic(path, { agentId: agent.id, requestId, done: false, facts });
       await this.schedule({ agent, event: "slowRequest", id: requestId, start: Date.now(), facts }, false, signal);
       await this.dispatch("permission", agent, requestId, facts, signal, undefined, captured.requestVersion);
     }, requestLane(safeEvent.agent.id, requestId));
@@ -342,13 +527,24 @@ export class EventRuntime {
       const { agent, requestId, resolution } = event;
       const path = this.requestPath(agent.id, requestId);
       const old = await readState<{ facts?: Facts }>(path);
+      const session = this.api ? sessionFor(this.api, agent.id) : undefined;
+      const settle = async () => {
+        await this.forget(this.reminderPath(agent.id, "slowRequest", requestId));
+        await this.runner.resolved(agent.id, requestId, { behavior: resolution.behavior, selectedActionId: resolution.selectedActionId }, session);
+      };
+      // Former versions could persist an empty joined snapshot. Its existence
+      // is not evidence that request-based rule selection is safe to repeat.
+      if (old !== undefined && (!old || typeof old !== "object" || Array.isArray(old) ||
+          !old.facts || typeof old.facts !== "object" || Array.isArray(old.facts) ||
+          old.facts["request.id"] !== requestId ||
+          readField("permission", "request.kind", old.facts).status !== "value")) return settle();
       if (!old) {
         const config = await this.settings();
-        if (agent.background || !config.enabled || !config.hookRules.some(r => r.enabled && isRequestLaneEvent(r.event))) return;
+        if (agent.background || !config.enabled || !config.hookRules.some(r => r.enabled && isRequestLaneEvent(r.event))) return settle();
+        if (await this.agentActivity(agent.id) !== "active") return settle();
       }
-      await writeAtomic(path, { done: true, facts: old?.facts });
-      await this.forget(this.reminderPath(agent.id, "slowRequest", requestId));
-      await this.runner.resolved(agent.id, requestId, { behavior: resolution.behavior, selectedActionId: resolution.selectedActionId }, sessionFor(this.api!, agent.id));
+      await writeAtomic(path, { agentId: agent.id, requestId, done: true, facts: old?.facts });
+      await settle();
       const resolutionKeys = eventSpecificKeys("resolved").filter(k => !requestFieldKeys.includes(k));
       await this.dispatch("resolved", agent, requestId, { ...old?.facts, "request.id": requestId,
         ...projectFields({ resolution }, resolutionKeys) }, signal);
@@ -395,8 +591,13 @@ export class EventRuntime {
         const path = join(dir, name);
         if (name.endsWith(".json") && (await readState<Reminder>(path))?.agent.id === agent.id) await this.forget(path);
       }
-      const closeId = this.openIds.get(agent.id) ?? "initial";
-      if (archivedAt) this.openIds.delete(agent.id);
+      await (this.openWrites.get(agent.id) ?? Promise.resolve());
+      const openPath = this.openPath(agent.id);
+      const persisted = await readState<{ id?: unknown }>(openPath).catch(() => undefined);
+      const persistedId = typeof persisted?.id === "string" && persisted.id.length > 0 ? persisted.id : undefined;
+      const closeId = this.openIds.get(agent.id) ?? persistedId ?? "initial";
+      this.openIds.delete(agent.id);
+      await rm(openPath, { force: true });
       await this.dispatch(archivedAt ? "archived" : "closed", agent, archivedAt ?? closeId, { "archive.time": archivedAt }, signal);
     }, agent.id, true);
   }
@@ -406,7 +607,7 @@ export class EventRuntime {
     for (const o of this.observers.values()) o.close();
     this.observers.clear(); this.timers.clear();
     await this.changes;
-    await Promise.allSettled(this.tasks.values());
+    await Promise.allSettled([...this.tasks.values(), ...this.openWrites.values(), ...this.maintenanceTasks.values()]);
   }
   async watch(agent: PluginHookAgent, signal: AbortSignal = this.lifetime.signal) {
     if (this.observers.has(agent.id) || agent.background || this.lifetime.signal.aborted) return;
@@ -420,7 +621,7 @@ export class EventRuntime {
     let cursor: { epoch: string; seq: number } | undefined;
     let active = true;
     const crossingPath = join(this.directory, "usage", hash(agent.id) + ".json");
-    let crossing = await readState<{ rule: string; id: string }>(crossingPath);
+    let crossing = await readState<{ agentId?: string; rule: string; id: string }>(crossingPath);
     if (signal.aborted || this.observers.has(agent.id) || this.lifetime.signal.aborted) return;
     const item = async (tool: Entry["item"], turn: string | undefined, signal: AbortSignal) => {
       if (!active || !turn || tool.type !== "tool_call" || tool.status === "running") return;
@@ -448,7 +649,7 @@ export class EventRuntime {
         try { assertIdle(snapshot); } catch { return; }
         if (this.controller.busy(agent.id) || await this.controller.store.workflowBlock(agent.id, "compact")) return;
       }
-      const next = { rule: rule.id, id: randomUUID() };
+      const next = { agentId: agent.id, rule: rule.id, id: randomUUID() };
       await writeAtomic(crossingPath, next);
       crossing = next;
       await this.dispatch("contextHigh", asHookAgent(snapshot), next.id, facts, signal);

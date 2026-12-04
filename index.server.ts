@@ -7,30 +7,18 @@ import { Controller } from "./server/controller";
 import { testWebhookTarget } from "./server/feedback";
 import { sessionFor } from "./server/paseo-session";
 import { Store } from "./server/store";
-import { cancelRpc, historyRpc, userInputRpc, inspectRpc, PLUGIN_ID, preferences, releaseRpc, retryRpc, testWebhookRpc } from "./shared/contracts";
+import { cancelRpc, historyRpc, historyPageRpc, userInputRpc, inspectRpc, PLUGIN_ID, preferences, releaseRpc, retryRpc, testWebhookRpc } from "./shared/contracts";
 
-import { viewRecovery, type RecoverySettings } from "./shared/contracts";
-import { actionTemplates, resolveShortcutSettings, viewTemplates, type ActionTemplate } from "./shared/action-templates";
+import { actionTemplates } from "./shared/action-templates";
+import { createSettingsCoordinator } from "./server/settings-state";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(preferences);
   const library = server.registerSettings(actionTemplates);
   const home = resolve(process.env.PASEO_HOME ?? join(homedir(), ".paseo"));
   const store = new Store(join(home, "plugin-data", PLUGIN_ID));
-  let recovery: RecoverySettings | null = null;
-  let actions: ActionTemplate[] = [];
-  let recoveryChanges = 0, actionChanges = 0;
-  const effectiveSettings = () => recovery && resolveShortcutSettings(recovery, actions).values;
-  const readSettings = async () => {
-    const previousRecovery = recoveryChanges, previousActions = actionChanges;
-    const [stored, catalog] = await Promise.all([settings.read(), library.read().catch(() => null)]);
-    // A subscription may already have delivered a newer revision while the other read was pending.
-    if (previousRecovery === recoveryChanges) recovery = stored.status === "ready" ? viewRecovery(stored.values).values : null;
-    if (previousActions === actionChanges) actions = catalog?.status === "ready" ? viewTemplates(catalog.values).values.templates : [];
-    const current = effectiveSettings();
-    if (!current) throw new Error("插件设置无效，自动恢复已暂停");
-    return current;
-  };
+  const settingsState = createSettingsCoordinator(settings, library);
+  const readSettings = settingsState.readSettings;
   const controller = new Controller(store, readSettings);
   const hooks = controller.hooks;
   const runtime = new EventRuntime(join(store.directory, "events"), hooks, controller, readSettings);
@@ -44,20 +32,9 @@ export default function contribute(server: PluginServerContext) {
     };
     return session;
   };
-  const changed = () => {
-    const current = effectiveSettings();
+  const stopSettings = settingsState.subscribe(current => {
     if (!current?.enabled) controller.disable();
     runtime.settingsChanged(current);
-  };
-  const stopSettings = settings.subscribe(state => {
-    recoveryChanges++;
-    recovery = state.status === "ready" ? viewRecovery(state.values).values : null;
-    changed();
-  });
-  const stopLibrary = library.subscribe(state => {
-    actionChanges++;
-    actions = state.status === "ready" ? viewTemplates(state.values).values.templates : [];
-    changed();
   });
   const remove = server.addHook("agent.turn.after", async (event, { paseo, signal: hookSignal }) => {
     if (hookSignal?.aborted) return;
@@ -76,7 +53,7 @@ export default function contribute(server: PluginServerContext) {
   const removeOpen = server.addHook("agent.open.before", async ({ request }, { paseo, signal }) => {
     if (signal?.aborted) return;
     runtime.connect(paseo);
-    if (request.purpose === "interactive") runtime.opened(request.agentId);
+    if (request.purpose === "interactive") await runtime.opened(request.agentId);
     try { return await hooks.open(request, sessionFor(paseo, request.agentId)); }
     catch { console.error("Skipped startup instructions", { agentId: request.agentId }); }
   });
@@ -107,10 +84,15 @@ export default function contribute(server: PluginServerContext) {
       void runtime.closed(agent, archivedAt).catch(() => {});
     }),
   ];
-  server.handle(historyRpc, async ({ agentId }, { paseo }) => {
+  server.handle(historyRpc, async ({ agentId, limit }, { paseo }) => {
     const session = sessionWithEvents(paseo, agentId);
     if (!hooks.hasAgentWork(agentId)) await hooks.prompts.inspect(session);
-    return hooks.history(agentId);
+    return hooks.history(agentId, limit);
+  });
+  server.handle(historyPageRpc, async ({ agentId, ...page }, { paseo }) => {
+    const session = sessionWithEvents(paseo, agentId);
+    if (!hooks.hasAgentWork(agentId)) await hooks.prompts.inspect(session);
+    return hooks.historyPage(agentId, page);
   });
   server.handle(userInputRpc, ({ agentId }, { paseo }) => { runtime.connect(paseo); return hooks.userInput(agentId); });
   server.handle(testWebhookRpc, ({ target }) => testWebhookTarget(target));
@@ -130,7 +112,7 @@ export default function contribute(server: PluginServerContext) {
     const ready = controller.connect(paseo, id => sessionWithEvents(paseo, id));
     return controller.cancel(agentId, sessionWithEvents(paseo, agentId), ready);
   });
-  hooks.startMaintenance();
+  hooks.startMaintenance(undefined, undefined, () => runtime.pruneMaintenance());
   console.info("Turn limit recovery initialized", { home });
-  return async () => { remove(); removeOpen(); subscriptions.forEach(remove => remove()); stopSettings(); stopLibrary(); await Promise.all([runtime.stop(), controller.dispose()]); };
+  return async () => { remove(); removeOpen(); subscriptions.forEach(remove => remove()); stopSettings(); await Promise.all([runtime.stop(), controller.dispose()]); };
 }

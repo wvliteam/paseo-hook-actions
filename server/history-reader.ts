@@ -1,0 +1,382 @@
+import { readdir, readFile, rm, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import { executionSchema, type Execution } from "../shared/hook-actions";
+import type { HistoryPage } from "../shared/contracts";
+import { hash, Store, writeAtomic } from "./store";
+import { readJson } from "./prompt-tracker";
+
+const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const HISTORY_INDEX_DIR = ".history-index";
+const HISTORY_STAT_BATCH_SIZE = 32;
+const HISTORY_READ_BATCH_SIZE = 20;
+const MAX_CACHED_HISTORY_DIRS = 512;
+
+type FileFingerprint = {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  ino: number;
+};
+
+type HistoryIndexEntry = FileFingerprint & {
+  valid: boolean;
+  startedAt?: number;
+  updatedAt?: number;
+};
+
+type CachedRecordEntry = {
+  fingerprint: FileFingerprint;
+  valid: boolean;
+  startedAt?: number;
+  updatedAt?: number;
+  record: Execution | null;
+};
+
+type RecordCandidate = {
+  file: string;
+  fingerprint: FileFingerprint;
+  startedAt: number;
+  updatedAt: number;
+};
+
+type RecordReadOutcome =
+  | { status: "valid"; record: Execution }
+  | { status: "invalid" }
+  | { status: "enoent" }
+  | { status: "io_error" };
+
+const historyIndexEntrySchema = z.object({
+  mtimeMs: z.number().finite(),
+  ctimeMs: z.number().finite(),
+  size: z.number().finite().nonnegative(),
+  ino: z.number().finite().nonnegative(),
+  valid: z.boolean(),
+  startedAt: z.number().finite().optional(),
+  updatedAt: z.number().finite().optional(),
+});
+
+const historyIndexFileSchema = z.object({
+  version: z.literal(2),
+  entries: z.record(z.string().min(1), historyIndexEntrySchema),
+  checksum: z.string().regex(/^[a-f0-9]{64}$/),
+});
+const cursorSchema = z.object({ version: z.literal(1), agentHash: z.string(), startedAt: z.number().finite(), key: z.string() });
+type PagePosition = { startedAt: number; key: string };
+type HistoryRow = PagePosition & { record: Execution };
+const comparePosition = (a: PagePosition, b: PagePosition) => b.startedAt - a.startedAt || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+
+/** Only record construction is shared; candidate selection and returned rows stay local to each read phase. */
+function cacheEntry(fingerprint: FileFingerprint, outcome: RecordReadOutcome): CachedRecordEntry | undefined {
+  if (outcome.status === "valid") {
+    const { record } = outcome;
+    return { fingerprint, valid: true, startedAt: record.startedAt, updatedAt: record.updatedAt, record };
+  }
+  return outcome.status === "invalid" ? { fingerprint, valid: false, record: null } : undefined;
+}
+
+function sameFingerprint(a: FileFingerprint, b: FileFingerprint): boolean {
+  return a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.size === b.size && a.ino === b.ino;
+}
+
+
+export class HistoryReader {
+  private recordCache = new Map<string, Map<string, CachedRecordEntry>>();
+  private historyGenerations = new Map<string, number>();
+  constructor(private store: Store, private lifetime: AbortSignal, private tasks: Set<Promise<unknown>>,
+    private readRecordFile: (path: string) => Promise<unknown> = readJson) {}
+  private clampHistoryLimit(limit = 20) {
+    if (typeof limit !== "number" || !Number.isFinite(limit)) return 20;
+    return Math.min(200, Math.max(1, Math.trunc(limit)));
+  }
+  historyIndexPath(directory: string) {
+    return join(this.store.directory, HISTORY_INDEX_DIR, `${hash(directory)}.json`);
+  }
+  invalidate(directory: string) {
+    this.recordCache.delete(directory);
+    this.historyGenerations.set(directory, (this.historyGenerations.get(directory) ?? 0) + 1);
+  }
+  private getOrTouchRecordCache(directory: string): Map<string, CachedRecordEntry> | undefined {
+    const existing = this.recordCache.get(directory);
+    if (!existing) return undefined;
+    this.recordCache.delete(directory);
+    this.recordCache.set(directory, existing);
+    return existing;
+  }
+  private setRecordCache(directory: string, entries: Map<string, CachedRecordEntry>) {
+    if (this.recordCache.has(directory)) this.recordCache.delete(directory);
+    this.recordCache.set(directory, entries);
+    while (this.recordCache.size > MAX_CACHED_HISTORY_DIRS) {
+      const oldest = this.recordCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.recordCache.delete(oldest);
+    }
+  }
+  /** Loads and validates the persistent stat-verified directory index, discarding corrupt data safely. */
+  private async loadHistoryIndex(directory: string): Promise<{ entries: Map<string, HistoryIndexEntry>; corrupt: boolean }> {
+    let raw: string;
+    try {
+      raw = await readFile(this.historyIndexPath(directory), "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { entries: new Map(), corrupt: false };
+      return { entries: new Map(), corrupt: true };
+    }
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch {
+      return { entries: new Map(), corrupt: true };
+    }
+    if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+      return { entries: new Map(), corrupt: true };
+    }
+    const checked = historyIndexFileSchema.safeParse(parsedJson);
+    if (!checked.success) return { entries: new Map(), corrupt: true };
+    // Detect accidental edits to otherwise schema-valid derived metadata. This is not an authenticity signature.
+    if (hash(JSON.stringify(checked.data.entries)) !== checked.data.checksum) return { entries: new Map(), corrupt: true };
+    const entries = new Map<string, HistoryIndexEntry>();
+    for (const [file, entry] of Object.entries(checked.data.entries)) {
+      if (RESERVED_KEYS.has(file)) continue;
+      if (entry.valid && (typeof entry.startedAt !== "number" || typeof entry.updatedAt !== "number")) {
+        return { entries: new Map(), corrupt: true };
+      }
+      entries.set(file, entry);
+    }
+    return { entries, corrupt: false };
+  }
+  private async readAndValidateRecord(filePath: string): Promise<RecordReadOutcome> {
+    let raw: unknown;
+    try {
+      raw = await this.readRecordFile(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { status: "enoent" };
+      if (error instanceof SyntaxError) return { status: "invalid" };
+      return { status: "io_error" };
+    }
+    if (raw === null) {
+      // `readJson` returns `null` on ENOENT; check stat so concurrent deletion isn't cached as invalid.
+      const exists = await stat(filePath).then(() => true, () => false);
+      return exists ? { status: "invalid" } : { status: "enoent" };
+    }
+    const parsed = executionSchema.safeParse(raw);
+    return parsed.success ? { status: "valid", record: parsed.data } : { status: "invalid" };
+  }
+  private async persistHistoryIndex(directory: string, memMap: Map<string, CachedRecordEntry>) {
+    const entries: Record<string, HistoryIndexEntry> = Object.create(null);
+    for (const [file, entry] of memMap) {
+      if (RESERVED_KEYS.has(file)) continue;
+      const diskEntry: HistoryIndexEntry = {
+        mtimeMs: entry.fingerprint.mtimeMs,
+        ctimeMs: entry.fingerprint.ctimeMs,
+        size: entry.fingerprint.size,
+        ino: entry.fingerprint.ino,
+        valid: entry.valid,
+      };
+      if (entry.valid) {
+        diskEntry.startedAt = entry.startedAt;
+        diskEntry.updatedAt = entry.updatedAt;
+      }
+      entries[file] = diskEntry;
+    }
+    const persist = writeAtomic(this.historyIndexPath(directory), { version: 2, entries, checksum: hash(JSON.stringify(entries)) }).catch(() => {});
+    this.tasks.add(persist);
+    try {
+      await persist;
+    } finally {
+      this.tasks.delete(persist);
+    }
+  }
+  /** Reads up to `limit` newest valid execution records using a two-tier stat-verified cache and external disk index. */
+  private async records(directory: string, limit = 20, source = "", after?: PagePosition, rebuild = false): Promise<HistoryRow[]> {
+    const max = limit;
+    const startGen = this.historyGenerations.get(directory) ?? 0;
+    let allFiles: string[];
+    try {
+      allFiles = await readdir(directory);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw e;
+    }
+    const files = allFiles.filter(file => file.endsWith(".json"));
+    if (files.length === 0) {
+      this.recordCache.delete(directory);
+      if (!this.lifetime.aborted) {
+        await rm(this.historyIndexPath(directory), { force: true }).catch(() => {});
+      }
+      return [];
+    }
+
+    let dirty = false;
+    let memMap = rebuild ? undefined : this.getOrTouchRecordCache(directory);
+    if (!memMap) {
+      const loaded = rebuild ? { entries: new Map<string, HistoryIndexEntry>(), corrupt: false } : await this.loadHistoryIndex(directory);
+      if (loaded.corrupt) dirty = true;
+      const currentGen = this.historyGenerations.get(directory) ?? 0;
+      const existing = !rebuild && currentGen === startGen ? this.getOrTouchRecordCache(directory) : undefined;
+      if (existing) {
+        memMap = existing;
+      } else {
+        memMap = new Map<string, CachedRecordEntry>();
+        for (const [file, entry] of loaded.entries) {
+          memMap.set(file, {
+            fingerprint: { mtimeMs: entry.mtimeMs, ctimeMs: entry.ctimeMs, size: entry.size, ino: entry.ino },
+            valid: entry.valid,
+            startedAt: entry.startedAt,
+            updatedAt: entry.updatedAt,
+            record: null,
+          });
+        }
+        if (currentGen === startGen) this.setRecordCache(directory, memMap);
+      }
+    }
+
+    const fileSet = new Set(files);
+    for (const cachedFile of memMap.keys()) {
+      if (!fileSet.has(cachedFile)) {
+        memMap.delete(cachedFile);
+        dirty = true;
+      }
+    }
+
+    const stats = new Map<string, FileFingerprint>();
+    for (let offset = 0; offset < files.length; offset += HISTORY_STAT_BATCH_SIZE) {
+      const batch = files.slice(offset, offset + HISTORY_STAT_BATCH_SIZE);
+      const results = await Promise.all(batch.map(async file => {
+        try {
+          const info = await stat(join(directory, file));
+          if (!info.isFile()) return null;
+          return {
+            file,
+            fingerprint: {
+              mtimeMs: info.mtimeMs,
+              ctimeMs: info.ctimeMs,
+              size: info.size,
+              ino: info.ino,
+            } satisfies FileFingerprint,
+          };
+        } catch {
+          return null;
+        }
+      }));
+      for (const item of results) {
+        if (item) stats.set(item.file, item.fingerprint);
+      }
+    }
+
+    for (const file of files) {
+      if (!stats.has(file) && memMap.delete(file)) dirty = true;
+    }
+
+    const candidates: RecordCandidate[] = [];
+    const uncached: Array<{ file: string; fingerprint: FileFingerprint }> = [];
+    for (const [file, fingerprint] of stats) {
+      const cached = memMap.get(file);
+      if (cached && sameFingerprint(cached.fingerprint, fingerprint)) {
+        if (cached.valid && typeof cached.startedAt === "number" && typeof cached.updatedAt === "number") {
+          candidates.push({ file, fingerprint, startedAt: cached.startedAt, updatedAt: cached.updatedAt });
+        }
+      } else {
+        uncached.push({ file, fingerprint });
+      }
+    }
+
+    for (let offset = 0; offset < uncached.length; offset += HISTORY_READ_BATCH_SIZE) {
+      const batch = uncached.slice(offset, offset + HISTORY_READ_BATCH_SIZE);
+      const outcomes = await Promise.all(batch.map(async item => ({
+        ...item,
+        outcome: await this.readAndValidateRecord(join(directory, item.file)),
+      })));
+      for (const { file, fingerprint, outcome } of outcomes) {
+        const next = cacheEntry(fingerprint, outcome);
+        if (next) { memMap.set(file, next); dirty = true; }
+        else if (outcome.status === "enoent" && memMap.delete(file)) dirty = true;
+        if (outcome.status === "valid") {
+          const { record } = outcome;
+          candidates.push({ file, fingerprint, startedAt: record.startedAt, updatedAt: record.updatedAt });
+        }
+      }
+    }
+
+    const position = (candidate: Pick<RecordCandidate, "file" | "startedAt">): PagePosition => ({ startedAt: candidate.startedAt, key: source + candidate.file });
+    candidates.sort((a, b) => source ? comparePosition(position(a), position(b)) : b.startedAt - a.startedAt || b.updatedAt - a.updatedAt);
+
+    const recent: HistoryRow[] = [];
+    let index = 0;
+    while (index < candidates.length && recent.length < max) {
+      const toFetch: RecordCandidate[] = [];
+      while (index < candidates.length && recent.length + toFetch.length < max && toFetch.length < HISTORY_READ_BATCH_SIZE) {
+        const candidate = candidates[index++];
+        if (after && comparePosition(position(candidate), after) <= 0) continue;
+        const entry = memMap.get(candidate.file);
+        if (entry?.valid && entry.record && sameFingerprint(entry.fingerprint, candidate.fingerprint)) {
+          recent.push({ ...position(candidate), record: entry.record });
+        } else {
+          toFetch.push(candidate);
+        }
+      }
+      if (!toFetch.length) continue;
+      const fetched = await Promise.all(toFetch.map(async candidate => ({
+        candidate,
+        outcome: await this.readAndValidateRecord(join(directory, candidate.file)),
+      })));
+      for (const { candidate, outcome } of fetched) {
+        const prev = memMap.get(candidate.file);
+        const next = cacheEntry(candidate.fingerprint, outcome);
+        if (next) {
+          memMap.set(candidate.file, next);
+          if (!prev || prev.valid !== next.valid || prev.startedAt !== next.startedAt || prev.updatedAt !== next.updatedAt) dirty = true;
+        } else if (outcome.status === "enoent" && memMap.delete(candidate.file)) dirty = true;
+        if (outcome.status === "valid") {
+          const { record } = outcome;
+          const row = { ...position({ file: candidate.file, startedAt: record.startedAt }), record };
+          if (!after || comparePosition(row, after) > 0) recent.push(row);
+        }
+      }
+    }
+
+    recent.sort((a, b) => source ? comparePosition(a, b) : b.startedAt - a.startedAt || b.record.updatedAt - a.record.updatedAt);
+
+    const currentGen = this.historyGenerations.get(directory) ?? 0;
+    if (dirty && !this.lifetime.aborted && currentGen === startGen) {
+      await this.persistHistoryIndex(directory, memMap);
+    }
+    return recent;
+  }
+  async history(agent: string, limit = 20) {
+    const max = this.clampHistoryLimit(limit);
+    const [hooks, recovery] = await Promise.all([
+      this.records(join(this.store.directory, "hooks", hash(agent), "runs"), max),
+      this.records(join(this.store.directory, "history", hash(agent)), max),
+    ]);
+    return [...hooks, ...recovery]
+      .sort((a, b) => b.startedAt - a.startedAt || b.record.updatedAt - a.record.updatedAt)
+      .slice(0, max).map(row => row.record);
+  }
+  /** Keyset pagination: status/updatedAt changes never move a record across a page boundary. */
+  async page(agent: string, options: { limit?: number; cursor?: string; rebuild?: boolean } = {}): Promise<HistoryPage> {
+    const max = this.clampHistoryLimit(options.limit);
+    const agentHash = hash(agent);
+    let after: PagePosition | undefined;
+    if (options.cursor) {
+      try {
+        const parsed = cursorSchema.parse(JSON.parse(Buffer.from(options.cursor, "base64url").toString("utf8")));
+        if (parsed.agentHash !== agentHash) throw new Error();
+        after = parsed;
+      } catch { throw new Error("历史分页游标无效，请刷新记录"); }
+    }
+    const directories = [join(this.store.directory, "hooks", agentHash, "runs"), join(this.store.directory, "history", agentHash)];
+    if (options.rebuild) {
+      for (const directory of directories) {
+        this.invalidate(directory);
+        await rm(this.historyIndexPath(directory), { force: true });
+      }
+    }
+    const rows = (await Promise.all(directories.map((directory, i) => this.records(directory, max + 1, `${i}/`, after, options.rebuild)))).flat().sort(comparePosition);
+    const page = rows.slice(0, max);
+    const last = page[page.length - 1];
+    return {
+      records: page.map(row => row.record),
+      nextCursor: rows.length > max && last ? Buffer.from(JSON.stringify({ version: 1, agentHash, startedAt: last.startedAt, key: last.key })).toString("base64url") : null,
+    };
+  }
+}

@@ -1,4 +1,5 @@
 import { snapshotContract } from "../shared/execution-contract";
+import { correlatedFailure } from "../shared/error";
 import { completionFor } from "../shared/action-bindings";
 import { HookRunner } from "./hook-runner";
 import { isCompletePage, messageIds } from "./prompt-tracker";
@@ -6,7 +7,7 @@ import { boundList, failureFields, renderActions, resolveFailure } from "../shar
 import { runThresholdCompact } from "./compact";
 import { randomUUID } from "node:crypto";
 import type { PaseoApi } from "./sdk-types";
-import type { HookExecutionStatus, RecoverySettings, RecoveryStatus } from "../shared/contracts";
+import { STATUS_KEY, type HookExecutionStatus, type RecoverySettings, type RecoveryStatus } from "../shared/contracts";
 import { isCompactAction, isSessionUpdate, matchesRuleError, stepIdentity } from "../shared/rules";
 import { assertIdle, assertUsable, bounded, hasUnconfirmedSubmission, Inbox, inputTurnId, latestInput, matchRecoveryRule, ruleVersion, runRecovery, sessionConfigHash, Stop, userSeq } from "./recovery";
 import { hash, Store, terminal, type Journal } from "./store";
@@ -21,12 +22,25 @@ type Running = {
   queued: { event: TurnEvent; session: Session }[];
 };
 
+type OwnedLocks = {
+  release: () => Promise<void>;
+  releaseWorkflow: () => Promise<void>;
+};
+
+type Retrying = {
+  abort: AbortController;
+  done: Promise<void>;
+  queued: { event: TurnEvent; session: Session }[];
+};
+
 function publishHookReminder(session: Session, status: HookExecutionStatus) {
   publishHookExecutionSafely(session, status);
 }
 
 export class Controller {
   private running = new Map<string, Running>();
+  private retrying = new Map<string, Retrying>();
+  private pendingRetries = new Set<Promise<void>>();
   private compactCount = 0;
   private thresholdInboxes = new Map<string, Inbox>();
   private stopped = false;
@@ -139,7 +153,7 @@ export class Controller {
   }
   busy(agentId: string) {
     const worker = this.running.get(agentId);
-    return (!!worker && !worker.feedback) || this.thresholdInboxes.has(agentId);
+    return (!!worker && !worker.feedback) || this.thresholdInboxes.has(agentId) || this.retrying.has(agentId);
   }
   observeTurn(event: TurnEvent) {
     const inbox = this.running.get(event.agent.id)?.inbox ?? this.thresholdInboxes.get(event.agent.id);
@@ -151,20 +165,66 @@ export class Controller {
     if (this.stopped || event.agent.background || event.outcome.kind !== "failed") return;
     const worker = this.running.get(session.id);
     if (worker) { worker.queued.push({ event, session }); return; }
+    const pendingRetry = this.retrying.get(session.id);
+    if (pendingRetry) { pendingRetry.queued.push({ event, session }); return; }
     this.start(event, session, false);
   }
-  private start(event: TurnEvent, session: Session, manual: boolean) {
-    if (this.running.has(session.id) || this.stopped) return;
-    const worker: Running = { abort: new AbortController(), done: Promise.resolve(), feedback: false, queued: [] };
+  private async publishFallbackStatus(session: Session, minUpdatedAt: number) {
+    let status: RecoveryStatus;
+    try {
+      const current = await this.inspect(session.id);
+      status = {
+        agentId: current.agentId,
+        incidentId: current.incidentId,
+        phase: current.phase,
+        updatedAt: Math.max(current.updatedAt, Date.now(), minUpdatedAt),
+        reason: current.reason,
+      };
+    } catch {
+      status = {
+        agentId: session.id,
+        incidentId: "",
+        phase: "uncertain",
+        updatedAt: Math.max(Date.now(), minUpdatedAt),
+        reason: "恢复记录无法读取，不能确认手动恢复状态；请先核对原会话。",
+      };
+    }
+    if (session.setMetadata) {
+      await session.setMetadata({ [STATUS_KEY]: status }).catch(() => {});
+    } else {
+      await session.publish(status).catch(() => {});
+    }
+  }
+  private start(
+    event: TurnEvent,
+    session: Session,
+    manual: boolean,
+    owned?: OwnedLocks,
+    queued: { event: TurnEvent; session: Session }[] = [],
+    manualAckAt?: number,
+  ): boolean {
+    if (this.running.has(session.id) || this.stopped) return false;
+    const worker: Running = { abort: new AbortController(), done: Promise.resolve(), feedback: false, queued: [...queued] };
     this.running.set(session.id, worker);
-    let current: { event: TurnEvent; session: Session; manual: boolean } = { event, session, manual };
+    let current: { event: TurnEvent; session: Session; manual: boolean; owned?: OwnedLocks } = { event, session, manual, owned };
+    let pendingManualAck = manual;
     const drain = async () => {
-      while (!worker.abort.signal.aborted) {
-        worker.feedback = false;
-        await this.execute(current.event, current.session, current.manual, worker);
-        const queued = worker.queued.shift();
-        if (!queued) return;
-        current = { ...queued, manual: false };
+      try {
+        while (!worker.abort.signal.aborted) {
+          worker.feedback = false;
+          const locks = current.owned;
+          current.owned = undefined;
+          await this.execute(current.event, current.session, current.manual, worker, locks, () => { pendingManualAck = false; });
+          const next = worker.queued.shift();
+          if (!next) return;
+          current = { ...next, manual: false };
+        }
+      } finally {
+        const remaining = current.owned;
+        current.owned = undefined;
+        if (remaining) {
+          try { await remaining.releaseWorkflow(); } finally { await remaining.release(); }
+        }
       }
     };
     worker.done = drain()
@@ -203,27 +263,35 @@ export class Controller {
           });
         }
       })
-      .finally(() => this.running.delete(session.id));
+      .finally(async () => {
+        this.running.delete(session.id);
+        if (pendingManualAck && !this.stopped) {
+          await this.publishFallbackStatus(session, manualAckAt ?? Date.now());
+        }
+      });
+    return true;
   }
-  private async execute(event: TurnEvent, session: Session, manual: boolean, worker: Running) {
+  private async execute(
+    event: TurnEvent,
+    session: Session,
+    manual: boolean,
+    worker: Running,
+    owned?: OwnedLocks,
+    onPublished?: () => void,
+  ) {
     const signal = worker.abort.signal;
     const read = <T>(promise: Promise<T>) => bounded(promise, signal);
-    const release = await this.store.acquire(session.id);
-    let releaseWorkflow: (() => Promise<void>) | undefined;
+    const release = owned?.release ?? await this.store.acquire(session.id);
+    let releaseWorkflow: (() => Promise<void>) | undefined = owned?.releaseWorkflow;
     try {
       const settings = await this.settings();
       const agent = await read(session.snapshot());
       assertUsable(agent, settings);
       if (event.outcome.kind !== "failed") return;
-      const errorCandidates = [event.outcome.error];
-      if (agent.lastError && event.outcome.error.message &&
-          (agent.lastError.includes(event.outcome.error.message) || event.outcome.error.message.includes(agent.lastError))) {
-        // Some adapters expose only the outer proxy error in the hook and retain the
-        // complete structured [System Error] envelope in the agent snapshot.
-        errorCandidates.push({ message: agent.lastError });
-      }
+      const evidence = correlatedFailure(event.outcome.error, agent.lastError);
+      const errorCandidates = evidence.candidates;
       const facts = failureFields({ ...event.agent, turnId: event.turnId,
-        error: { ...event.outcome.error, message: errorCandidates.at(-1)!.message } });
+        error: evidence.error });
       const select = (current: RecoverySettings) => matchRecoveryRule(current.rules, agent.provider, errorCandidates, event.agent.workspaceId, facts);
       const matchedRule = select(settings);
       if (!matchedRule || (agent.workspaceId ?? null) !== event.agent.workspaceId) return;
@@ -286,10 +354,10 @@ export class Controller {
           return;
         }
       }
-      releaseWorkflow = await this.store.claimWorkflow(session.id, "recovery");
+      releaseWorkflow ??= await this.store.claimWorkflow(session.id, "recovery");
       const attempts = (old?.attempts ?? []).filter(at => Date.now() - at < 3600000);
       if (attempts.length >= settings.maxRecoveriesPerHourPerAgent) {
-        if (old) { old.phase = "tripped"; old.reason = "已达到每小时恢复次数限制"; old.updatedAt = Date.now(); await this.store.write(old); await session.publish(old); }
+        if (old) { old.phase = "tripped"; old.reason = "已达到每小时恢复次数限制"; old.updatedAt = Date.now(); await this.store.write(old); await session.publish(old); onPublished?.(); }
         return;
       }
       const list = boundList(matchedRule, settings.actionLists);
@@ -317,10 +385,11 @@ export class Controller {
       };
       if (preflightError) {
         record.phase = "paused"; record.reason = preflightError; record.attempts = attempts;
-        await this.store.write(record); await session.publish(record); return;
+        await this.store.write(record); await session.publish(record); onPublished?.(); return;
       }
       await this.store.write(record);
       void session.publish(record).catch(() => {});
+      onPublished?.();
       worker.inbox = new Inbox(record, rule);
       await runRecovery(session, this.store, record, worker.inbox, rule, this.settings, signal, {
         pollMs: this.pollMs, compactAbsoluteCapMs: this.compactAbsoluteCapMs,
@@ -379,64 +448,111 @@ export class Controller {
   }
   async retry(session: Session): Promise<RecoveryStatus> {
     if (this.running.has(session.id)) return this.inspect(session.id);
+    if (this.stopped) throw new Error("恢复控制器已停止");
+    if (this.retrying.has(session.id)) throw new Error("另一个恢复任务持有会话锁");
     const abort = new AbortController();
-    const agent = await bounded(session.snapshot(), abort.signal);
-    const settings = await this.settings();
-    assertUsable(agent, settings); assertIdle(agent);
-    const old = await this.store.read(session.id);
-    if (!agent.lastError) throw new Error("当前会话没有匹配已启用恢复规则的错误");
-    const error: { message: string; code?: string } = { message: agent.lastError };
-    let turnId: string | null = null;
-    const evidence = old?.lastFailure;
-    if (old && evidence?.code && old.provider === agent.provider && evidence.messageHash === hash(agent.lastError)) {
-      const page = await bounded(session.page(), abort.signal);
-      const input = latestInput(page.entries);
-      if (isCompletePage(page) &&
-          page.epoch === old.epoch && input?.seqEnd === evidence.inputSeq && inputTurnId(input, old) === evidence.turnId) {
-        error.code = evidence.code;
-        turnId = evidence.turnId;
+    let settled!: () => void;
+    const inflight = new Promise<void>(resolve => { settled = resolve; });
+    const retryState: Retrying = { abort, done: inflight, queued: [] };
+    this.retrying.set(session.id, retryState);
+    this.pendingRetries.add(inflight);
+    let release: (() => Promise<void>) | undefined;
+    let releaseWorkflow: (() => Promise<void>) | undefined;
+    let handedOff = false;
+    try {
+      release = await this.store.acquire(session.id);
+      if (abort.signal.aborted) throw new Stop("paused", "自动续执行已取消；已提交的操作可能继续运行");
+      if (this.running.has(session.id)) return this.inspect(session.id);
+      if (this.stopped) throw new Error("恢复控制器已停止");
+      const agent = await bounded(session.snapshot(), abort.signal);
+      const settings = await this.settings();
+      assertUsable(agent, settings); assertIdle(agent);
+      const old = await this.store.read(session.id);
+      if (!agent.lastError) throw new Error("当前会话没有匹配已启用恢复规则的错误");
+      const error: { message: string; code?: string } = { message: agent.lastError };
+      let turnId: string | null = null;
+      const evidence = old?.lastFailure;
+      if (old && evidence?.code && old.provider === agent.provider && evidence.messageHash === hash(agent.lastError)) {
+        const page = await bounded(session.page(), abort.signal);
+        const input = latestInput(page.entries);
+        if (isCompletePage(page) &&
+            page.epoch === old.epoch && input?.seqEnd === evidence.inputSeq && inputTurnId(input, old) === evidence.turnId) {
+          error.code = evidence.code;
+          turnId = evidence.turnId;
+        }
+      }
+      const facts = failureFields({ ...agent, turnId, error });
+      const rule = matchRecoveryRule(settings.rules, agent.provider, error, agent.workspaceId, facts);
+      if (!rule || resolveFailure(rule, settings.actionLists).actions.every(isSessionUpdate)) throw new Error("当前错误没有匹配可手动重试的恢复动作");
+      if (old?.phase === "accepted") {
+        const page = await bounded(session.after(old.epoch, old.baselineSeq), abort.signal);
+        const input = latestInput(page.entries);
+        const laterFailure = input?.turnId && input.seqEnd > old.baselineSeq && page.entries.some(e =>
+          e.turnId === input.turnId && e.seqEnd > input.seqEnd && e.item.type === "error" &&
+          matchesRuleError(rule, { message: e.item.message }, agent.provider, facts));
+        if (!isCompletePage(page) || page.epoch !== old.epoch || !laterFailure) {
+          throw new Error("上次续执行提示已接收，请先核对其后的失败轮次");
+        }
+        turnId = input.turnId ?? null;
+      }
+      if (old?.phase === "uncertain") {
+        const page = await bounded(session.after(old.epoch, old.baselineSeq), abort.signal);
+        if (!isCompletePage(page) || page.epoch !== old.epoch) throw new Error("仍无法确认上次操作结果，请先检查原会话");
+        const previousRule = old.rule ?? resolveFailure(rule, settings.actionLists);
+        const requiresCompact = previousRule.actions.some(isCompactAction);
+        const confirmed = old.resumeSentAt
+          ? page.entries.some(e => e.seqEnd > (old.resumeUserSeq ?? Infinity) && e.item.type === "error" && matchesRuleError(previousRule, { message: e.item.message }, agent.provider, facts))
+          : requiresCompact && page.entries.some(e => e.item.type === "compaction" && e.item.trigger === "manual" && e.item.status === "completed");
+        if (!confirmed) throw new Error("上次命令是否结束尚不确定，不能重复提交");
+      }
+      if (abort.signal.aborted) throw new Stop("paused", "自动续执行已取消；已提交的操作可能继续运行");
+      releaseWorkflow = await this.store.claimWorkflow(session.id, "recovery");
+      if (abort.signal.aborted) throw new Stop("paused", "自动续执行已取消；已提交的操作可能继续运行");
+      if (this.running.has(session.id)) return this.inspect(session.id);
+      if (this.stopped) throw new Error("恢复控制器已停止");
+      const event: TurnEvent = { agent: {
+        id: agent.id, workspaceId: agent.workspaceId ?? null, parentAgentId: null,
+        provider: agent.provider, cwd: agent.cwd, title: agent.title, background: agent.background ?? false, metadata: agent.metadata ?? {},
+      }, turnId, outcome: { kind: "failed", error } };
+      this.retrying.delete(session.id);
+      const updatedAt = Date.now();
+      if (!this.start(event, session, true, { release, releaseWorkflow }, retryState.queued, updatedAt)) {
+        if (this.running.has(session.id)) return this.inspect(session.id);
+        throw new Error("恢复控制器已停止");
+      }
+      handedOff = true;
+      return { agentId: session.id, incidentId: old?.incidentId ?? "", phase: "checking", updatedAt, reason: "已登记手动恢复请求" };
+    } finally {
+      try {
+        if (!handedOff) {
+          try { await releaseWorkflow?.(); } finally { await release?.(); }
+          if (this.retrying.get(session.id) === retryState) this.retrying.delete(session.id);
+          if (abort.signal.aborted || this.stopped) {
+            retryState.queued.length = 0;
+          } else if (retryState.queued.length > 0 && !this.running.has(session.id)) {
+            const [first, ...rest] = retryState.queued;
+            retryState.queued.length = 0;
+            this.start(first.event, first.session, false, undefined, rest);
+          }
+        }
+      } finally {
+        if (this.retrying.get(session.id) === retryState) this.retrying.delete(session.id);
+        this.pendingRetries.delete(inflight);
+        settled();
       }
     }
-    const facts = failureFields({ ...agent, turnId, error });
-    const rule = matchRecoveryRule(settings.rules, agent.provider, error, agent.workspaceId, facts);
-    if (!rule || resolveFailure(rule, settings.actionLists).actions.every(isSessionUpdate)) throw new Error("当前错误没有匹配可手动重试的恢复动作");
-    if (old?.phase === "accepted") {
-      const page = await bounded(session.after(old.epoch, old.baselineSeq), abort.signal);
-      const input = latestInput(page.entries);
-      const laterFailure = input?.turnId && input.seqEnd > old.baselineSeq && page.entries.some(e =>
-        e.turnId === input.turnId && e.seqEnd > input.seqEnd && e.item.type === "error" &&
-        matchesRuleError(rule, { message: e.item.message }, agent.provider, facts));
-      if (!isCompletePage(page) || page.epoch !== old.epoch || !laterFailure) {
-        throw new Error("上次续执行提示已接收，请先核对其后的失败轮次");
-      }
-      turnId = input.turnId ?? null;
-    }
-    if (old?.phase === "uncertain") {
-      const page = await bounded(session.after(old.epoch, old.baselineSeq), abort.signal);
-      if (!isCompletePage(page) || page.epoch !== old.epoch) throw new Error("仍无法确认上次操作结果，请先检查原会话");
-      const previousRule = old.rule ?? resolveFailure(rule, settings.actionLists);
-      const requiresCompact = previousRule.actions.some(isCompactAction);
-      const confirmed = old.resumeSentAt
-        ? page.entries.some(e => e.seqEnd > (old.resumeUserSeq ?? Infinity) && e.item.type === "error" && matchesRuleError(previousRule, { message: e.item.message }, agent.provider, facts))
-        : requiresCompact && page.entries.some(e => e.item.type === "compaction" && e.item.trigger === "manual" && e.item.status === "completed");
-      if (!confirmed) throw new Error("上次命令是否结束尚不确定，不能重复提交");
-    }
-    const releaseWorkflow = await this.store.claimWorkflow(session.id, "recovery");
-    await releaseWorkflow();
-    const event: TurnEvent = { agent: {
-      id: agent.id, workspaceId: agent.workspaceId ?? null, parentAgentId: null,
-      provider: agent.provider, cwd: agent.cwd, title: agent.title, background: agent.background ?? false, metadata: agent.metadata ?? {},
-    }, turnId, outcome: { kind: "failed", error } };
-    this.start(event, session, true);
-    return { agentId: session.id, incidentId: old?.incidentId ?? "", phase: "checking", updatedAt: Date.now(), reason: "已登记手动恢复请求" };
   }
   stopAgent(agentId: string) {
     this.hooks.cancelAgent(agentId);
+    this.retrying.get(agentId)?.abort.abort();
     this.running.get(agentId)?.abort.abort();
   }
   async cancel(agentId: string, session?: Session, ready?: Promise<void>): Promise<RecoveryStatus> {
+    const retrying = this.retrying.get(agentId);
+    const running = this.running.get(agentId);
     this.stopAgent(agentId);
-    await Promise.all([this.running.get(agentId)?.done, ready]);
+    await Promise.all([retrying?.done, running?.done, ready]);
+    await this.running.get(agentId)?.done;
     const record = await this.store.read(agentId);
     if (record && !terminal.has(record.phase)) {
       record.phase = hasUnconfirmedSubmission(record) ? "uncertain" : "paused";
@@ -447,11 +563,20 @@ export class Controller {
     if (session) await this.hooks.prompts.inspect(session, "cancel");
     return this.inspect(agentId);
   }
-  disable() { this.hooks.cancelAll(); for (const worker of this.running.values()) worker.abort.abort(); }
+  disable() {
+    this.hooks.cancelAll();
+    for (const pending of this.retrying.values()) pending.abort.abort();
+    for (const worker of this.running.values()) worker.abort.abort();
+  }
   async dispose() {
     this.stopped = true;
     this.disable();
     await Promise.all([this.hooks.stop(), this.waitIdle()]);
   }
-  async waitIdle() { await Promise.allSettled([...this.running.values()].map(w => w.done)); }
+  async waitIdle() {
+    await Promise.allSettled([
+      ...[...this.running.values()].map(w => w.done),
+      ...this.pendingRetries,
+    ]);
+  }
 }

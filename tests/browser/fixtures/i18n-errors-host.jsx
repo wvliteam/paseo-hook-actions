@@ -1,0 +1,82 @@
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { RecoverySettingsScreen } from "../../../client/settings";
+import { ActionTemplatePanel } from "../../../client/action-template-panel";
+import { RecoveryRow } from "../../../client/status";
+import { EventForm, TimingPicker } from "../../../client/hook-settings";
+import { TargetConnectionEditor } from "../../../client/target-connection-editor";
+import { UiLocaleProvider } from "../../../client/i18n";
+import { RuleEditorScroll } from "../../../client/rule-select";
+import { recoveryCatalog } from "../../../shared/contracts";
+import { templateLibrarySchema } from "../../../shared/action-templates";
+
+// In-memory host errors exercise display boundaries without a daemon or network requests.
+export const useSettings = definition => definition.id === "recovery" ? host.recovery : host.library;
+export const useWorkspaces = () => [];
+export const useWorkspace = () => null;
+export const useAgent = () => null;
+export const useRpc = () => async () => {
+  if (host.webhookResult) return host.webhookResult;
+  throw new Error(host.raw);
+};
+export const SettingsCard = ({ children }) => <div>{children}</div>;
+export const SettingsSection = ({ title, children }) => <section><h2>{title}</h2>{children}</section>;
+export const SettingsSwitch = () => null;
+export const SettingsAction = ({ actionLabel, onPress, disabled }) => <button onClick={onPress} disabled={disabled}>{actionLabel}</button>;
+export const Icon = () => null;
+export const useToast = () => ({ show() {} });
+export const Modal = Object.assign(({ open, children }) => open ? <div role="dialog">{children}</div> : null, { Content: SettingsCard });
+
+const root = createRoot(document.getElementById("root"));
+const theme = { colors: {
+  surface0: "#fff", surface1: "#f5f5f5", surface2: "#eee", border: "#ddd",
+  foreground: "#111", foregroundMuted: "#666", accent: "#2563eb", accentForeground: "#fff",
+  statusSuccess: "#16a34a", statusWarning: "#a65d00", statusDanger: "#dc2626",
+} };
+const layout = { compact: false };
+const ready = values => ({ status: "ready", values, revision: "1", saving: false, saveError: null,
+  async save() { return true; }, async reset() { return true; }, async reload() {} });
+
+export const host = {
+  raw: "", recovery: null, library: null, sequence: 0, scene: null, locale: "zh-CN", webhookResult: null,
+  setLanguage(locale) {
+    this.locale = locale;
+    root.render(<UiLocaleProvider key={this.sequence} locale={locale}>{this.scene}</UiLocaleProvider>);
+  },
+  open(kind, locale, raw) {
+    this.raw = raw;
+    this.webhookResult = kind === "webhook-success"
+      ? { ok: true, status: 200, durationMs: 42, message: "测试通知已送达（HTTP 200，耗时 42 ms）" }
+      : null;
+    this.recovery = ready(recoveryCatalog.schema.parse({ rules: [] }));
+    this.library = ready(templateLibrarySchema.parse({}));
+    let scene;
+    if (kind === "settings-save") {
+      this.recovery.saveError = raw;
+      scene = <RecoverySettingsScreen theme={theme} layout={layout} />;
+    } else if (kind.startsWith("library")) {
+      if (kind === "library-load") this.library = { status: "error", error: raw, async reload() {} };
+      if (kind === "library-save") this.library.save = async () => { throw new Error(raw); };
+      if (kind === "library-save-message") {
+        this.library.saveError = raw;
+        this.library.save = async () => false;
+      }
+      scene = <ActionTemplatePanel state={this.library} theme={theme} compact={false} compactTable={false} targets={[]} onManageTargets={() => {}} />;
+    } else if (kind.startsWith("webhook")) {
+      scene = <RuleEditorScroll theme={theme} compact={false}><TargetConnectionEditor target={{ kind: "webhook", id: "test", url: "https://example.invalid" }} theme={theme} change={() => {}} /></RuleEditorScroll>;
+    } else if (kind === "event-form") {
+      const rule = { id: "test", enabled: true, event: "completed", providers: [], tests: [[{ field: "provider", op: "regex", value: "[" }]], actions: [{ type: "note", text: "取消" }] };
+      scene = <RuleEditorScroll theme={theme} compact={false}>
+        <TimingPicker value="completed" choices={["completed", "canceled"]} theme={theme} change={() => {}} />
+        <EventForm rule={rule} config={{ ...this.recovery.values, hookRules: [rule] }} theme={theme} compact={false} templates={[]} currentHookIndex={0} change={() => {}} />
+      </RuleEditorScroll>;
+    } else {
+      const data = kind === "timeline-recovery" ? { agentId: "A", incidentId: "", phase: "paused", reason: raw, updatedAt: 1 }
+        : { executionId: "run", state: "failed", step: raw, summary: raw, updatedAt: 1 };
+      scene = <RecoveryRow item={{ data }} theme={theme} />;
+    }
+    this.scene = scene;
+    this.sequence++;
+    this.setLanguage(locale);
+  },
+};

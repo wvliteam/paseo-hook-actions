@@ -1,12 +1,26 @@
 import { z } from "zod";
 
-export const DEFINITION_VERSION = 1;
-export const definitionVersion = z.literal(DEFINITION_VERSION).optional();
+export const DEFINITION_VERSION = 2;
+export const definitionVersion = z.union([z.literal(1), z.literal(2)]).optional();
 
 type Document = Record<string, unknown>;
 const object = (v: unknown): v is Document => !!v && typeof v === "object" && !Array.isArray(v);
 const unsupported = (v: unknown): v is Document & { definitionVersion: number } =>
   object(v) && Number.isSafeInteger(v.definitionVersion) && Number(v.definitionVersion) > DEFINITION_VERSION;
+
+/** The wire envelope remains v1 unless a feature cannot be isolated as a versioned entry. */
+export function minimumDefinitionVersion(record: object): 1 | 2 {
+  const value = record as Document;
+  const conditions = value.conditions;
+  if (Array.isArray(conditions) && conditions.some(group => Array.isArray(group) && group.some(test => object(test) &&
+      ["provider", "error.code", "error.message"].includes(String(test.field)) &&
+      ["in", "exists", "not_exists"].includes(String(test.op))))) return 2;
+  // V1 did not version individual targets. A document with a new Webhook format
+  // or method must freeze whole on that reader instead of failing its schema.
+  if (Array.isArray(value.targets) && value.targets.some(target => object(target) && target.kind === "webhook" &&
+      (target.bodyFormat !== undefined || target.method !== undefined && !["POST", "PUT", "PATCH"].includes(String(target.method))))) return 2;
+  return 1;
+}
 
 type Collection = { name: string; key: "id" | "name"; limit?: number; identity?: (row: Document) => string | undefined };
 type Unavailable = { collection: string; key: string; version: number; index: number; original: Document };
@@ -55,11 +69,11 @@ export function versionedCatalog<S extends z.ZodObject>(current: S, collections:
   }
 
   function serialize(active: Document, unavailable: Unavailable[]) {
-    const output: Document = { ...active, definitionVersion: DEFINITION_VERSION };
+    const output: Document = { ...active, definitionVersion: minimumDefinitionVersion(active) };
     for (const { name } of collections) {
       const entries = output[name];
       if (!Array.isArray(entries)) continue;
-      const result = entries.map(item => ({ ...item, definitionVersion: DEFINITION_VERSION }));
+      const result = entries.map(item => ({ ...item, definitionVersion: minimumDefinitionVersion(item) }));
       for (const blocked of unavailable.filter(item => item.collection === name)) {
         result.splice(Math.min(blocked.index, result.length), 0, blocked.original);
       }

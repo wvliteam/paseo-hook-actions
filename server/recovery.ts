@@ -9,6 +9,7 @@ import type { PaseoAgent } from "./sdk-types";
 import { COMPACT_ABSOLUTE_CAP_MS, type Phase, type RecoverySettings } from "../shared/contracts";
 import { hash, type Journal, type Store } from "./store";
 import type { Entry, Live, Session, TurnEvent } from "./types";
+import { correlatedFailure } from "../shared/error";
 
 export { DEFAULT_CONTINUATION_PROMPT as RESUME_PROMPT } from "../shared/rules";
 export class Stop extends Error {
@@ -427,13 +428,10 @@ export async function runRecovery(
               };
             }
             if (outcome.kind === "failed") {
-              const errorCandidates = [outcome.error];
-              if (agent.lastError && outcome.error.message &&
-                  (agent.lastError.includes(outcome.error.message) || outcome.error.message.includes(agent.lastError))) {
-                errorCandidates.push({ message: agent.lastError });
-              }
+              const evidence = correlatedFailure(outcome.error, agent.lastError);
+              const errorCandidates = evidence.candidates;
               const facts = failureFields({ ...agent, turnId: record.resumeTurnId,
-                error: { ...outcome.error, message: errorCandidates.at(-1)!.message } });
+                error: evidence.error });
               if (errorCandidates.some(candidate => matchesRuleError(rule, candidate, record.provider, facts))) {
                 throw new Stop("tripped", "续执行仍命中此恢复规则，已停止自动循环");
               }

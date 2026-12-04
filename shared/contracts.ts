@@ -146,7 +146,25 @@ export const phaseLabels: Record<Phase, string> = {
   uncertain: "结果尚未确认，未自动重发", tripped: "已触发恢复限制，自动恢复已停止",
 };
 
-export const historyRpc = defineRpc({ name: "hooks.history", input, output: z.array(executionSchema) });
+export const historyRpc = defineRpc({
+  name: "hooks.history",
+  input: input.extend({ limit: z.number().int().min(1).max(200).optional() }),
+  output: z.array(executionSchema),
+});
+export const historyPageSchema = z.object({
+  records: z.array(executionSchema),
+  nextCursor: z.string().nullable(),
+});
+export type HistoryPage = z.infer<typeof historyPageSchema>;
+export const historyPageRpc = defineRpc({
+  name: "hooks.history-page",
+  input: input.extend({
+    limit: z.number().int().min(1).max(200).optional(),
+    cursor: z.string().min(1).max(2048).optional(),
+    rebuild: z.boolean().optional(),
+  }),
+  output: historyPageSchema,
+});
 export const userInputRpc = defineRpc({ name: "hooks.user-input", input, output: z.string() });
 export const webhookTestResultSchema = z.object({
   ok: z.boolean(),

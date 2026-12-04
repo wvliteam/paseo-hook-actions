@@ -3,8 +3,24 @@ import test from "node:test";
 import type { ActionTemplate } from "../shared/action-templates";
 import type { HookRule } from "../shared/hook-actions";
 import { recoveryCatalog, settingsSchema, viewRecovery } from "../shared/contracts";
-import { detachShortcutStep, duplicateHookRuleEntry, filterHookRulesForEditor } from "../client/hook-editor-state";
+import {
+  buildRulePresetDraft,
+  deleteHookRuleEntry,
+  detachShortcutStep,
+  duplicateHookRuleEntry,
+  filterHookRulesForEditor,
+  hookRuleUndoHint,
+  MAX_HOOK_RULES,
+  parseProviderScope,
+  recoveryRuleUndoHint,
+  ruleIdCollisionError,
+  undoDeletedHookRule,
+  undoDeletedRecoveryRule,
+} from "../client/hook-editor-state";
+import { hookDraftIssues } from "../client/hook-draft";
+import { rulePresets } from "../shared/rule-presets";
 import { validateRuleSettings } from "../client/shortcut-settings";
+import { MAX_RECOVERY_RULES } from "../shared/rules";
 
 function makeRule(overrides: Partial<HookRule> & { id: string }): HookRule {
   return {
@@ -75,11 +91,11 @@ test("duplicated hook rules save without shadowing preserved future rules in eit
     tests: [[{ field: "request.kind", op: "equal", value: "tool" }]],
   });
   const futureRecovery = {
-    id: "guard-push-copy", definitionVersion: 2, enabled: true,
+    id: "guard-push-copy", definitionVersion: 3, enabled: true,
     futureRecovery: { actions: ["keep-original-recovery"] },
   };
   const futureHook = {
-    id: "guard-push-copy-2", definitionVersion: 2, event: "future-hook",
+    id: "guard-push-copy-2", definitionVersion: 3, event: "future-hook",
     futureHook: { predicate: ["keep-original-hook"] },
   };
   const futureRecoveryText = JSON.stringify(futureRecovery);
@@ -163,4 +179,219 @@ test("detachShortcutStep creates an independent inline copy and validateRuleSett
   );
   assert.equal(invalidSwitch.values, undefined);
   assert.ok(invalidSwitch.error);
+});
+
+test("buildRulePresetDraft avoids reservedRuleIds alongside active recovery and hook rule ids", () => {
+  const recoveryPreset = rulePresets.find(preset => preset.id === "codex-turn-limit")!;
+  const eventPreset = rulePresets.find(preset => preset.id === "context-high-compact")!;
+  assert.ok(recoveryPreset);
+  assert.ok(eventPreset);
+
+  const recoveryDraft = buildRulePresetDraft(
+    recoveryPreset,
+    [{ id: "codex-turn-limit" }],
+    [],
+    ["codex-turn-limit-2"],
+  );
+  assert.equal(recoveryDraft.kind, "failed");
+  assert.equal(recoveryDraft.rule.id, "codex-turn-limit-3");
+
+  const eventDraft = buildRulePresetDraft(
+    eventPreset,
+    [],
+    [{ id: "context-high-compact" }],
+    ["context-high-compact-2"],
+  );
+  assert.equal(eventDraft.kind, "event");
+  assert.equal(eventDraft.rule.id, "context-high-compact-3");
+});
+
+test("parseProviderScope trims tokens and ignores trailing/empty commas while hookDraftIssues flags empty providers", () => {
+  assert.deepEqual(parseProviderScope("*"), ["*"]);
+  assert.deepEqual(parseProviderScope("codex, claude, "), ["codex", "claude"]);
+  assert.deepEqual(parseProviderScope(" , , "), []);
+  assert.deepEqual(parseProviderScope(""), []);
+
+  const emptyProviders = makeRule({ id: "empty-providers", providers: [] });
+  const issues = hookDraftIssues(emptyProviders, []);
+  assert.ok(issues.form.includes("请填写会话引擎范围（填写 * 表示全部）。"));
+  assert.ok(issues.all.includes("请填写会话引擎范围（填写 * 表示全部）。"));
+
+  const validProviders = makeRule({ id: "valid-providers", providers: ["codex"] });
+  assert.deepEqual(hookDraftIssues(validProviders, []).form, []);
+});
+
+test("event-rule delete and undo helpers manage editing index, 20-rule cap, and cross-collection ID conflicts", () => {
+  const r0 = makeRule({ id: "r0" });
+  const r1 = makeRule({ id: "r1" });
+  const r2 = makeRule({ id: "r2" });
+
+  // Deleting the currently open rule clears editing.
+  const delOpen = deleteHookRuleEntry([r0, r1, r2], 1, 1);
+  assert.ok(delOpen);
+  assert.deepEqual(delOpen.hookRules.map(r => r.id), ["r0", "r2"]);
+  assert.equal(delOpen.nextEditing, null);
+  assert.equal(delOpen.deleted.index, 1);
+
+  // Deleting an earlier rule while a later rule is open decrements editing.
+  const delEarlier = deleteHookRuleEntry([r0, r1, r2], 0, 2);
+  assert.ok(delEarlier);
+  assert.equal(delEarlier.nextEditing, 1);
+
+  // Undoing restores at original index and shifts open editing if inserted before/at it.
+  const restored = undoDeletedHookRule([delOpen.deleted], delOpen.hookRules, [], 1, []);
+  assert.ok(restored);
+  assert.deepEqual(restored.hookRules.map(r => r.id), ["r0", "r1", "r2"]);
+  assert.equal(restored.deletedRules.length, 0);
+  assert.equal(restored.nextEditing, 2);
+
+  // 20-rule limit blocks undo.
+  const full = Array.from({ length: MAX_HOOK_RULES }, (_, i) => makeRule({ id: `full-${i}` }));
+  assert.ok(hookRuleUndoHint(delOpen.deleted, full, [], []).includes("20"));
+  assert.equal(undoDeletedHookRule([delOpen.deleted], full, [], null, []), null);
+
+  // ID collisions across hookRules, recovery rules, and reservedRuleIds block undo.
+  assert.ok(hookRuleUndoHint(delOpen.deleted, [r0, makeRule({ id: "r1" })], [], []));
+  assert.ok(hookRuleUndoHint(delOpen.deleted, [r0], [{ id: "r1" }], []));
+  assert.ok(hookRuleUndoHint(delOpen.deleted, [r0], [], ["r1"]));
+  assert.equal(undoDeletedHookRule([delOpen.deleted], [r0], [{ id: "r1" }], null, []), null);
+  assert.equal(undoDeletedHookRule([delOpen.deleted], [r0], [], null, ["r1"]), null);
+});
+
+test("failure-rule undo rechecks current event-rule IDs and preserves the deleted draft when its ID was reused", () => {
+  const original = settingsSchema.parse({}).rules[0];
+  const deleted = { rule: { ...original, id: "reused-rule", enabled: false }, index: 0 };
+  const deletedRules = [deleted];
+  const currentRules = [{ ...original, id: "other-failure" }];
+  assert.equal(recoveryRuleUndoHint(deleted, currentRules, []), "");
+
+  // An event rule reuses the ID after the failure rule was deleted.
+  const currentHooks = [makeRule({ id: deleted.rule.id, enabled: false })];
+  assert.ok(recoveryRuleUndoHint(deleted, currentRules, currentHooks));
+  assert.equal(undoDeletedRecoveryRule(deletedRules, currentRules, currentHooks), null);
+  assert.deepEqual(deletedRules, [deleted]);
+  assert.deepEqual(currentRules.map(rule => rule.id), ["other-failure"]);
+
+  // Removing the conflict makes the same undo item usable again.
+  const restored = undoDeletedRecoveryRule(deletedRules, currentRules, []);
+  assert.ok(restored);
+  assert.equal(restored.rules[0], deleted.rule);
+  assert.equal(restored.rules[0].enabled, false);
+  assert.equal(restored.deletedRules.length, 0);
+});
+
+test("failure-rule undo observes newly reserved future IDs received while editing", () => {
+  const saved = settingsSchema.parse({});
+  const deleted = { rule: saved.rules[0], index: 0 };
+  const deletedRules = [deleted];
+  assert.equal(recoveryRuleUndoHint(deleted, [], [], []), "");
+
+  // The remote revision replaces this deleted rule with an unsupported definition.
+  const remote = viewRecovery(recoveryCatalog.schema.parse({
+    ...saved,
+    rules: [{ ...deleted.rule, definitionVersion: 3, futureData: { keep: true } }],
+  }));
+  const reservedRuleIds = remote.unavailable
+    .filter(entry => entry.collection === "rules" || entry.collection === "hookRules")
+    .map(entry => entry.key);
+  assert.deepEqual(reservedRuleIds, [deleted.rule.id]);
+  assert.ok(recoveryRuleUndoHint(deleted, [], [], reservedRuleIds));
+  assert.equal(undoDeletedRecoveryRule(deletedRules, [], [], reservedRuleIds), null);
+  assert.deepEqual(deletedRules, [deleted]);
+  assert.equal(undoDeletedRecoveryRule(deletedRules, [], [], [])?.rules[0], deleted.rule);
+});
+
+test("failure-rule undo retains original ordering, stack entries, collision checks, and rule limit", () => {
+  const template = settingsSchema.parse({}).rules[0];
+  const first = { ...template, id: "first" };
+  const middle = { ...template, id: "middle" };
+  const last = { ...template, id: "last" };
+  const earlierDeleted = { rule: { ...template, id: "earlier-delete" }, index: 0 };
+  const deleted = { rule: middle, index: 1 };
+  const stack = [earlierDeleted, deleted];
+  const current = [first, last];
+  const restored = undoDeletedRecoveryRule(stack, current, []);
+  assert.ok(restored);
+  assert.deepEqual(restored.rules, [first, middle, last]);
+  assert.deepEqual(restored.deletedRules, [earlierDeleted]);
+  assert.deepEqual(current, [first, last]);
+  assert.deepEqual(stack, [earlierDeleted, deleted]);
+
+  assert.deepEqual(undoDeletedRecoveryRule([{ ...deleted, index: 10 }], current, [])?.rules, [first, last, middle]);
+  assert.equal(undoDeletedRecoveryRule([], current, []), null);
+  assert.ok(recoveryRuleUndoHint(deleted, [middle], []));
+  assert.equal(undoDeletedRecoveryRule(stack, [middle], []), null);
+
+  const full = Array.from({ length: MAX_RECOVERY_RULES }, (_, i) => ({ ...template, id: `full-${i}` }));
+  assert.ok(recoveryRuleUndoHint(deleted, full, []).includes(String(MAX_RECOVERY_RULES)));
+  assert.equal(undoDeletedRecoveryRule(stack, full, []), null);
+  assert.equal(undoDeletedRecoveryRule(stack, full.slice(1), [])?.rules.length, MAX_RECOVERY_RULES);
+});
+
+test("ruleIdCollisionError and hookDraftIssues detect reserved, failure-rule, and event-rule ID collisions while ignoring self index", () => {
+  const failureRules = [{ id: "failed-1" }, { id: "failed-2" }];
+  const hookRules = [
+    makeRule({ id: "hook-1" }),
+    makeRule({ id: "hook-2" }),
+  ];
+  const reservedRuleIds = ["future-v10-rule"];
+
+  // Empty ID is deferred to schema validation on submit.
+  assert.equal(ruleIdCollisionError("", { rules: failureRules, hookRules, reservedRuleIds }), undefined);
+
+  // Reserved higher-version IDs are rejected across both manual failure and event rule edits.
+  assert.equal(
+    ruleIdCollisionError("future-v10-rule", { rules: failureRules, hookRules, reservedRuleIds }),
+    "该规则标识已被高版本保留规则占用，请换用其他标识。",
+  );
+
+  // Cross-collection and same-collection duplicates are rejected unless editing own unchanged index.
+  assert.equal(
+    ruleIdCollisionError("failed-1", { rules: failureRules, hookRules, reservedRuleIds }),
+    "规则标识必须唯一",
+  );
+  assert.equal(
+    ruleIdCollisionError("failed-1", { rules: failureRules, hookRules, reservedRuleIds, excludeRuleIndex: 0 }),
+    undefined,
+  );
+  assert.equal(
+    ruleIdCollisionError("hook-1", { rules: failureRules, hookRules, reservedRuleIds, excludeRuleIndex: 0 }),
+    "规则标识必须唯一",
+  );
+
+  // hookDraftIssues surfaces idIssue in both idIssue and all, while ignoring currentHookIndex.
+  const ownUnchanged = hookDraftIssues(hookRules[0], [], {
+    rules: failureRules,
+    hookRules,
+    reservedRuleIds,
+    currentHookIndex: 0,
+  });
+  assert.equal(ownUnchanged.idIssue, undefined);
+  assert.deepEqual(ownUnchanged.all, []);
+
+  const collidesFailure = hookDraftIssues(makeRule({ id: "failed-2" }), [], {
+    rules: failureRules,
+    hookRules,
+    reservedRuleIds,
+    currentHookIndex: 0,
+  });
+  assert.equal(collidesFailure.idIssue, "规则标识必须唯一");
+  assert.ok(collidesFailure.all.includes("规则标识必须唯一"));
+
+  const collidesHook = hookDraftIssues(makeRule({ id: "hook-2" }), [], {
+    rules: failureRules,
+    hookRules,
+    reservedRuleIds,
+    currentHookIndex: 0,
+  });
+  assert.equal(collidesHook.idIssue, "规则标识必须唯一");
+  assert.ok(collidesHook.all.includes("规则标识必须唯一"));
+
+  const collidesReserved = hookDraftIssues(makeRule({ id: "future-v10-rule" }), [], {
+    rules: failureRules,
+    hookRules,
+    reservedRuleIds,
+  });
+  assert.equal(collidesReserved.idIssue, "该规则标识已被高版本保留规则占用，请换用其他标识。");
+  assert.ok(collidesReserved.all.includes("该规则标识已被高版本保留规则占用，请换用其他标识。"));
 });

@@ -3,6 +3,7 @@ import { initialConditions, type RecoveryAction, type RecoveryRule } from "../sh
 import { canonicalType, chainIssue } from "../shared/action-bindings";
 import { actionParameterIssue, type HookAction, type HookRule, type ActionList } from "../shared/hook-actions";
 import { canonicalPredicate, conditionValueIssue, defaultTests, eventActions, fieldDefinition, operators, timings, type HookEvent, type Predicate } from "../shared/event-catalog";
+import { ruleIdCollisionError } from "./hook-editor-state";
 
 export function conditionIssue(event: HookEvent, test: Predicate) {
   if (!fieldDefinition(event, test.field)) return `此时机不提供字段 ${test.field}，请选择其他字段或删除条件。`;
@@ -23,7 +24,22 @@ export function missingThreshold(group: Predicate[], required: Predicate) {
   return !group.some(t => t.field === required.field && t.op === required.op && Number(t.value) > 0);
 }
 
-export function hookDraftIssues(rule: HookRule, lists: ActionList[]) {
+export type HookDraftIdScope = {
+  rules?: readonly { id: string }[];
+  hookRules?: readonly { id: string }[];
+  reservedRuleIds?: readonly string[];
+  currentHookIndex?: number;
+};
+
+export function hookDraftIssues(rule: HookRule, lists: ActionList[], idScope?: HookDraftIdScope) {
+  const idIssue = idScope
+    ? ruleIdCollisionError(rule.id, {
+        rules: idScope.rules,
+        hookRules: idScope.hookRules,
+        reservedRuleIds: idScope.reservedRuleIds,
+        excludeHookIndex: idScope.currentHookIndex,
+      })
+    : undefined;
   const conditions = (rule.tests ?? []).flatMap((group, i) => group.flatMap((test, j) => {
     const issue = conditionIssue(rule.event, test) ?? conditionValueIssue(test);
     return issue ? [`条件组 ${i + 1} 第 ${j + 1} 项：${issue}`] : [];
@@ -34,6 +50,7 @@ export function hookDraftIssues(rule: HookRule, lists: ActionList[]) {
     return issue ? [`步骤 ${i + 1}：${issue}`] : [];
   });
   const form: string[] = [];
+  if (!rule.providers.length) form.push("请填写会话引擎范围（填写 * 表示全部）。");
   const groups = rule.tests ?? [];
   const threshold = defaultTests(rule.event)[0]?.[0];
   if (threshold) {
@@ -47,7 +64,11 @@ export function hookDraftIssues(rule: HookRule, lists: ActionList[]) {
     const order = chainIssue(rule.event, actions);
     if (order) form.push(order);
   }
-  return { all: [...conditions, ...steps, ...form], form };
+  return {
+    all: [...(idIssue ? [idIssue] : []), ...conditions, ...steps, ...form],
+    form,
+    idIssue,
+  };
 }
 
 // The failed-turn form has its own condition language. Keep anything it cannot

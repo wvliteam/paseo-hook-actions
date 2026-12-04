@@ -1,3 +1,4 @@
+import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
@@ -13,6 +14,7 @@ export function RulePresetPicker({ selectedId, theme, compact, disabled = false,
   disabled?: boolean;
   onApply(preset: RulePreset): void;
 }) {
+  const { tx, locale } = useI18n();
   const [expanded, setExpanded] = useState(true);
   const closeMenu = useCloseRuleMenu();
   const colors = theme.colors;
@@ -22,16 +24,16 @@ export function RulePresetPicker({ selectedId, theme, compact, disabled = false,
     <View style={{ gap: 10, padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="从场景预设填充"
+        accessibilityLabel={tx("从场景预设填充")}
         accessibilityState={{ expanded }}
         aria-expanded={expanded}
         onPress={() => { closeMenu(); setExpanded(open => !open); }}
         style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
       >
         <View style={{ flex: 1, gap: 2 }}>
-          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>从场景预设快速填充</Text>
+          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{tx("从场景预设快速填充")}</Text>
           <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-            {activePreset ? `已套用：${activePreset.title}（可继续修改下方任意字段）` : "点击常见场景一键填充触发时机、条件与动作，再按需微调。"}
+            {activePreset ? tx("已套用：{{p0}}（可继续修改下方任意字段）", { p0: tx(activePreset.title) }) : tx("点击常见场景一键填充触发时机、条件与动作，再按需微调。")}
           </Text>
         </View>
         <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={15} color={colors.foregroundMuted} />
@@ -45,7 +47,7 @@ export function RulePresetPicker({ selectedId, theme, compact, disabled = false,
               <Pressable
                 key={preset.id}
                 accessibilityRole="button"
-                accessibilityLabel={"套用预设 " + preset.title}
+                accessibilityLabel={tx("套用预设 ") + tx(preset.title)}
                 accessibilityState={{ selected, disabled }}
                 aria-selected={selected}
                 disabled={disabled}
@@ -69,20 +71,20 @@ export function RulePresetPicker({ selectedId, theme, compact, disabled = false,
               >
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                   <Text numberOfLines={1} style={{ flex: 1, color: selected ? colors.accent : colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
-                    {preset.title}
+                    {tx(preset.title)}
                   </Text>
                   <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5, borderWidth: 1, borderColor: selected ? withAlpha(colors.accent, 0.35) : colors.border, backgroundColor: colors.surface1 }}>
                     <Text style={{ color: selected ? colors.accent : colors.foregroundMuted, fontSize: 10.5, fontWeight: "500" }}>
-                      {preset.eventLabel}
+                      {tx(preset.eventLabel)}
                     </Text>
                   </View>
                 </View>
                 <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
-                  {preset.summary}
+                  {tx(preset.summary)}
                 </Text>
                 {!!preset.hint && (
                   <Text style={{ color: selected ? colors.accent : colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-                    {preset.hint}
+                    {tx(preset.hint)}
                   </Text>
                 )}
               </Pressable>

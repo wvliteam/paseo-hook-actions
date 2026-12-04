@@ -1,3 +1,5 @@
+import { uiText } from "../shared/i18n";
+import { useI18n } from "./i18n";
 import { useState } from "react";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
@@ -25,32 +27,33 @@ const builtinToolMenuLabels: Record<typeof builtinToolNames[number], string> = {
   hook_status: "内置 · 添加规则状态查询工具",
 };
 
-function systemActions(event: Timing, targets: Target[]): Choice[] {
+function systemActions(event: Timing, targets: Target[], locale?: string): Choice[] {
+  const tx = (source: string) => uiText(source, locale);
   const allowed = new Set<ActionKind>(eventActions[event]);
   const toolChoices = builtinToolNames.map(name => ({
     value: name === "session_context" ? "system:tool" : `system:tool:${name}`,
-    label: builtinToolMenuLabels[name],
+    label: tx(builtinToolMenuLabels[name]),
     action: { type: "tool" as const, name },
-    toolDescription: `${builtinTools[name].description} 工具名：${name}。`,
+    toolDescription: tx(builtinTools[name].description) + tx(" 工具名：") + name + "。",
   }));
   const items: Array<{ value: string; label: string; action: HookAction; toolDescription?: string; openInline?: boolean }> = [
-    { value: "system:compact", label: "内置 · 压缩上下文", action: newAction("command") },
-    { value: "system:continue", label: "内置 · 发送接续提示", action: event === "failed" ? newAction("continue") : newHookAction("continue") },
-    { value: "system:prompt", label: "自定义 · 发送提示", action: newHookAction("prompt"), openInline: true },
-    { value: "system:note", label: "内置 · 添加时间线备注", action: newHookAction("note") },
-    { value: "system:notify", label: "自定义 · 发送 Webhook 通知", action: newHookAction("notify", targets), openInline: true },
-    { value: "system:metadata.set", label: "自定义 · 更新元数据", action: newHookAction("metadata.set"), openInline: true },
-    { value: "system:instruction", label: "内置 · 追加启动说明", action: newHookAction("instruction") },
-    { value: "system:env", label: "自定义 · 设置环境变量", action: newHookAction("env"), openInline: true },
+    { value: "system:compact", label: tx("内置 · 压缩上下文"), action: newAction("command") },
+    { value: "system:continue", label: tx("内置 · 发送接续提示"), action: event === "failed" ? newAction("continue") : newHookAction("continue") },
+    { value: "system:prompt", label: tx("自定义 · 发送提示"), action: newHookAction("prompt"), openInline: true },
+    { value: "system:note", label: tx("内置 · 添加时间线备注"), action: newHookAction("note") },
+    { value: "system:notify", label: tx("自定义 · 发送 Webhook 通知"), action: newHookAction("notify", targets), openInline: true },
+    { value: "system:metadata.set", label: tx("自定义 · 更新元数据"), action: newHookAction("metadata.set"), openInline: true },
+    { value: "system:instruction", label: tx("内置 · 追加启动说明"), action: newHookAction("instruction") },
+    { value: "system:env", label: tx("自定义 · 设置环境变量"), action: newHookAction("env"), openInline: true },
     ...toolChoices,
-    { value: "system:mcp", label: "自定义 · 添加 MCP 服务", action: newHookAction("mcp", targets), openInline: true },
-    { value: "system:deny", label: "内置 · 拒绝工具权限", action: newHookAction("permission") },
+    { value: "system:mcp", label: tx("自定义 · 添加 MCP 服务"), action: newHookAction("mcp", targets), openInline: true },
+    { value: "system:deny", label: tx("内置 · 拒绝工具权限"), action: newHookAction("permission") },
   ];
   return items
     .filter(item => allowed.has(canonicalType(item.action) as ActionKind))
     .map(({ toolDescription, ...choice }) => ({
       ...choice,
-      description: toolDescription ?? ((choice.value === "system:deny" ? "以拒绝应答当前工具权限请求。" : "") + actionChoice(choice.action.type).description),
+      description: toolDescription ?? ((choice.value === "system:deny" ? tx("以拒绝应答当前工具权限请求。") : "") + actionChoice(choice.action.type, locale).description),
     }));
 }
 
@@ -69,8 +72,9 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
   actions: HookAction[]; event: Timing; targets: Target[]; templates: ActionTemplate[];
   theme: PluginSurfaceProps["theme"]; disabled?: boolean; compact: boolean; change(actions: HookAction[]): void;
 }) {
+  const { tx, locale, builtin } = useI18n();
   const [editingStepId, setEditingStepId] = useState<string | null>(null);
-  const systems = systemActions(event, targets);
+  const systems = systemActions(event, targets, locale);
   const library = new Map(templates.map(entry => [shortcutIdFor(entry), entry]));
   const stored = actions.map((action, index) => ({ ...action, stepId: stepIdentity(action, index) }));
   const steps = stored.map(step => {
@@ -80,7 +84,7 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
   const issues = stored.map((step, index) => {
     if (step.shortcutId) {
       const entry = library.get(step.shortcutId);
-      if (!entry) return "引用的已保存动作已不可用，请重新选择。";
+      if (!entry) return tx("引用的已保存动作已不可用，请重新选择。");
       const issue = shortcutIssue(entry, targets);
       if (issue) return issue;
     }
@@ -90,8 +94,8 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
   const choices: Choice[] = [
     ...templates.filter(entry => !shortcutIssue(entry, targets)).map(template => ({
       value: "user:" + shortcutIdFor(template), label: template.name, action: template.action, template,
-      description: "已保存动作 · " + actionChoice(template.action.type).label + "。" + actionChoice(template.action.type).description +
-        " 适用时机：" + templateTimings.filter(timing => supportsAction(timing, template.action)).map(timing => eventNames[timing]).join("、") + "。",
+      description: tx("已保存动作 · ") + actionChoice(template.action.type, locale).label + "。" + actionChoice(template.action.type, locale).description +
+        tx(" 适用时机：") + templateTimings.filter(timing => supportsAction(timing, template.action)).map(timing => tx(eventNames[timing])).join("、") + "。",
     })),
     ...systems,
   ].filter(choice => !stepIssue(event, choice.action));
@@ -118,8 +122,8 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
       const entry = step.shortcutId && library.get(step.shortcutId);
       const system = !step.shortcutId && systems.find(choice => systemSignature(choice.action) === systemSignature(action));
       const selected = step.shortcutId ? "user:" + step.shortcutId : system ? system.value : "";
-      const display = entry ? entry.name : step.shortcutId ? "已保存动作已不可用" :
-        system ? system.label : "自定义 · " + (actionLabels[canonicalType(action)] ?? action.type);
+      const display = entry ? entry.name : step.shortcutId ? tx("已保存动作已不可用") :
+        system ? system.label : tx("自定义 · ") + (tx(actionLabels[canonicalType(action)]) ?? action.type);
       const options = replacements(i);
       const inlineEditable = !step.shortcutId && !isCompactAction(action);
       const isExpanded = inlineEditable && editingStepId === step.stepId;
@@ -129,7 +133,7 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>{i + 1}</Text>
           </View>
           <View style={{ flex: 1, minWidth: 150 }}>
-            <RuleSelect label="执行动作" value={selected} displayValue={display} description={actionChoice(action.type).description} options={options} disabled={disabled || !options.length} theme={theme}
+            <RuleSelect label={tx("执行动作")} value={selected} displayValue={display} description={actionChoice(action.type, locale).description} options={options} disabled={disabled || !options.length} theme={theme}
               onSelect={id => {
                 if (id === selected) return;
                 const choice = options.find(item => item.value === id);
@@ -140,32 +144,32 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
               }} />
           </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {inlineEditable && <RuleButton label={isExpanded ? "收起参数" : "编辑参数"} theme={theme} disabled={disabled}
+            {inlineEditable && <RuleButton label={isExpanded ? tx("收起参数") : tx("编辑参数")} theme={theme} disabled={disabled}
               onPress={() => setEditingStepId(isExpanded ? null : step.stepId)} />}
-            {!!step.shortcutId && !!entry && !isCompactAction(action) && <RuleButton label="转为内联编辑" theme={theme} disabled={disabled}
+            {!!step.shortcutId && !!entry && !isCompactAction(action) && <RuleButton label={tx("转为内联编辑")} theme={theme} disabled={disabled}
               onPress={() => {
                 change(stored.map((old, n) => n === i ? detachShortcutStep(action, step.stepId) : old));
                 setEditingStepId(step.stepId);
               }} />}
             {steps.length > 1 && <>
-              <RuleButton label="上移" theme={theme} disabled={disabled || i === 0 || !canPlaceActions(event, moved(steps, i, i - 1))} onPress={() => change(moved(stored, i, i - 1))} />
-              <RuleButton label="下移" theme={theme} disabled={disabled || i === steps.length - 1 || !canPlaceActions(event, moved(steps, i, i + 1))} onPress={() => change(moved(stored, i, i + 1))} />
+              <RuleButton label={tx("上移")} theme={theme} disabled={disabled || i === 0 || !canPlaceActions(event, moved(steps, i, i - 1))} onPress={() => change(moved(stored, i, i - 1))} />
+              <RuleButton label={tx("下移")} theme={theme} disabled={disabled || i === steps.length - 1 || !canPlaceActions(event, moved(steps, i, i + 1))} onPress={() => change(moved(stored, i, i + 1))} />
             </>}
-            {(steps.length > 1 || issues[i]) && <RuleButton label="删除" theme={theme} disabled={disabled} onPress={() => {
+            {(steps.length > 1 || issues[i]) && <RuleButton label={tx("删除")} theme={theme} disabled={disabled} onPress={() => {
               if (editingStepId === step.stepId) setEditingStepId(null);
               change(stored.filter((_, n) => i !== n));
             }} />}
           </View>
         </View>
-        {!!issues[i] && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12 }}>步骤 {i + 1} · {issues[i]}</Text>}
+        {!!issues[i] && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{tx("步骤")}{i + 1} · {builtin(issues[i] || "")}</Text>}
         {isExpanded && <View style={{ paddingTop: 6, borderTopWidth: 1, borderColor: theme.colors.border }}>
           <ActionParameters action={action} targets={targets} theme={theme}
             change={updated => change(stored.map((old, n) => n === i ? { ...updated, stepId: step.stepId } : old))} />
         </View>}
-        {!isExpanded && (!step.shortcutId || entry) && <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>{shortcutSummary(action)}</Text>}
+        {!isExpanded && (!step.shortcutId || entry) && <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>{shortcutSummary(action, locale)}</Text>}
       </RuleCard>;
     })}
-    {appendChoices.length > 0 && <RuleSelect label="添加动作" buttonText="＋ 添加动作" value="" options={appendChoices} theme={theme} disabled={disabled}
+    {appendChoices.length > 0 && <RuleSelect label={tx("添加动作")} buttonText={tx("＋ 添加动作")} value="" options={appendChoices} theme={theme} disabled={disabled}
       onSelect={id => {
         const choice = appendChoices.find(item => item.value === id);
         if (choice) {

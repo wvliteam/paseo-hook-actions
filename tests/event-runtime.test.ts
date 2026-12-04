@@ -1,0 +1,1142 @@
+import assert from "node:assert/strict";
+import { access, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import test, { type TestContext } from "node:test";
+import type { PaseoApi, PaseoAgent } from "@getpaseo/client";
+import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import { Controller } from "../server/controller";
+import { EventRuntime } from "../server/event-runtime";
+import { HookRunner, requestLane } from "../server/hook-runner";
+import { hash, Store, writeAtomic } from "../server/store";
+import { settingsSchema, type RecoverySettings } from "../shared/contracts";
+import { PERMISSION_FIELDS_VERSION } from "../shared/event-projection";
+
+const baseAgent: PluginHookAgent = {
+  id: "agent-er-1",
+  provider: "codex",
+  workspaceId: "ws-1",
+  cwd: "/tmp",
+  title: "test",
+  background: false,
+  parentAgentId: null,
+  metadata: {},
+};
+
+async function until(check: () => boolean | Promise<boolean>, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await delay(10);
+  }
+  assert.fail("condition timed out");
+}
+
+function gate() {
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  return { waiting, release };
+}
+
+function makeRuntime(
+  t: TestContext,
+  dir: string,
+  config: RecoverySettings,
+  options: {
+    refresh?: () => Promise<{ agent: PaseoAgent } | null>;
+    list?: PaseoApi["agents"]["list"];
+    notes?: string[];
+    respondToPermission?: () => Promise<void>;
+  } = {},
+) {
+  const store = new Store(dir);
+  const settings = async () => config;
+  const controller = new Controller(store, settings);
+  const runner = new HookRunner(store, settings, () => false);
+  const eventsDir = join(dir, "events");
+  const runtime = new EventRuntime(eventsDir, runner, controller, settings);
+  const notes = options.notes ?? [];
+  const snapshot = {
+    ...baseAgent,
+    status: "idle",
+    activeTurn: null,
+    pendingPermissions: [],
+    archivedAt: null,
+  } as unknown as PaseoAgent;
+
+  const handle = {
+    refresh: options.refresh ?? (async () => ({ agent: snapshot })),
+    respondToPermission: options.respondToPermission ?? (async () => {}),
+    subscribe: () => () => {},
+    timeline: {
+      append: async (row: { kind: string; data: { text?: string } }) => {
+        if (row.kind === "hook-note" && typeof row.data.text === "string") notes.push(row.data.text);
+      },
+      subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+      refetch: async () => ({ entries: [], window: { maxSeq: 0 }, epoch: "e" }),
+    },
+  };
+  const api = {
+    agents: {
+      ref: () => handle,
+      list: options.list ?? (async () => ({ entries: [], pageInfo: { nextCursor: null } })),
+    },
+  } as unknown as PaseoApi;
+  runtime.connect(api);
+  t.after(async () => {
+    await Promise.all([runtime.stop(), runner.stop(), controller.dispose()]);
+  });
+  return { store, controller, runner, runtime, eventsDir, notes, snapshot };
+}
+
+test("schedule forgets slowTurn reminder immediately on permanent not-found error and retries transient errors", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-schedule-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const config = settingsSchema.parse({
+    rules: [],
+    hookRules: [
+      {
+        id: "slow-turn",
+        event: "slowTurn",
+        enabled: true,
+        providers: ["*"],
+        tests: [[{ field: "wait.minutes", op: "gte", value: 0.0002 }]],
+        actions: [{ type: "note", text: "slow turn" }],
+      },
+      {
+        id: "slow-req",
+        event: "slowRequest",
+        enabled: true,
+        providers: ["*"],
+        tests: [[{ field: "wait.minutes", op: "gte", value: 0.0002 }]],
+        actions: [{ type: "note", text: "slow request" }],
+      },
+    ],
+  });
+
+  // 1. Permanent "会话不存在" error forgets reminder instead of re-arming 30s timer
+  let missingRefreshes = 0;
+  const missing = makeRuntime(t, join(dir, "missing"), config, {
+    refresh: async () => {
+      missingRefreshes++;
+      return null;
+    },
+  });
+  await missing.runtime.started({ agent: baseAgent, turnId: "turn-gone" });
+  const missingRemindersDir = join(missing.eventsDir, "reminders");
+  await until(async () => missingRefreshes >= 1 && (await readdir(missingRemindersDir)).length === 0);
+  assert.equal((missing.runtime as unknown as { timers: Map<string, unknown> }).timers.size, 0);
+
+  // 2. Transient refresh error keeps the reminder and re-arms the 30s retry timer
+  let transientRefreshes = 0;
+  const transient = makeRuntime(t, join(dir, "transient"), config, {
+    refresh: async () => {
+      transientRefreshes++;
+      throw new Error("temporary network timeout");
+    },
+  });
+  await transient.runtime.permission({
+    agent: baseAgent,
+    request: { id: "req-1", kind: "tool", name: "read", provider: "codex" },
+  });
+  const transientRemindersDir = join(transient.eventsDir, "reminders");
+  await until(() => transientRefreshes >= 1 && (transient.runtime as unknown as { timers: Map<string, unknown> }).timers.size === 1);
+  assert.equal((await readdir(transientRemindersDir)).filter(name => name.endsWith(".json")).length, 1);
+});
+
+test("settingsChanged stops on repeating nextCursor and observes idle agents for contextHigh", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-list-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const config = settingsSchema.parse({
+    rules: [],
+    hookRules: [
+      {
+        id: "ctx-high",
+        event: "contextHigh",
+        enabled: true,
+        providers: ["*"],
+        tests: [[{ field: "context.percent", op: "gte", value: 80 }]],
+        actions: [{ type: "note", text: "idle-context-high" }],
+      },
+    ],
+  });
+
+  const idleAgent = {
+    ...baseAgent,
+    id: "idle-agent-1",
+    status: "idle",
+    lastUsage: { contextWindowUsedTokens: 90, contextWindowMaxTokens: 100 },
+  } as unknown as PaseoAgent;
+
+  const listCalls: Array<{ cursor?: string; statuses?: string[] }> = [];
+  const runtimeSetup = makeRuntime(t, dir, config, {
+    refresh: async () => ({ agent: idleAgent }),
+    list: (async (opts?: { page?: { cursor?: string }; filter?: { statuses?: string[] } }) => {
+      const cursor = opts?.page?.cursor;
+      listCalls.push({ cursor, statuses: opts?.filter?.statuses });
+      if (!cursor) {
+        return {
+          entries: [{ agent: idleAgent }],
+          pageInfo: { nextCursor: "stuck-cursor" },
+        };
+      }
+      return {
+        entries: [],
+        pageInfo: { nextCursor: "stuck-cursor" },
+      };
+    }) as unknown as PaseoApi["agents"]["list"],
+  });
+
+  await until(() => runtimeSetup.notes.includes("idle-context-high"));
+  assert.equal(listCalls.length, 2, "pagination must break when nextCursor === cursor");
+  assert.deepEqual(listCalls[0].statuses, ["running", "idle"]);
+  assert.equal(listCalls[1].cursor, "stuck-cursor");
+  await Promise.all([runtimeSetup.runtime.stop(), runtimeSetup.runner.stop(), runtimeSetup.controller.dispose()]);
+});
+
+test("opened/closed persists openId across plugin restarts and cleans up openIds and opens/", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-open-close-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const config = settingsSchema.parse({
+    rules: [],
+    hookRules: [
+      {
+        id: "on-close",
+        event: "closed",
+        enabled: true,
+        providers: ["*"],
+        actions: [{ type: "note", text: "session-closed" }],
+      },
+    ],
+  });
+
+  const notes: string[] = [];
+  const first = makeRuntime(t, dir, config, { notes });
+  await first.runtime.opened(baseAgent.id);
+  const opensDir = join(first.eventsDir, "opens");
+  assert.equal((first.runtime as unknown as { openIds: Map<string, string> }).openIds.has(baseAgent.id), true);
+  assert.equal((await readdir(opensDir)).filter(name => name.endsWith(".json")).length, 1);
+  await first.runtime.stop();
+  await first.runner.stop();
+  await first.controller.dispose();
+
+  // First restart + close uses persisted openId and removes both openIds entry and opens/ file
+  const second = makeRuntime(t, dir, config, { notes });
+  await second.runtime.closed(baseAgent);
+  assert.equal(notes.length, 1);
+  assert.equal((second.runtime as unknown as { openIds: Map<string, string> }).openIds.has(baseAgent.id), false);
+  assert.equal((await readdir(opensDir)).filter(name => name.endsWith(".json")).length, 0);
+
+  // Second open -> restart -> close gets a fresh openId (does not collide on "initial" or first id)
+  await second.runtime.opened(baseAgent.id);
+  await second.runtime.stop();
+  await second.runner.stop();
+  await second.controller.dispose();
+
+  const third = makeRuntime(t, dir, config, { notes });
+  await third.runtime.closed(baseAgent);
+  assert.equal(notes.length, 2);
+  assert.equal((await third.runner.history(baseAgent.id)).filter(r => r.event === "closed").length, 2);
+
+  // In-process open -> close clears openIds map and opens/ file
+  const other = { ...baseAgent, id: "agent-er-2" };
+  await third.runtime.opened(other.id);
+  assert.equal((third.runtime as unknown as { openIds: Map<string, string> }).openIds.has(other.id), true);
+  await third.runtime.closed(other);
+  assert.equal((third.runtime as unknown as { openIds: Map<string, string> }).openIds.has(other.id), false);
+  assert.equal((await readdir(opensDir)).filter(name => name.endsWith(".json")).length, 0);
+
+  // Direct close without prior open falls back to "initial" and deduplicates repeats
+  const direct = { ...baseAgent, id: "agent-er-3" };
+  await third.runtime.closed(direct);
+  await third.runtime.closed(direct);
+  assert.equal((await third.runner.history(direct.id)).filter(r => r.event === "closed").length, 1);
+});
+
+test("HookRunner.open matches shared actionLists consistently", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-hr-open-list-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const store = new Store(dir);
+  const config = settingsSchema.parse({
+    enabled: true,
+    actionLists: [
+      {
+        id: "shared-open",
+        name: "shared-open",
+        revision: 2,
+        actions: [{ type: "env", key: "FROM_ACTION_LIST", value: "yes" }],
+      },
+    ],
+    hookRules: [
+      {
+        id: "startup-from-list",
+        event: "create",
+        enabled: true,
+        providers: ["*"],
+        workspaceIds: ["ws-1"],
+        actions: [],
+        actionListId: "shared-open",
+      },
+    ],
+  });
+  const runner = new HookRunner(store, async () => config, () => false);
+  t.after(() => runner.stop());
+
+  const request: PluginSessionOpenRequest = {
+    ...baseAgent,
+    agentId: baseAgent.id,
+    reason: "create",
+    purpose: "interactive",
+    labels: {},
+    tools: [],
+    mcpServers: {},
+    env: { EXISTING: "1" },
+  };
+  const updated = await runner.open(request);
+  assert.deepEqual(updated?.env, { EXISTING: "1", FROM_ACTION_LIST: "yes" });
+});
+
+test("EventRuntime.pruneMaintenance cleans expired requests and inactive agent files while protecting open/active/legacy state", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-maintenance-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const oldDate = new Date(now - 35 * 86400000);
+  const freshDate = new Date(now - 5 * 86400000);
+
+  const agentSnapshots = new Map<string, PaseoAgent | null>([
+    ["agent-open", { ...baseAgent, id: "agent-open", status: "idle", archivedAt: null } as unknown as PaseoAgent],
+    ["agent-closed", { ...baseAgent, id: "agent-closed", status: "closed", archivedAt: null } as unknown as PaseoAgent],
+    ["agent-archived", { ...baseAgent, id: "agent-archived", status: "idle", archivedAt: "2026-01-01T00:00:00Z" } as unknown as PaseoAgent],
+    ["agent-missing", null],
+  ]);
+
+  // Threshold 60 days (86400 min) ensures restore() keeps a 35-day-old slowRequest reminder armed in this.timers.
+  const config = settingsSchema.parse({
+    enabled: true,
+    hookRules: [
+      {
+        id: "slow-req-keep",
+        event: "slowRequest",
+        enabled: true,
+        providers: ["*"],
+        tests: [[{ field: "wait.minutes", op: "gte", value: 86400 }]],
+        actions: [{ type: "note", text: "slow" }],
+      },
+    ],
+  });
+  const store = new Store(dir);
+  const settings = async () => config;
+  const controller = new Controller(store, settings);
+  const runner = new HookRunner(store, settings, () => false);
+  const eventsDir = join(dir, "events");
+  const runtime = new EventRuntime(eventsDir, runner, controller, settings);
+  t.after(async () => {
+    await Promise.all([runtime.stop(), runner.stop(), controller.dispose()]);
+  });
+
+  // Seed files BEFORE connecting API to verify unconnected mode only prunes requests/.
+  const reqOrphan = join(eventsDir, "requests", hash(JSON.stringify(["agent-closed", "req-orphan"])) + ".json");
+  const reqProtectedByReminder = join(eventsDir, "requests", hash(JSON.stringify(["agent-open", "req-active"])) + ".json");
+  const reqFresh = join(eventsDir, "requests", hash(JSON.stringify(["agent-closed", "req-fresh"])) + ".json");
+  await writeAtomic(reqOrphan, { done: true });
+  await writeAtomic(reqProtectedByReminder, { done: false });
+  await writeAtomic(reqFresh, { done: false });
+  await utimes(reqOrphan, oldDate, oldDate);
+  await utimes(reqProtectedByReminder, oldDate, oldDate);
+  await utimes(reqFresh, freshDate, freshDate);
+
+  const remOpen = join(eventsDir, "reminders", hash(JSON.stringify(["agent-open", "slowRequest", "req-active"])) + ".json");
+  await writeAtomic(remOpen, { agent: { id: "agent-open" }, event: "slowRequest", id: "req-active", start: now - 35 * 86400000, facts: {} });
+  await utimes(remOpen, oldDate, oldDate);
+
+  const usageOpen = join(eventsDir, "usage", hash("agent-open") + ".json");
+  const usageArchived = join(eventsDir, "usage", hash("agent-archived") + ".json");
+  const usageLegacy = join(eventsDir, "usage", hash("agent-legacy") + ".json");
+  await writeAtomic(usageOpen, { agentId: "agent-open", rule: "r1", id: "u1" });
+  await writeAtomic(usageArchived, { agentId: "agent-archived", rule: "r1", id: "u2" });
+  await writeAtomic(usageLegacy, { rule: "r1", id: "u3" });
+  await utimes(usageOpen, oldDate, oldDate);
+  await utimes(usageArchived, oldDate, oldDate);
+  await utimes(usageLegacy, oldDate, oldDate);
+
+  const openActive = join(eventsDir, "opens", hash("agent-open") + ".json");
+  const openClosed = join(eventsDir, "opens", hash("agent-closed") + ".json");
+  const openMissing = join(eventsDir, "opens", hash("agent-missing") + ".json");
+  const openLegacy = join(eventsDir, "opens", hash("agent-legacy") + ".json");
+  await writeAtomic(openActive, { id: "o1", agentId: "agent-open", updatedAt: now });
+  await writeAtomic(openClosed, { id: "o2", agentId: "agent-closed", updatedAt: now });
+  await writeAtomic(openMissing, { agentId: "agent-missing", openId: "o3", updatedAt: now });
+  await writeAtomic(openLegacy, { id: "o-legacy" });
+  await utimes(openActive, oldDate, oldDate);
+  await utimes(openClosed, oldDate, oldDate);
+  await utimes(openMissing, oldDate, oldDate);
+  await utimes(openLegacy, oldDate, oldDate);
+
+  // Without API connected, only orphan expired requests/ is pruned.
+  const preConnect = await runtime.pruneMaintenance({ now });
+  assert.deepEqual(preConnect, { requests: 1, reminders: 0, usage: 0, opens: 0 });
+  await assert.rejects(() => access(reqOrphan));
+  await assert.doesNotReject(() => access(reqProtectedByReminder));
+  await assert.doesNotReject(() => access(usageArchived));
+  await assert.doesNotReject(() => access(openClosed));
+
+  // Connect API -> restore() arms remOpen in this.timers.
+  const api = {
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => {
+          const agent = agentSnapshots.get(id);
+          return agent ? { agent } : null;
+        },
+        subscribe: () => () => {},
+        timeline: {
+          append: async () => {},
+          subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+          refetch: async () => ({ entries: [], window: { maxSeq: 0 }, epoch: "e" }),
+        },
+      }),
+      list: async () => ({ entries: [], pageInfo: { nextCursor: null } }),
+    },
+  } as unknown as PaseoApi;
+  runtime.connect(api);
+  await (runtime as unknown as { changes: Promise<void> }).changes;
+  assert.equal((runtime as unknown as { timers: Map<string, unknown> }).timers.has(remOpen), true);
+
+  // Orphaned reminders expire; unresolved request facts survive their removal.
+  const remClosed = join(eventsDir, "reminders", hash(JSON.stringify(["agent-closed", "slowRequest", "req-closed"])) + ".json");
+  const reqClosed = join(eventsDir, "requests", hash(JSON.stringify(["agent-closed", "req-closed"])) + ".json");
+  const remMissing = join(eventsDir, "reminders", hash(JSON.stringify(["agent-missing", "slowTurn", "turn-2"])) + ".json");
+  await writeAtomic(remClosed, { agent: { id: "agent-closed" }, event: "slowRequest", id: "req-closed", start: now - 35 * 86400000, facts: {} });
+  await writeAtomic(reqClosed, { done: false });
+  await writeAtomic(remMissing, { agent: { id: "agent-missing" }, event: "slowTurn", id: "turn-2", start: now - 35 * 86400000, facts: {} });
+  await utimes(remClosed, oldDate, oldDate);
+  await utimes(reqClosed, oldDate, oldDate);
+  await utimes(remMissing, oldDate, oldDate);
+
+  const postConnect = await runtime.pruneMaintenance({ now });
+  assert.deepEqual(postConnect, { requests: 0, reminders: 2, usage: 1, opens: 2 });
+
+  // Open agent files, fresh requests, reminder-protected request, and legacy files without agentId MUST survive.
+  await assert.doesNotReject(() => access(reqProtectedByReminder));
+  await assert.doesNotReject(() => access(reqFresh));
+  await assert.doesNotReject(() => access(remOpen));
+  await assert.doesNotReject(() => access(usageOpen));
+  await assert.doesNotReject(() => access(usageLegacy));
+  await assert.doesNotReject(() => access(openActive));
+  await assert.doesNotReject(() => access(openLegacy));
+
+  // Closed, archived, and missing agent state can expire without dropping unresolved facts.
+  await assert.rejects(() => access(remClosed));
+  await assert.doesNotReject(() => access(reqClosed));
+  await assert.rejects(() => access(remMissing));
+  await assert.rejects(() => access(usageArchived));
+  await assert.rejects(() => access(openClosed));
+  await assert.rejects(() => access(openMissing));
+});
+
+test("EventRuntime persists agentId in opens/ and usage/, and HookRunner periodic maintenance invokes runtime.pruneMaintenance cleanly", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-periodic-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const config = settingsSchema.parse({
+    enabled: true,
+    hookRules: [
+      {
+        id: "ctx-high-persist",
+        event: "contextHigh",
+        enabled: true,
+        providers: ["*"],
+        tests: [[{ field: "context.percent", op: "gte", value: 80 }]],
+        actions: [{ type: "note", text: "high-usage" }],
+      },
+    ],
+  });
+  const highUsageAgent = {
+    ...baseAgent,
+    status: "idle",
+    archivedAt: null,
+    lastUsage: { contextWindowUsedTokens: 90, contextWindowMaxTokens: 100 },
+  } as unknown as PaseoAgent;
+  const setup = makeRuntime(t, dir, config, {
+    refresh: async () => ({ agent: highUsageAgent }),
+  });
+
+  await setup.runtime.opened(baseAgent.id);
+  const openRaw = JSON.parse(await readFile(join(setup.eventsDir, "opens", hash(baseAgent.id) + ".json"), "utf8")) as {
+    id?: string;
+    agentId?: string;
+    updatedAt?: number;
+  };
+  assert.equal(openRaw.agentId, baseAgent.id);
+  assert.ok(typeof openRaw.id === "string" && openRaw.id.length > 0);
+  assert.ok(typeof openRaw.updatedAt === "number");
+
+  await setup.runtime.watch(baseAgent);
+  await until(() => setup.notes.includes("high-usage"));
+  const usageRaw = JSON.parse(await readFile(join(setup.eventsDir, "usage", hash(baseAgent.id) + ".json"), "utf8")) as {
+    agentId?: string;
+    rule?: string;
+    id?: string;
+  };
+  assert.equal(usageRaw.agentId, baseAgent.id);
+  assert.equal(usageRaw.rule, "ctx-high-persist");
+  assert.ok(typeof usageRaw.id === "string" && usageRaw.id.length > 0);
+
+  // Seed an expired orphan request and verify an active open agent's usage/opens files are NOT pruned even if old.
+  const orphanReq = join(setup.eventsDir, "requests", "orphan.json");
+  await writeAtomic(orphanReq, { done: true });
+  const oldDate = new Date(Date.now() - 35 * 86400000);
+  await utimes(orphanReq, oldDate, oldDate);
+  await utimes(join(setup.eventsDir, "opens", hash(baseAgent.id) + ".json"), oldDate, oldDate);
+  await utimes(join(setup.eventsDir, "usage", hash(baseAgent.id) + ".json"), oldDate, oldDate);
+
+  let maintenanceCalls = 0;
+  let resolveSecondCall!: () => void;
+  const secondCallDone = new Promise<void>(resolve => { resolveSecondCall = resolve; });
+
+  setup.runner.startMaintenance(15, 10, async () => {
+    maintenanceCalls++;
+    if (maintenanceCalls === 1) throw new Error("transient maintenance error");
+    await setup.runtime.pruneMaintenance();
+    if (maintenanceCalls === 2) resolveSecondCall();
+  });
+
+  await secondCallDone;
+  await setup.runner.stop();
+  const callsAtStop = maintenanceCalls;
+
+  await assert.rejects(() => access(orphanReq), "periodic maintenance must prune expired EventRuntime requests");
+  await assert.doesNotReject(() => access(join(setup.eventsDir, "opens", hash(baseAgent.id) + ".json")));
+  await assert.doesNotReject(() => access(join(setup.eventsDir, "usage", hash(baseAgent.id) + ".json")));
+  await delay(50);
+  assert.equal(maintenanceCalls, callsAtStop, "no periodic maintenance calls may fire after stop()");
+});
+
+test("EventRuntime preserves unresolved requests across restore() and maintenance even for inactive agents", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-pending-req-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const oldDate = new Date(now - 35 * 86400000);
+
+  const agentSnapshots = new Map<string, PaseoAgent | null>([
+    ["agent-open", { ...baseAgent, id: "agent-open", status: "idle", archivedAt: null } as unknown as PaseoAgent],
+    ["agent-closed", { ...baseAgent, id: "agent-closed", status: "closed", archivedAt: null } as unknown as PaseoAgent],
+    ["agent-archived", { ...baseAgent, id: "agent-archived", status: "idle", archivedAt: "2026-01-01T00:00:00Z" } as unknown as PaseoAgent],
+    ["agent-missing", null],
+  ]);
+
+  // Configure ONLY a resolved rule (no slowRequest rule, so no reminder file is ever created).
+  const config = settingsSchema.parse({
+    enabled: true,
+    hookRules: [
+      {
+        id: "resolved-bash-push",
+        event: "resolved",
+        enabled: true,
+        providers: ["*"],
+        tests: [[
+          { field: "tool.name", op: "equal", value: "bash" },
+          { field: "request.command", op: "contains", value: "git push" },
+        ]],
+        actions: [{ type: "note", text: "resolved-note" }],
+      },
+    ],
+  });
+
+  const store = new Store(dir);
+  const settings = async () => config;
+  const controller = new Controller(store, settings);
+  const runner = new HookRunner(store, settings, () => false);
+  const eventsDir = join(dir, "events");
+  const runtime = new EventRuntime(eventsDir, runner, controller, settings);
+  const notes: string[] = [];
+  t.after(async () => {
+    await Promise.all([runtime.stop(), runner.stop(), controller.dispose()]);
+  });
+
+  const api = {
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => {
+          const agent = agentSnapshots.get(id);
+          return agent ? { agent } : null;
+        },
+        subscribe: () => () => {},
+        timeline: {
+          append: async (row: { kind: string; data: { text?: string } }) => {
+            if (row.kind === "hook-note" && typeof row.data.text === "string") notes.push(row.data.text);
+          },
+          subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+          refetch: async () => ({ entries: [], window: { maxSeq: 0 }, epoch: "e" }),
+        },
+      }),
+      list: async () => ({ entries: [], pageInfo: { nextCursor: null } }),
+    },
+  } as unknown as PaseoApi;
+
+  runtime.connect(api);
+  await (runtime as unknown as { changes: Promise<void> }).changes;
+
+  const openAgent = { ...baseAgent, id: "agent-open" };
+  await runtime.permission({
+    agent: openAgent,
+    request: { id: "req-open", kind: "tool", name: "bash", provider: "codex", input: { command: "git push origin main" } },
+  });
+
+  const remindersDir = join(eventsDir, "reminders");
+  const reminderFiles = await readdir(remindersDir).catch(() => [] as string[]);
+  assert.equal(reminderFiles.filter(name => name.endsWith(".json")).length, 0);
+
+  const reqOpenPath = join(eventsDir, "requests", hash(JSON.stringify(["agent-open", "req-open"])) + ".json");
+  const reqOpenInitial = JSON.parse(await readFile(reqOpenPath, "utf8")) as {
+    agentId?: string;
+    requestId?: string;
+    done?: boolean;
+    facts?: Record<string, unknown>;
+  };
+  assert.equal(reqOpenInitial.agentId, "agent-open");
+  assert.equal(reqOpenInitial.requestId, "req-open");
+  assert.equal(reqOpenInitial.done, false);
+  assert.equal(reqOpenInitial.facts?.["tool.name"], "bash");
+  assert.equal(reqOpenInitial.facts?.["request.command"], "git push origin main");
+  await utimes(reqOpenPath, oldDate, oldDate);
+
+  // Seed additional >30-day request snapshots without reminders.
+  const reqClosedPending = join(eventsDir, "requests", hash(JSON.stringify(["agent-closed", "req-closed-pending"])) + ".json");
+  const reqArchivedPending = join(eventsDir, "requests", hash(JSON.stringify(["agent-archived", "req-archived-pending"])) + ".json");
+  const reqMissingPending = join(eventsDir, "requests", hash(JSON.stringify(["agent-missing", "req-missing-pending"])) + ".json");
+  const reqLegacyPending = join(eventsDir, "requests", hash(JSON.stringify(["legacy-agent", "req-legacy"])) + ".json");
+  const reqDone = join(eventsDir, "requests", hash(JSON.stringify(["agent-open", "req-done"])) + ".json");
+  const reqCorrupt = join(eventsDir, "requests", "corrupt.json");
+
+  await writeAtomic(reqClosedPending, { agentId: "agent-closed", requestId: "req-closed-pending", done: false, facts: {} });
+  await writeAtomic(reqArchivedPending, { agentId: "agent-archived", requestId: "req-archived-pending", done: false, facts: {} });
+  await writeAtomic(reqMissingPending, { agentId: "agent-missing", requestId: "req-missing-pending", done: false, facts: {} });
+  await writeAtomic(reqLegacyPending, { done: false, facts: { "tool.name": "bash" } });
+  await writeAtomic(reqDone, { agentId: "agent-open", requestId: "req-done", done: true, facts: {} });
+  await writeFile(reqCorrupt, "{not-json", "utf8");
+
+  for (const path of [reqClosedPending, reqArchivedPending, reqMissingPending, reqLegacyPending, reqDone, reqCorrupt]) {
+    await utimes(path, oldDate, oldDate);
+  }
+
+  // restore() via settingsChanged() must prune expired done:true, while preserving all pending/corrupt files.
+  runtime.settingsChanged(config);
+  await (runtime as unknown as { changes: Promise<void> }).changes;
+
+  await assert.rejects(() => access(reqDone));
+  for (const path of [reqOpenPath, reqClosedPending, reqArchivedPending, reqMissingPending, reqLegacyPending, reqCorrupt]) {
+    await assert.doesNotReject(() => access(path));
+  }
+
+  // There is no finite deadline for permission.after; inactive and legacy facts remain joined.
+  const pruned = await runtime.pruneMaintenance({ now });
+  assert.deepEqual(pruned, { requests: 0, reminders: 0, usage: 0, opens: 0 });
+
+  await assert.doesNotReject(() => access(reqClosedPending));
+  await assert.doesNotReject(() => access(reqArchivedPending));
+  await assert.doesNotReject(() => access(reqMissingPending));
+  await assert.doesNotReject(() => access(reqOpenPath));
+  await assert.doesNotReject(() => access(reqLegacyPending));
+  await assert.doesNotReject(() => access(reqCorrupt));
+
+  // Subsequent resolved() still receives preserved request.* facts and executes the resolved rule.
+  await runtime.resolved({ agent: openAgent, requestId: "req-open", resolution: { behavior: "allow" } });
+  assert.deepEqual(notes, ["resolved-note"]);
+
+  const reqOpenAfter = JSON.parse(await readFile(reqOpenPath, "utf8")) as {
+    agentId?: string;
+    requestId?: string;
+    done?: boolean;
+    facts?: Record<string, unknown>;
+  };
+  assert.equal(reqOpenAfter.agentId, "agent-open");
+  assert.equal(reqOpenAfter.requestId, "req-open");
+  assert.equal(reqOpenAfter.done, true);
+  assert.equal(reqOpenAfter.facts?.["request.command"], "git push origin main");
+});
+
+test("pruneMaintenance does not deadlock or delete expired pending request when requestLane is blocked by resolved()", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-lane-race-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const config = settingsSchema.parse({
+    enabled: true,
+    hookRules: [
+      {
+        id: "request-command",
+        enabled: true,
+        event: "resolved",
+        providers: ["*"],
+        tests: [[{ field: "request.command", op: "equal", value: "git status" }]],
+        actions: [{ type: "note", text: "command-specific" }],
+      },
+      {
+        id: "fallback",
+        enabled: true,
+        event: "resolved",
+        providers: ["*"],
+        actions: [{ type: "note", text: "fallback" }],
+      },
+    ],
+  });
+
+  const closedSnapshot = {
+    ...baseAgent,
+    status: "closed",
+    archivedAt: null,
+    activeTurn: null,
+    pendingPermissions: [],
+  } as unknown as PaseoAgent;
+  const setup = makeRuntime(t, dir, config, {
+    refresh: async () => ({ agent: closedSnapshot }),
+  });
+
+  const requestId = "old-permission";
+  await setup.runtime.closed(baseAgent);
+
+  const reqPath = join(setup.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, requestId])) + ".json");
+  await writeAtomic(reqPath, {
+    agentId: baseAgent.id,
+    requestId,
+    done: false,
+    facts: {
+      "request.id": requestId,
+      "request.kind": "tool",
+      "request.command": "git status",
+      $requestFieldsVersion: PERMISSION_FIELDS_VERSION,
+    },
+  });
+  const oldDate = new Date(Date.now() - 31 * 86400000);
+  await utimes(reqPath, oldDate, oldDate);
+
+  let releaseLane!: () => void;
+  const gate = new Promise<void>(resolve => { releaseLane = resolve; });
+  const runtimePrivate = setup.runtime as unknown as {
+    enqueue(agent: string, fn: (signal: AbortSignal) => Promise<void>, lane?: string, observeAfterCancel?: boolean): Promise<void>;
+  };
+  const ahead = runtimePrivate.enqueue(baseAgent.id, async () => gate, requestLane(baseAgent.id, requestId));
+  const resolvedPromise = setup.runtime.resolved({ agent: baseAgent, requestId, resolution: { behavior: "allow" } });
+
+  // Must return immediately without deadlocking on requestLane, and must preserve the request file.
+  const maintenance = await setup.runtime.pruneMaintenance();
+  assert.equal(maintenance.requests, 0);
+  await assert.doesNotReject(() => access(reqPath));
+
+  releaseLane();
+  await Promise.all([ahead, resolvedPromise]);
+
+  assert.deepEqual(setup.notes, ["command-specific"]);
+  const stored = JSON.parse(await readFile(reqPath, "utf8")) as { done?: boolean; facts?: Record<string, unknown> };
+  assert.equal(stored.done, true);
+  assert.equal(stored.facts?.["request.command"], "git status");
+});
+
+test("settled request pruning re-verifies inside requestLane after a late resolved callback refreshes the snapshot", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-done-mid-read-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = settingsSchema.parse({ enabled: true, hookRules: [{
+    id: "resolved-rule", enabled: true, event: "resolved", providers: ["*"],
+    tests: [[{ field: "request.command", op: "equal", value: "git status" }]],
+    actions: [{ type: "note", text: "late-original-facts" }],
+  }] });
+  const setup = makeRuntime(t, dir, config);
+  await (setup.runtime as unknown as { changes: Promise<void> }).changes;
+  const requestId = "expired-done";
+  const path = join(setup.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, requestId])) + ".json");
+  await writeAtomic(path, { agentId: baseAgent.id, requestId, done: true, facts: {
+    "request.id": requestId, "request.kind": "tool", "request.command": "git status",
+    $requestFieldsVersion: PERMISSION_FIELDS_VERSION,
+  } });
+  const expired = new Date(Date.now() - 31 * 86400000);
+  await utimes(path, expired, expired);
+  const entered = gate(), finish = gate();
+  const files = (setup.runtime as unknown as { requestFiles: { read(path: string): Promise<unknown> } }).requestFiles;
+  const read = files.read.bind(files);
+  let first = true;
+  files.read = async candidate => {
+    const result = await read(candidate);
+    if (candidate === path && first) {
+      first = false;
+      entered.release();
+      await finish.waiting;
+    }
+    return result;
+  };
+  const pruning = setup.runtime.pruneMaintenance();
+  try {
+    await entered.waiting;
+    await setup.runtime.resolved({ agent: baseAgent, requestId, resolution: { behavior: "allow" } });
+  } finally {
+    finish.release();
+  }
+  assert.equal((await pruning).requests, 0);
+  await access(path);
+  assert.deepEqual(setup.notes, ["late-original-facts"]);
+});
+
+test("closed + missing + late resolved() settles HookRunner without writing empty record or firing fallback resolved rule", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-pruned-late-resolved-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const config = settingsSchema.parse({
+    enabled: true,
+    hookRules: [
+      {
+        id: "perm-once",
+        enabled: true,
+        event: "permission",
+        providers: ["*"],
+        actions: [{ type: "permission", decision: "option", option: "once" }],
+      },
+      {
+        id: "fallback-resolved",
+        enabled: true,
+        event: "resolved",
+        providers: ["*"],
+        actions: [{ type: "note", text: "fallback-fired" }],
+      },
+    ],
+  });
+
+  const store = new Store(dir);
+  const settings = async () => config;
+  const controller = new Controller(store, settings);
+  const runner = new HookRunner(store, settings, () => false);
+  const eventsDir = join(dir, "events");
+  const runtime = new EventRuntime(eventsDir, runner, controller, settings);
+  const notes: string[] = [];
+  const responses: unknown[] = [];
+  t.after(async () => {
+    await Promise.all([runtime.stop(), runner.stop(), controller.dispose()]);
+  });
+
+  const request = {
+    id: "req-pruned",
+    kind: "tool" as const,
+    name: "bash",
+    provider: "codex",
+    actions: [{ id: "once", behavior: "allow" as const, label: "Allow once" }],
+  };
+  let status: "idle" | "closed" = "idle";
+  const snapshot = {
+    ...baseAgent,
+    status: "idle",
+    activeTurn: null,
+    pendingPermissions: [request],
+    archivedAt: null,
+  } as unknown as PaseoAgent;
+
+  const api = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { ...snapshot, status } as unknown as PaseoAgent }),
+        subscribe: () => () => {},
+        respondToPermission: async (p: unknown) => { responses.push(p); },
+        timeline: {
+          append: async (row: { kind: string; data: { text?: string } }) => {
+            if (row.kind === "hook-note" && typeof row.data.text === "string") notes.push(row.data.text);
+          },
+          subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+          refetch: async () => ({ entries: [], window: { maxSeq: 0 }, epoch: "e" }),
+        },
+      }),
+      list: async () => ({ entries: [], pageInfo: { nextCursor: null } }),
+    },
+  } as unknown as PaseoApi;
+
+  runtime.connect(api);
+  await (runtime as unknown as { changes: Promise<void> }).changes;
+
+  await runtime.permission({ agent: baseAgent, request });
+  assert.equal(responses.length, 1);
+  assert.equal((await runner.history(baseAgent.id))[0].state, "pending");
+
+  // Simulate a missing snapshot left by cleanup from a previous plugin version.
+  await runtime.closed(baseAgent);
+  status = "closed";
+  const reqPath = join(eventsDir, "requests", hash(JSON.stringify([baseAgent.id, request.id])) + ".json");
+  const oldDate = new Date(Date.now() - 31 * 86400000);
+  await utimes(reqPath, oldDate, oldDate);
+
+  const pruned = await runtime.pruneMaintenance();
+  assert.equal(pruned.requests, 0);
+  await rm(reqPath);
+  await assert.rejects(() => access(reqPath));
+
+  // Late resolved() on the closed & pruned request must settle HookRunner, write no empty file, and not fire fallback.
+  await runtime.resolved({
+    agent: baseAgent,
+    requestId: request.id,
+    resolution: { behavior: "deny", selectedActionId: "decline" },
+  });
+
+  await assert.rejects(() => access(reqPath));
+  assert.deepEqual(notes, []);
+  const history = await runner.history(baseAgent.id);
+  assert.equal(history.some(r => r.event === "resolved"), false);
+  const permRecord = history.find(r => r.event === "permission");
+  assert.equal(permRecord?.state, "settled");
+  assert.deepEqual(permRecord?.permission?.final, { behavior: "deny", selectedActionId: "decline" });
+});
+
+test("resolved() still dispatches normally when request snapshot is absent (!old) on an active open idle session", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-open-no-old-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const config = settingsSchema.parse({
+    enabled: true,
+    hookRules: [
+      {
+        id: "open-resolved",
+        enabled: true,
+        event: "resolved",
+        providers: ["*"],
+        actions: [{ type: "note", text: "open-session-resolved" }],
+      },
+    ],
+  });
+
+  const setup = makeRuntime(t, dir, config);
+  const requestId = "req-no-prior-file";
+  const reqPath = join(setup.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, requestId])) + ".json");
+
+  await setup.runtime.resolved({ agent: baseAgent, requestId, resolution: { behavior: "allow" } });
+
+  assert.deepEqual(setup.notes, ["open-session-resolved"]);
+  const stored = JSON.parse(await readFile(reqPath, "utf8")) as { done?: boolean; requestId?: string };
+  assert.equal(stored.done, true);
+  assert.equal(stored.requestId, requestId);
+});
+
+for (const operation of ["stat", "read", "remove"] as const) {
+  test(`unresolved request facts survive reopening during the final ${operation} await`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-er-final-reopen-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const config = settingsSchema.parse({ enabled: true, hookRules: [
+      { id: "specific", enabled: true, event: "resolved", providers: ["*"],
+        tests: [[{ field: "request.command", op: "equal", value: "git status" }]],
+        actions: [{ type: "note", text: "original-facts" }] },
+      { id: "fallback", enabled: true, event: "resolved", providers: ["*"], actions: [{ type: "note", text: "fallback" }] },
+    ] });
+    const setup = makeRuntime(t, dir, config);
+    await (setup.runtime as unknown as { changes: Promise<void> }).changes;
+    await setup.runtime.closed(baseAgent);
+    setup.snapshot.status = "closed";
+    const requestId = "old-unresolved";
+    const path = join(setup.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, requestId])) + ".json");
+    const original = { agentId: baseAgent.id, requestId, done: false, facts: {
+      "request.id": requestId, "request.kind": "tool", "request.command": "git status",
+      $requestFieldsVersion: PERMISSION_FIELDS_VERSION,
+    } };
+    await writeAtomic(path, original);
+    const expired = new Date(Date.now() - 31 * 86400000);
+    await utimes(path, expired, expired);
+    const entered = gate(), finish = gate();
+    const files = (setup.runtime as unknown as { requestFiles: {
+      stat(path: string): Promise<unknown>;
+      read(path: string): Promise<unknown>;
+      remove(path: string): Promise<unknown>;
+    } }).requestFiles;
+    const actual = files[operation].bind(files);
+    let calls = 0;
+    files[operation] = async candidate => {
+      const result = await actual(candidate);
+      if (candidate === path && ++calls === (operation === "remove" ? 1 : 2)) {
+        entered.release();
+        await finish.waiting;
+      }
+      return result;
+    };
+    const maintenance = setup.runtime.pruneMaintenance();
+    try {
+      await Promise.race([entered.waiting, maintenance]);
+      setup.snapshot.status = "idle";
+      await setup.runtime.opened(baseAgent.id);
+    } finally {
+      finish.release();
+    }
+    const pruned = await maintenance;
+    assert.equal(pruned.requests, 0, "unresolved facts must survive retention even if a reopen overlaps cleanup I/O");
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")), original);
+    await setup.runtime.resolved({ agent: baseAgent, requestId, resolution: { behavior: "allow" } });
+    assert.deepEqual(setup.notes, ["original-facts"]);
+  });
+}
+
+for (const identity of ["agent-only", "reminder-only"] as const) {
+  test(`unresolved legacy request facts protect queued resolved callbacks with ${identity} identity`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-er-legacy-lane-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const config = settingsSchema.parse({ enabled: true, hookRules: [{ id: "specific", enabled: true, event: "resolved", providers: ["*"],
+      tests: [[{ field: "request.command", op: "equal", value: "git status" }]],
+      actions: [{ type: "note", text: "legacy-facts" }] }] });
+    const setup = makeRuntime(t, dir, config);
+    await (setup.runtime as unknown as { changes: Promise<void> }).changes;
+    await setup.runtime.closed(baseAgent);
+    setup.snapshot.status = "closed";
+    const requestId = "old-legacy";
+    const path = join(setup.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, requestId])) + ".json");
+    const facts = { "request.id": requestId, "request.kind": "tool", "request.command": "git status",
+      $requestFieldsVersion: PERMISSION_FIELDS_VERSION };
+    await writeAtomic(path, { ...(identity === "agent-only" && { agentId: baseAgent.id }), done: false, facts });
+    const expired = new Date(Date.now() - 31 * 86400000);
+    await utimes(path, expired, expired);
+    if (identity === "reminder-only") {
+      const reminder = join(setup.eventsDir, "reminders", hash(JSON.stringify([baseAgent.id, "slowRequest", requestId])) + ".json");
+      await writeAtomic(reminder, { agent: { id: baseAgent.id }, event: "slowRequest", id: requestId, start: expired.getTime(), facts });
+      await utimes(reminder, expired, expired);
+    }
+    const blocked = gate();
+    const runtime = setup.runtime as unknown as {
+      enqueue(agent: string, fn: () => Promise<void>, lane: string): Promise<void>;
+    };
+    const ahead = runtime.enqueue(baseAgent.id, () => blocked.waiting, requestLane(baseAgent.id, requestId));
+    const after = setup.runtime.resolved({ agent: baseAgent, requestId, resolution: { behavior: "allow" } });
+    try {
+      const pruned = await setup.runtime.pruneMaintenance();
+      assert.equal(pruned.requests, 0, "legacy unresolved facts remain available to the queued after-hook");
+      await access(path);
+    } finally {
+      blocked.release();
+      await Promise.all([ahead, after]);
+    }
+    assert.deepEqual(setup.notes, ["legacy-facts"]);
+  });
+}
+
+test("legacy joined facts without a projection version still dispatch supported resolved conditions", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-legacy-facts-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = settingsSchema.parse({ enabled: true, hookRules: [{ id: "legacy", enabled: true, event: "resolved", providers: ["*"],
+    tests: [[{ field: "tool.name", op: "equal", value: "bash" }]],
+    actions: [{ type: "note", text: "legacy-without-version" }] }] });
+  const setup = makeRuntime(t, dir, config);
+  const requestId = "legacy-no-version";
+  const path = join(setup.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, requestId])) + ".json");
+  await writeAtomic(path, { done: false, facts: { "request.id": requestId, "request.kind": "tool", "tool.name": "bash" } });
+  await setup.runtime.resolved({ agent: baseAgent, requestId, resolution: { behavior: "allow" } });
+  assert.deepEqual(setup.notes, ["legacy-without-version"]);
+});
+
+test("missing request snapshot and unknown lookup settles permission evidence without fallback dispatch", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-unknown-after-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = settingsSchema.parse({ enabled: true, hookRules: [
+    { id: "permission", enabled: true, event: "permission", providers: ["*"], actions: [{ type: "permission", decision: "allow" }] },
+    { id: "fallback", enabled: true, event: "resolved", providers: ["*"], actions: [{ type: "note", text: "fallback" }] },
+  ] });
+  const request = { id: "pruned-before-upgrade", kind: "tool" as const, name: "bash", provider: "codex" };
+  let failLookup = false;
+  const snapshot = { ...baseAgent, status: "idle", pendingPermissions: [request], activeTurn: null, archivedAt: null } as unknown as PaseoAgent;
+  const setup = makeRuntime(t, dir, config, { refresh: async () => {
+    if (failLookup) throw new Error("temporary refresh failure");
+    return { agent: snapshot };
+  } });
+  await setup.runtime.permission({ agent: baseAgent, request });
+  await setup.runtime.closed(baseAgent);
+  const path = join(setup.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, request.id])) + ".json");
+  await rm(path);
+  failLookup = true;
+  await setup.runtime.resolved({ agent: baseAgent, requestId: request.id, resolution: { behavior: "deny" } });
+  assert.deepEqual(setup.notes, []);
+  await assert.rejects(() => access(path));
+  const history = await setup.runner.history(baseAgent.id);
+  assert.equal(history.some(record => record.event === "resolved"), false);
+  assert.deepEqual(history.find(record => record.event === "permission")?.permission?.final, { behavior: "deny" });
+});
+
+for (const activity of ["active", "inactive", "unknown"] as const) {
+  for (const facts of [undefined, {}, { "request.kind": "tool", "request.id": "different-request" }]) {
+    const provenance = facts === undefined ? "missing facts" : Object.keys(facts).length ? "mismatched identity" : "empty facts";
+    test(`${provenance} never dispatches fallback with ${activity} session activity`, async t => {
+      const dir = await mkdtemp(join(tmpdir(), "paseo-er-empty-after-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const config = settingsSchema.parse({ enabled: true, hookRules: [
+        { id: "permission", enabled: true, event: "permission", providers: ["*"], actions: [{ type: "permission", decision: "allow" }] },
+        { id: "fallback", enabled: true, event: "resolved", providers: ["*"], actions: [{ type: "note", text: "fallback" }] },
+      ] });
+      const requestId = "old-empty";
+      let checkActivity = false;
+      const snapshot = { ...baseAgent, status: "idle", archivedAt: null,
+        pendingPermissions: [{ id: requestId, kind: "tool", provider: "codex", name: "bash" }], activeTurn: null } as unknown as PaseoAgent;
+      const setup = makeRuntime(t, dir, config, { refresh: async () => {
+        if (checkActivity && activity === "unknown") throw new Error("temporary refresh failure");
+        return { agent: checkActivity ? { ...snapshot, status: activity === "active" ? "idle" : "closed" } as PaseoAgent : snapshot };
+      } });
+      await setup.runtime.permission({ agent: baseAgent, request: snapshot.pendingPermissions[0] });
+      checkActivity = true;
+      const path = join(setup.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, requestId])) + ".json");
+      const empty = { agentId: baseAgent.id, requestId, done: true, ...(facts && { facts }) };
+      await writeAtomic(path, empty);
+      await setup.runtime.resolved({ agent: baseAgent, requestId, resolution: { behavior: "allow" } });
+      assert.deepEqual(setup.notes, []);
+      assert.deepEqual(JSON.parse(await readFile(path, "utf8")), empty);
+      const history = await setup.runner.history(baseAgent.id);
+      assert.equal(history.some(record => record.event === "resolved"), false);
+      assert.deepEqual(history.find(record => record.event === "permission")?.permission?.final, { behavior: "allow" });
+    });
+  }
+}
+
+test("unresolved facts survive close, maintenance, restart, and reopen until a late resolution", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-retained-restart-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = settingsSchema.parse({ enabled: true, hookRules: [
+    { id: "specific", enabled: true, event: "resolved", providers: ["*"],
+      tests: [[{ field: "request.command", op: "equal", value: "git status" }]],
+      actions: [{ type: "note", text: "retained-after-restart" }] },
+    { id: "fallback", enabled: true, event: "resolved", providers: ["*"], actions: [{ type: "note", text: "fallback" }] },
+  ] });
+  const first = makeRuntime(t, dir, config);
+  const request = { id: "long-pending", kind: "tool" as const, provider: "codex", name: "bash", input: { command: "git status" } };
+  await first.runtime.permission({ agent: baseAgent, request });
+  await first.runtime.closed(baseAgent);
+  first.snapshot.status = "closed";
+  const path = join(first.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, request.id])) + ".json");
+  const expired = new Date(Date.now() - 31 * 86400000);
+  await utimes(path, expired, expired);
+  assert.equal((await first.runtime.pruneMaintenance()).requests, 0);
+  await Promise.all([first.runtime.stop(), first.runner.stop(), first.controller.dispose()]);
+
+  const second = makeRuntime(t, dir, config);
+  second.snapshot.status = "closed";
+  await (second.runtime as unknown as { changes: Promise<void> }).changes;
+  assert.equal((await second.runtime.pruneMaintenance()).requests, 0);
+  second.snapshot.status = "idle";
+  await second.runtime.opened(baseAgent.id);
+  await second.runtime.resolved({ agent: baseAgent, requestId: request.id, resolution: { behavior: "allow" } });
+  assert.deepEqual(second.notes, ["retained-after-restart"]);
+  const row = JSON.parse(await readFile(path, "utf8")) as { done: boolean; facts: Record<string, unknown> };
+  assert.equal(row.done, true);
+  assert.equal(row.facts["request.command"], "git status");
+  await utimes(path, expired, expired);
+  assert.equal((await second.runtime.pruneMaintenance()).requests, 1);
+  await assert.rejects(() => access(path));
+  // The durable resolved execution receipt still suppresses a duplicate after cleanup.
+  await second.runtime.resolved({ agent: baseAgent, requestId: request.id, resolution: { behavior: "allow" } });
+  assert.deepEqual(second.notes, ["retained-after-restart"]);
+});
+
+for (const invalid of [null, false, 0, ""]) {
+  test(`invalid request snapshot ${JSON.stringify(invalid)} is distinct from a missing file`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-er-invalid-after-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const config = settingsSchema.parse({ enabled: true, hookRules: [{ id: "fallback", enabled: true, event: "resolved", providers: ["*"],
+      actions: [{ type: "note", text: "fallback" }] }] });
+    const setup = makeRuntime(t, dir, config);
+    const requestId = "invalid-snapshot";
+    const path = join(setup.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, requestId])) + ".json");
+    await writeAtomic(path, invalid);
+    await setup.runtime.resolved({ agent: baseAgent, requestId, resolution: { behavior: "allow" } });
+    assert.deepEqual(setup.notes, []);
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")), invalid);
+  });
+}

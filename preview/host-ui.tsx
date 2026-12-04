@@ -1,3 +1,4 @@
+import { useI18n } from "../client/i18n";
 import { Children, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { IconProps, ModalContentProps, ModalProps, SettingsSectionProps, SettingsSelectProps, SettingsSwitchProps, ToastApi, ToastOptions } from "@getpaseo/plugin/client/ui";
@@ -55,6 +56,7 @@ function getFocusable(container: HTMLElement): HTMLElement[] {
 }
 
 function PreviewModal({ title, open, onOpenChange, children }: ModalProps) {
+  const { tx } = useI18n();
   const dialogRef = useRef<HTMLElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const onOpenChangeRef = useRef(onOpenChange);
@@ -110,7 +112,7 @@ function PreviewModal({ title, open, onOpenChange, children }: ModalProps) {
   if (!open) return null;
   return createPortal(<div className="rule-select-backdrop" onClick={() => onOpenChange(false)}>
     <section ref={dialogRef} tabIndex={-1} className="rule-select-dialog" role="dialog" aria-modal="true" aria-label={title} onClick={event => event.stopPropagation()}>
-      <header><strong>{title}</strong><button type="button" aria-label="关闭" onClick={() => onOpenChange(false)}>×</button></header>
+      <header><strong>{title}</strong><button type="button" aria-label={tx("关闭")} onClick={() => onOpenChange(false)}>×</button></header>
       {children}
     </section>
   </div>, document.getElementById("preview-overlays")!);
@@ -184,6 +186,7 @@ function emitToast(message: string, options?: ToastOptions) {
 }
 
 export function PreviewToastViewport() {
+  const { tx } = useI18n();
   const [entries, setEntries] = useState<ToastEntry[]>(toastEntries);
   useEffect(() => {
     toastListeners.add(setEntries);
@@ -206,7 +209,7 @@ export function PreviewToastViewport() {
       }}
     >
       <span className="preview-toast-message">{entry.message}</span>
-      <button type="button" className="preview-toast-close" aria-label="关闭提示" onClick={() => dismissToast(entry.id)}>×</button>
+      <button type="button" className="preview-toast-close" aria-label={tx("关闭提示")} onClick={() => dismissToast(entry.id)}>×</button>
     </div>)}
   </div>, target);
 }

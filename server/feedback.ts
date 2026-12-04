@@ -6,7 +6,7 @@ import { isFeedback } from "../shared/rules";
 import { DeliveryUncertain, type Session } from "./types";
 import { bounded } from "./recovery";
 import { writeMetadata } from "./metadata";
-import { connectionValues, webhookBody } from "./targets";
+import { webhookRequest } from "./targets";
 
 type Feedback = Extract<HookAction, {type: "note" | "notify"}>;
 export type SessionUpdateAction = Extract<HookAction, { type: "note" | "notify" | "metadata.set" }>;
@@ -71,11 +71,9 @@ export async function testWebhookTarget(target: Target, signal?: AbortSignal): P
   }
   const delivery = "test-" + randomUUID();
   const envelope = { text: "Paseo Hook Actions Webhook 连通性测试通知", event: "test", agentId: "test", deliveryId: delivery };
-  let body: string;
-  let headers: Record<string, string>;
+  let request: ReturnType<typeof webhookRequest>;
   try {
-    body = JSON.stringify(target.body === undefined ? envelope : webhookBody(target.body, envelope));
-    headers = { "content-type": "application/json", ...connectionValues(target.headers, true), "idempotency-key": delivery };
+    request = webhookRequest(target, envelope);
   } catch (error) {
     return { ok: false, durationMs: elapsed(), message: error instanceof Error ? error.message : "请求配置解析失败" };
   }
@@ -87,11 +85,9 @@ export async function testWebhookTarget(target: Target, signal?: AbortSignal): P
   try {
     if (signal?.aborted) return { ok: false, durationMs: elapsed(), message: "测试请求已取消" };
     const response = await fetch(target.url, {
-      method: target.method ?? "POST",
+      ...request,
       signal: abort.signal,
       redirect: "manual",
-      headers,
-      body,
     });
     await response.body?.cancel().catch(() => {});
     if (response.status >= 300 && response.status < 400) {
@@ -124,16 +120,14 @@ export async function deliverFeedback(action: Feedback, delivery: string, config
   if (!target) throw new Error("通知目标不存在");
   if (!target.url) throw new Error("通知目标缺少 URL");
   const envelope = { text: action.text, event, agentId, deliveryId: delivery };
-  const body = JSON.stringify(target.body === undefined ? envelope : webhookBody(target.body, envelope));
-  const headers = { "content-type": "application/json", ...connectionValues(target.headers, true), "idempotency-key": delivery };
+  const request = webhookRequest(target, envelope);
   const abort = new AbortController();
   const stop = () => abort.abort();
   signal.addEventListener("abort", stop, { once: true });
   const timeout = setTimeout(stop, target.timeoutMs ?? 10000);
   try {
     if (signal.aborted) throw new Error("已停止通知投递");
-    const response = await fetch(target.url, { method: target.method ?? "POST", signal: abort.signal,
-      redirect: "manual", headers, body })
+    const response = await fetch(target.url, { ...request, signal: abort.signal, redirect: "manual" })
       .catch(() => { throw new DeliveryUncertain("通知送达结果待确认"); });
     await response.body?.cancel().catch(() => {});
     if (response.status >= 300 && response.status < 400) throw new Error("通知目标返回重定向 HTTP " + response.status + "（不支持自动跳转）");

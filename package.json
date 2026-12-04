@@ -23,6 +23,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit && tsc --noEmit -p preview/tsconfig.json",
     "test": "tsx --test tests/*.test.ts",
+    "test:browser": "node tests/browser/run-browser.mjs",
     "test:install": "tsx tests/install-smoke.ts",
     "test:smoke": "tsx tests/daemon-smoke.ts",
     "preview:h5": "vite --config preview/vite.config.ts",
@@ -32,6 +33,7 @@
     "@getpaseo/client": "0.17.4",
     "@getpaseo/plugin": "0.17.4",
     "@getpaseo/protocol": "0.17.4",
+    "@playwright/cli": "0.1.25",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^22.20.5",
     "@types/react": "~19.2.0",

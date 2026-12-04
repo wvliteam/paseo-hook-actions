@@ -1,4 +1,5 @@
-import { ConditionGroups, RuleForm } from "./rule-form";
+import { useI18n } from "./i18n";
+import { ConditionGroups, RuleForm, RuleStringListInput } from "./rule-form";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { RuleSelect } from "./rule-select";
 import { Text, View } from "react-native";
@@ -16,12 +17,14 @@ import { operatorChoice } from "./select-copy";
 type Props = {
   templates: ActionTemplate[]; targets: Target[];
   rule: RecoveryRule;
+  idError?: string;
   onChange(update: Partial<RecoveryRule>): void;
   disabled: boolean;
   theme: PluginSurfaceProps["theme"];
   compact?: boolean;
 };
-export function RuleBuilder({ rule, templates, targets, onChange, disabled, theme, compact = false }: Props) {
+export function RuleBuilder({ rule, idError, templates, targets, onChange, disabled, theme, compact = false }: Props) {
+  const { tx, locale, builtin } = useI18n();
   const colors = theme.colors;
   const groups = initialConditions(rule);
   const setGroups = (conditions: RuleCondition[][]) => onChange({ conditions, providers: ["*"], trigger: { errorCodes: [], messageContains: [] } });
@@ -33,26 +36,27 @@ export function RuleBuilder({ rule, templates, targets, onChange, disabled, them
     setGroups([...groups, [{ field: "error.message", op: "contains", value: "" }]]);
 
   const setActions = (actions: RecoveryAction[]) => onChange({ actions, ...(!rule.conditions ? { conditions: groups, providers: ["*"], trigger: { errorCodes: [], messageContains: [] } } : {}) });
-  return <RuleForm id={rule.id} enabled={rule.enabled} workspaceIds={rule.workspaceIds} theme={theme} disabled={disabled}
+  return <RuleForm id={rule.id} idError={builtin(idError || "")} enabled={rule.enabled} workspaceIds={rule.workspaceIds} theme={theme} disabled={disabled}
     onId={id => onChange({ id })} onEnabled={enabled => onChange({ enabled })} onScope={workspaceIds => onChange({ workspaceIds })}
     expression={ruleExpression(rule)} conditions={<>
-      {!rule.conditions && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>已将旧规则显示为等价条件；修改后保存为新规则格式。</Text>}
+      {!rule.conditions && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{tx("已将旧规则显示为等价条件；修改后保存为新规则格式。")}</Text>}
       <ConditionGroups groups={groups} compact={compact} theme={theme} disabled={disabled} maxGroups={256}
         onAddGroup={addOrGroup} onAddCondition={addAndCondition}
         onDelete={(group, index) => setGroups(groups.map((old, g) => g === group ? old.filter((_, i) => i !== index) : old).filter(old => old.length))}
         controls={(condition, groupIndex, conditionIndex) => {
           const validation = conditionSchema.safeParse(condition);
           const firstIssue = validation.success ? undefined : validation.error.issues[0];
-          const validationMessage = firstIssue ? firstIssue.code === "too_small" ? "请输入目标值" : firstIssue.message : "";
-          const field = <EventFieldPicker label="字段" value={condition.field} event="failed" options={[...FIELD_OPTIONS, ...fieldKeys("failed").filter(key=>!FIELD_OPTIONS.some(option=>option.value===key)).map(value=>({value,label:fieldForKey(value)?.label ?? value}))]} disabled={disabled} theme={theme} onSelect={field => {
+          const validationMessage = firstIssue ? firstIssue.code === "too_small" ? tx("请输入目标值") : firstIssue.message : "";
+          const field = <EventFieldPicker label={tx("字段")} value={condition.field} event="failed" options={[...FIELD_OPTIONS, ...fieldKeys("failed").filter(key=>!FIELD_OPTIONS.some(option=>option.value===key)).map(value=>({value,label:fieldForKey(value)?.label ?? value}))]} disabled={disabled} theme={theme} onSelect={field => {
             const ops = failureOperators(field);
             const op = ops.some(o => o.value === condition.op) ? condition.op : ops[0].value;
             const options = fieldForKey(field)?.values;
-            const value = isPresence(op) ? null : op === "in" ? options?.slice(0, 1) ?? [] :
+            const value = isPresence(op) ? null : op === "in" ? options?.slice(0, 1) ??
+              (Array.isArray(condition.value) ? condition.value : [typeof condition.value === "string" ? condition.value : ""]) :
               options?.[0] ?? (typeof condition.value === "string" ? condition.value : "");
             setCondition(groupIndex, conditionIndex, { field, op, value });
           }} />;
-          const operator = <RuleSelect label="比较方式" value={condition.op} options={failureOperators(condition.field).map(option => operatorChoice(condition.field, option.value, "failed"))}
+          const operator = <RuleSelect label={tx("比较方式")} value={condition.op} options={failureOperators(condition.field).map(option => operatorChoice(condition.field, option.value, "failed", locale))}
             disabled={disabled} theme={theme} onSelect={op => {
               const currentValues = fieldForKey(condition.field)?.values;
               const value = isPresence(op) ? null : op === "in"
@@ -60,12 +64,15 @@ export function RuleBuilder({ rule, templates, targets, onChange, disabled, them
                 : Array.isArray(condition.value) ? condition.value[0] : condition.value ?? currentValues?.[0] ?? "";
               setCondition(groupIndex, conditionIndex, { op, value });
             }} />;
-          const target = isPresence(condition.op) ? null : <PredicateInput label="值" test={condition} disabled={disabled} theme={theme}
-            change={next => setCondition(groupIndex, conditionIndex, next)} />;
+          const target = isPresence(condition.op) ? null : condition.op === "in" && !fieldForKey(condition.field)?.values
+            ? <RuleStringListInput label={tx("候选值")} values={Array.isArray(condition.value) ? condition.value : []} disabled={disabled} theme={theme}
+              onChange={value => setCondition(groupIndex, conditionIndex, { value })} />
+            : <PredicateInput label={tx("值")} test={condition} disabled={disabled} theme={theme}
+              change={next => setCondition(groupIndex, conditionIndex, next)} />;
           return { field, operator, target, validationMessage };
         }} />
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>等于区分大小写，包含忽略大小写；悬停比较方式或点击说明可查看匹配规则。</Text>
-    </>} actionTitle="执行步骤" actions={<RuleActions event="failed" actions={rule.actions} targets={targets}
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{tx("等于区分大小写，包含忽略大小写；悬停比较方式或点击说明可查看匹配规则。")}</Text>
+    </>} actionTitle={tx("执行步骤")} actions={<RuleActions event="failed" actions={rule.actions} targets={targets}
       templates={templates} theme={theme} disabled={disabled} compact={compact}
       change={actions => {
         if (actions.every((a): a is RecoveryAction => a.type === "command" || a.type === "compact" || a.type === "continue" ||

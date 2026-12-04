@@ -1,3 +1,4 @@
+import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
 import { builtinToolNames, builtinTools, type BuiltinToolName } from "../shared/builtin-tools";
@@ -39,6 +40,7 @@ function ReadOnlyField({ label, value, theme }: { label: string; value: string; 
 }
 
 export function ActionParameters({ action, theme, targets, change }: { action: HookAction; theme: Theme; targets: Target[]; change(a: HookAction): void }) {
+  const { tx, locale } = useI18n();
   const input = (label: string, value: string, edit: (s: string) => void, multi = false) =>
     <Field label={label} value={value} theme={theme} onChange={edit} multi={multi} />;
   const keys = [...new Set([
@@ -72,48 +74,48 @@ export function ActionParameters({ action, theme, targets, change }: { action: H
         update(next, key === "text" || key === "prompt" || key === "value" ? "" : undefined)}
       literalControl={<RuleInput label={label} value={String(spec.kind === "literal" ? spec.value ?? "" : raw ?? "")} theme={theme} onChange={edit} multiline={multi} />} />;
   }
-  const targetOptions = targets.filter(t => t.kind === (action.type === "notify" ? "webhook" : "mcp")).map(targetChoice);
+  const targetOptions = targets.filter(t => t.kind === (action.type === "notify" ? "webhook" : "mcp")).map(target => targetChoice(target, locale));
   const targetIds = targetOptions.map(target => target.value);
   return <View style={{ gap: 8 }}>
     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-      适用时机：{templateTimings.filter(event => supportsAction(event, action)).map(event => eventNames[event]).join("、") || "当前字段组合没有共同适用的触发时机，请调整值来源。"}
+      {tx("适用时机：")}{templateTimings.filter(event => supportsAction(event, action)).map(event => tx(eventNames[event])).join("、") || tx("当前字段组合没有共同适用的触发时机，请调整值来源。")}
     </Text>
-    {"text" in action && source(action.type === "note" ? "备注文本" : action.type === "notify" ? "通知正文" : "启动说明", "text", action.text, "string", true)}
-    {"prompt" in action && source(action.type === "continue" ? "接续提示内容" : "提示内容", "prompt", action.prompt, "string", true)}
-    {(action.type === "prompt" || action.type === "continue") && <RadioGroup label="此步何时完成" value={action.completion ?? "turn_finished"}
+    {"text" in action && source(action.type === "note" ? tx("备注文本") : action.type === "notify" ? tx("通知正文") : tx("启动说明"), "text", action.text, "string", true)}
+    {"prompt" in action && source(action.type === "continue" ? tx("接续提示内容") : tx("提示内容"), "prompt", action.prompt, "string", true)}
+    {(action.type === "prompt" || action.type === "continue") && <RadioGroup label={tx("此步何时完成")} value={action.completion ?? "turn_finished"}
       options={[
-        { value: "turn_finished" as const, label: "等待该轮次成功结束", description: "该轮次成功结束后再执行下一步。" },
-        { value: "accepted" as const, label: "宿主接收消息后结束（仅末步）", description: "仅等待消息接收回执，不等待执行结果；不能追加后续步骤。" },
+        { value: "turn_finished" as const, label: tx("等待该轮次成功结束"), description: tx("该轮次成功结束后再执行下一步。") },
+        { value: "accepted" as const, label: tx("宿主接收消息后结束（仅末步）"), description: tx("仅等待消息接收回执，不等待执行结果；不能追加后续步骤。") },
       ]}
       theme={theme} onValueChange={completion => change({ ...action, completion })} />}
     {action.type === "metadata.set" && <MetadataEditor patch={action.patch} fieldIds={keys} theme={theme} change={patch => change({ ...action, patch })} />}
     {"target" in action && <>
-      <RuleSelect label={action.type === "notify" ? "通知目标" : "MCP 服务"} value={action.target}
+      <RuleSelect label={action.type === "notify" ? tx("通知目标") : tx("MCP 服务")} value={action.target}
         options={targetOptions} disabled={!targetIds.length}
-        displayValue={action.target && !targetIds.includes(action.target) ? action.target + "（已失效）" : !targetIds.length ? "尚无可选目标" : undefined}
+        displayValue={action.target && !targetIds.includes(action.target) ? action.target + tx("（已失效）") : !targetIds.length ? tx("尚无可选目标") : undefined}
         theme={theme} onSelect={target => change({ ...action, target })} />
       {!targetIds.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-        请先在动作管理的「管理通知目标和 MCP 服务」中登记{action.type === "notify" ? "通知目标" : "MCP 服务"}。
+        {tx("请先在动作管理的「管理通知目标和 MCP 服务」中登记")}{action.type === "notify" ? tx("通知目标") : tx("MCP 服务")}。
       </Text>}
     </>}
-    {action.type === "notify" && source("每小时通知上限（可选）", "maxPerHour", action.maxPerHour, "number")}
-    {action.type === "notify" && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>每条规则、每个会话独立计数，同规则的通知步骤共用额度。提交前预留次数，失败也可能计数；留空不设此上限。</Text>}
-    {["instruction", "env", "tool", "mcp"].includes(action.type) && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>仅用于本次前台交互式启动，规则必须指定工作区。</Text>}
-    {action.type === "permission" && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>仅应答当前工具权限请求，必须放在最后一步；选项 ID 使用该请求提供的允许或拒绝行为。</Text>}
-    {action.type === "env" && <>{input("变量名", action.key, key => change({ ...action, key }))}{source("变量值", "value", action.value, "string")}</>}
-    {action.type === "tool" && <Picker label="内置工具" theme={theme} value={action.name} choices={builtinToolNames}
+    {action.type === "notify" && source(tx("每小时通知上限（可选）"), "maxPerHour", action.maxPerHour, "number")}
+    {action.type === "notify" && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{tx("每条规则、每个会话独立计数，同规则的通知步骤共用额度。提交前预留次数，失败也可能计数；留空不设此上限。")}</Text>}
+    {["instruction", "env", "tool", "mcp"].includes(action.type) && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{tx("仅用于本次前台交互式启动，规则必须指定工作区。")}</Text>}
+    {action.type === "permission" && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{tx("仅应答当前工具权限请求，必须放在最后一步；选项 ID 使用该请求提供的允许或拒绝行为。")}</Text>}
+    {action.type === "env" && <>{input(tx("变量名"), action.key, key => change({ ...action, key }))}{source(tx("变量值"), "value", action.value, "string")}</>}
+    {action.type === "tool" && <Picker label={tx("内置工具")} theme={theme} value={action.name} choices={builtinToolNames}
       choice={value => {
         const tool = builtinTools[value as BuiltinToolName];
-        return { value, label: tool?.label ?? value, description: (tool?.description ?? "") + " 工具名：" + value + "。" };
+        return { value, label: tool ? tx(tool.label) : value, description: (tool ? tx(tool.description) : "") + tx(" 工具名：") + value + "。" };
       }}
       change={name => change({ ...action, name: name as BuiltinToolName })} />}
-    {isCompactAction(action) && <ReadOnlyField label="命令" value={commandOptions[0]?.label ?? "/compact"} theme={theme} />}
+    {isCompactAction(action) && <ReadOnlyField label={tx("命令")} value={tx(commandOptions[0]?.label) ?? "/compact"} theme={theme} />}
     {action.type === "permission" && <>
-      <Picker label="处理方式" theme={theme} value={action.decision} choices={["allow","deny","option"]} choice={value => connectionChoice("decision", value)}
+      <Picker label={tx("处理方式")} theme={theme} value={action.decision} choices={["allow","deny","option"]} choice={value => connectionChoice("decision", value, locale)}
         change={value => change({ type: "permission", decision: value as typeof action.decision })} />
-      {action.decision === "option" && input("选项 ID", action.option ?? "", option => change({ ...action, option }))}
-      {action.decision === "option" && action.optionDenyReason !== undefined && input("兼容配置：选项拒绝说明", action.optionDenyReason, optionDenyReason => change({ ...action, optionDenyReason }))}
-      {action.decision === "deny" && source("拒绝理由（可选）", "reason", action.reason, "string")}
+      {action.decision === "option" && input(tx("选项 ID"), action.option ?? "", option => change({ ...action, option }))}
+      {action.decision === "option" && action.optionDenyReason !== undefined && input(tx("兼容配置：选项拒绝说明"), action.optionDenyReason, optionDenyReason => change({ ...action, optionDenyReason }))}
+      {action.decision === "deny" && source(tx("拒绝理由（可选）"), "reason", action.reason, "string")}
     </>}
   </View>;
 }

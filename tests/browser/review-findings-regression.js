@@ -20,7 +20,7 @@ async page => {
     await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).definitionVersion === 1, keys[0]);
     return saved();
   };
-  const future = id => ({ id, definitionVersion: 2, enabled: true, event: "future.event", providers: ["*"], actions: [{ type: "future.action", preserve: { value: 42 } }] });
+  const future = id => ({ id, definitionVersion: 3, enabled: true, event: "future.event", providers: ["*"], actions: [{ type: "future.action", preserve: { value: 42 } }] });
   const hook = (id, event = "started", enabled = true) => ({ id, enabled, event, providers: ["*"], actions: [{ type: "note", text: "test", stepId: "s1" }] });
   const conflict = () => page.getByText(/已在其他位置更新，当前保留你的未保存输入/);
   try {

@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { settingsSchema } from "../shared/contracts";
+import { settingsSchema, type RecoverySettings } from "../shared/contracts";
 import type { Execution } from "../shared/hook-actions";
+import { validateRuleSettings } from "../client/shortcut-settings";
 import {
+  adoptAdvancedConflicts,
   advancedDraftEqual,
   advancedDraftFromSettings,
+  createAdvancedGuardDraftState,
+  editAdvancedDraftField,
+  isAdvancedDraftDirty,
   reconcileAdvancedDraft,
   reconcileStandaloneDraft,
+  syncAdvancedDraftWithRemote,
+  type AdvancedGuardDraftState,
 } from "../client/settings-draft";
 import { classifyExecutionRecord, matchesExecutionFilter } from "../client/status-classification";
 
@@ -194,6 +201,119 @@ test("advanced guard drafts initialize from the current settings when no baselin
   assert.deepEqual(initialized, { draft: remote, base: remote, conflicts: [] });
 });
 
+test("typing through the baseline value during a guard conflict preserves user input and keeps dirty/save state consistent", () => {
+  const initial = settingsSchema.parse({ resumeObservationTimeoutMs: 300_000 });
+  const remoteInitial = advancedDraftFromSettings(initial);
+  let state: AdvancedGuardDraftState = syncAdvancedDraftWithRemote(createAdvancedGuardDraftState(remoteInitial), remoteInitial);
+  assert.equal(isAdvancedDraftDirty(state, remoteInitial), false);
+
+  // User edits maxRecoveriesPerHourPerAgent ("3" -> "7") and resumeObservationTimeoutSec ("300" -> "500"),
+  // then remote changes both ("5" and "450").
+  state = editAdvancedDraftField(state, "maxRecoveriesPerHourPerAgent", "7", remoteInitial);
+  state = editAdvancedDraftField(state, "resumeObservationTimeoutSec", "500", remoteInitial);
+  const remoteConflict = advancedDraftFromSettings(settingsSchema.parse({
+    ...initial, maxRecoveriesPerHourPerAgent: 5, resumeObservationTimeoutMs: 450_000,
+  }));
+  state = syncAdvancedDraftWithRemote(state, remoteConflict);
+  assert.deepEqual(state.conflicts, ["maxRecoveriesPerHourPerAgent", "resumeObservationTimeoutSec"]);
+  assert.equal(state.draft.maxRecoveriesPerHourPerAgent, "7");
+  assert.equal(state.draft.resumeObservationTimeoutSec, "500");
+
+  // User edits through the pre-conflict baselines ("3" -> "30" and "300" -> "3000").
+  state = editAdvancedDraftField(state, "maxRecoveriesPerHourPerAgent", "3", remoteConflict);
+  state = editAdvancedDraftField(state, "resumeObservationTimeoutSec", "300", remoteConflict);
+  assert.equal(state.draft.maxRecoveriesPerHourPerAgent, "3");
+  assert.equal(state.draft.resumeObservationTimeoutSec, "300");
+  assert.deepEqual(state.conflicts, ["maxRecoveriesPerHourPerAgent", "resumeObservationTimeoutSec"]);
+  assert.equal(isAdvancedDraftDirty(state, remoteConflict), true);
+
+  // An unrelated remote revision arriving between keystrokes must not overwrite "3" or "300" with remote values.
+  const remoteUnrelated = advancedDraftFromSettings(settingsSchema.parse({
+    ...initial, maxRecoveriesPerHourPerAgent: 5, maxConcurrentCompactions: 4, resumeObservationTimeoutMs: 450_000,
+  }));
+  state = syncAdvancedDraftWithRemote(state, remoteUnrelated);
+  assert.equal(state.draft.maxRecoveriesPerHourPerAgent, "3");
+  assert.equal(state.draft.resumeObservationTimeoutSec, "300");
+  assert.equal(state.draft.maxConcurrentCompactions, "4");
+  assert.deepEqual(state.conflicts, ["maxRecoveriesPerHourPerAgent", "resumeObservationTimeoutSec"]);
+  assert.equal(isAdvancedDraftDirty(state, remoteUnrelated), true);
+
+  // Continuing to "30" / "3000" preserves both drafts without reverting to remote values.
+  state = editAdvancedDraftField(state, "maxRecoveriesPerHourPerAgent", "30", remoteUnrelated);
+  state = editAdvancedDraftField(state, "resumeObservationTimeoutSec", "3000", remoteUnrelated);
+  assert.equal(state.draft.maxRecoveriesPerHourPerAgent, "30");
+  assert.equal(state.draft.resumeObservationTimeoutSec, "3000");
+  assert.equal(isAdvancedDraftDirty(state, remoteUnrelated), true);
+
+  // Saving reads state.draft directly (e.g. saving valid "3" and "3000" instead of remote "5" / "450").
+  state = editAdvancedDraftField(state, "maxRecoveriesPerHourPerAgent", "3", remoteUnrelated);
+  const saved = settingsSchema.parse({
+    ...initial,
+    maxRecoveriesPerHourPerAgent: Number(state.draft.maxRecoveriesPerHourPerAgent),
+    maxConcurrentCompactions: Number(state.draft.maxConcurrentCompactions),
+    resumeObservationTimeoutMs: Number(state.draft.resumeObservationTimeoutSec) * 1000,
+  });
+  assert.equal(saved.maxRecoveriesPerHourPerAgent, 3);
+  assert.equal(saved.maxConcurrentCompactions, 4);
+  assert.equal(saved.resumeObservationTimeoutMs, 3_000_000);
+});
+
+test("editing a conflicted field to match remote, adopting conflicts, or remote catching up clears conflict cleanly", () => {
+  const initial = settingsSchema.parse({});
+  const remoteInitial = advancedDraftFromSettings(initial);
+  const remoteConflict = advancedDraftFromSettings(settingsSchema.parse({
+    ...initial, maxRecoveriesPerHourPerAgent: 5, maxConcurrentCompactions: 4,
+  }));
+
+  // 1. Typing the current remote value ("5") clears the field's conflict and dirtiness while keeping other edits.
+  let state: AdvancedGuardDraftState = syncAdvancedDraftWithRemote(createAdvancedGuardDraftState(remoteInitial), remoteInitial);
+  state = editAdvancedDraftField(state, "maxRecoveriesPerHourPerAgent", "7", remoteInitial);
+  state = editAdvancedDraftField(state, "settleWindowMs", "1500", remoteInitial);
+  state = syncAdvancedDraftWithRemote(state, remoteConflict);
+  assert.deepEqual(state.conflicts, ["maxRecoveriesPerHourPerAgent"]);
+
+  state = editAdvancedDraftField(state, "maxRecoveriesPerHourPerAgent", " 5 ", remoteConflict);
+  assert.deepEqual(state.conflicts, []);
+  assert.equal(state.base?.maxRecoveriesPerHourPerAgent, "5");
+  assert.equal(state.draft.settleWindowMs, "1500");
+  assert.equal(isAdvancedDraftDirty(state, remoteConflict), true);
+
+  // 2. Adopting latest conflicts replaces only conflicted fields and preserves other local edits.
+  state = syncAdvancedDraftWithRemote(createAdvancedGuardDraftState(remoteInitial), remoteInitial);
+  state = editAdvancedDraftField(state, "maxRecoveriesPerHourPerAgent", "7", remoteInitial);
+  state = editAdvancedDraftField(state, "settleWindowMs", "1500", remoteInitial);
+  state = syncAdvancedDraftWithRemote(state, remoteConflict);
+  state = editAdvancedDraftField(state, "maxRecoveriesPerHourPerAgent", "3", remoteConflict);
+  state = adoptAdvancedConflicts(state, remoteConflict);
+  assert.deepEqual(state.conflicts, []);
+  assert.equal(state.draft.maxRecoveriesPerHourPerAgent, "5");
+  assert.equal(state.draft.settleWindowMs, "1500");
+  assert.equal(isAdvancedDraftDirty(state, remoteConflict), true);
+
+  // 3. Remote catching up to user's input ("3") after conflict clears conflict and dirtiness.
+  state = syncAdvancedDraftWithRemote(createAdvancedGuardDraftState(remoteInitial), remoteInitial);
+  state = editAdvancedDraftField(state, "maxRecoveriesPerHourPerAgent", "7", remoteInitial);
+  state = syncAdvancedDraftWithRemote(state, remoteConflict);
+  state = editAdvancedDraftField(state, "maxRecoveriesPerHourPerAgent", "3", remoteConflict);
+  const remoteReverted = advancedDraftFromSettings(settingsSchema.parse({
+    ...initial, maxRecoveriesPerHourPerAgent: 3, maxConcurrentCompactions: 4,
+  }));
+  state = syncAdvancedDraftWithRemote(state, remoteReverted);
+  assert.deepEqual(state.conflicts, []);
+  assert.equal(state.draft.maxRecoveriesPerHourPerAgent, "3");
+  assert.equal(isAdvancedDraftDirty(state, remoteReverted), false);
+
+  // 4. Uninitialized state (base === null) is never dirty and handles edits before sync safely.
+  const uninitialized = editAdvancedDraftField(
+    createAdvancedGuardDraftState(remoteInitial),
+    "maxRecoveriesPerHourPerAgent",
+    "7",
+    remoteInitial,
+  );
+  assert.equal(uninitialized.base, null);
+  assert.equal(isAdvancedDraftDirty(uninitialized, remoteInitial), false);
+});
+
 test("classifyExecutionRecord distinguishes manual release, unknown submission, permission settled, and true confirmed records", () => {
   const manualReleaseUnknown: Pick<Execution, "state" | "steps" | "permission" | "reason"> = {
     state: "settled",
@@ -248,4 +368,114 @@ test("classifyExecutionRecord distinguishes manual release, unknown submission, 
   assert.equal(confirmedClass.tone, "success");
   assert.equal(confirmedClass.label, "已完成");
   assert.equal(matchesExecutionFilter(trueConfirmed, "confirmed"), true);
+});
+
+test("event rule draft validation preserves maxHookTurnsPerHour from base/latest settings without duplicating it", () => {
+  const saved = settingsSchema.parse({ maxHookTurnsPerHour: 9 });
+  const eventDraft: Pick<RecoverySettings, "hookRules" | "actionLists" | "targets"> = {
+    hookRules: [{
+      id: "note-on-start",
+      enabled: true,
+      event: "started",
+      providers: ["*"],
+      actions: [{ type: "note", text: "started", stepId: "step-1" }],
+    }],
+    actionLists: saved.actionLists,
+    targets: saved.targets,
+  };
+
+  // Applying event draft against current settings.values keeps maxHookTurnsPerHour=9.
+  const applied = validateRuleSettings({ ...saved, ...eventDraft, rules: saved.rules }, [], saved);
+  assert.ok(applied.values);
+  assert.equal(applied.values.maxHookTurnsPerHour, 9);
+  assert.equal(applied.values.hookRules.length, 1);
+
+  // Switching draftBase to a newer revision where maxHookTurnsPerHour changed to 12 keeps 12 when saving hookDraft.
+  const newerRemote = settingsSchema.parse({ ...saved, maxHookTurnsPerHour: 12 });
+  const savedAfterSwitch = validateRuleSettings({ ...newerRemote, ...eventDraft, rules: newerRemote.rules }, [], newerRemote);
+  assert.ok(savedAfterSwitch.values);
+  assert.equal(savedAfterSwitch.values.maxHookTurnsPerHour, 12);
+
+  // Invalid hookRule is rejected cleanly without mutating settings.
+  const invalid = validateRuleSettings({
+    ...newerRemote,
+    ...eventDraft,
+    hookRules: [{
+      id: "bad-create-note",
+      enabled: true,
+      event: "create",
+      providers: ["*"],
+      workspaceIds: ["ws-1"],
+      actions: [{ type: "note", text: "invalid", stepId: "step-2" }],
+    }],
+  }, [], newerRemote);
+  assert.equal(invalid.values, undefined);
+  assert.ok(invalid.error);
+});
+
+test("validateRuleSettings rejects manual failure and event rule IDs that collide with reservedRuleIds while allowing non-colliding edits", () => {
+  const saved = settingsSchema.parse({});
+  const reservedRuleIds = ["future-v10-recovery", "future-v10-hook"];
+
+  const nonColliding = validateRuleSettings(
+    {
+      ...saved,
+      rules: [
+        ...saved.rules,
+        {
+          ...saved.rules[0],
+          id: "custom-recovery-rule",
+        },
+      ],
+      hookRules: [{
+        id: "custom-hook-rule",
+        enabled: true,
+        event: "started",
+        providers: ["*"],
+        actions: [{ type: "note", text: "started", stepId: "step-1" }],
+      }],
+    },
+    [],
+    saved,
+    reservedRuleIds,
+  );
+  assert.ok(nonColliding.values);
+
+  const collidingFailureRule = validateRuleSettings(
+    {
+      ...saved,
+      rules: [
+        ...saved.rules,
+        {
+          ...saved.rules[0],
+          id: "future-v10-recovery",
+        },
+      ],
+    },
+    [],
+    saved,
+    reservedRuleIds,
+  );
+  assert.equal(collidingFailureRule.values, undefined);
+  assert.match(collidingFailureRule.error ?? "", /future-v10-recovery/);
+  assert.match(collidingFailureRule.error ?? "", /高版本保留规则/);
+
+  const collidingEventRule = validateRuleSettings(
+    {
+      ...saved,
+      hookRules: [{
+        id: "future-v10-hook",
+        enabled: true,
+        event: "started",
+        providers: ["*"],
+        actions: [{ type: "note", text: "started", stepId: "step-2" }],
+      }],
+    },
+    [],
+    saved,
+    reservedRuleIds,
+  );
+  assert.equal(collidingEventRule.values, undefined);
+  assert.match(collidingEventRule.error ?? "", /future-v10-hook/);
+  assert.match(collidingEventRule.error ?? "", /高版本保留规则/);
 });

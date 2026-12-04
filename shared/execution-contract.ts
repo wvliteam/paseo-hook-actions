@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { canonicalType, completionFor } from "./action-bindings";
-import { DEFINITION_VERSION } from "./catalog-version";
+import { minimumDefinitionVersion } from "./catalog-version";
 import { timings, type HookEvent } from "./event-catalog";
 import { templateSpec, type ValueSpec } from "./value-spec";
 import type { HookAction, HookRule } from "./hook-actions";
@@ -32,7 +32,7 @@ export function snapshotContract(event: HookEvent | "failed", agentId: string, e
   rule: HookRule | RecoveryRule, actions: HookAction[], scope: { provider?: string; workspaceId?: string | null }): z.output<typeof contractSnapshotSchema> {
   const conditions = "event" in rule ? rule.tests : rule.conditions;
   return {
-    definitionVersion: rule.definitionVersion ?? DEFINITION_VERSION, hook: timings[event].label,
+    definitionVersion: Math.max(rule.definitionVersion ?? 1, minimumDefinitionVersion(rule)), hook: timings[event].label,
     agentId, eventId, provider: scope.provider, workspaceId: scope.workspaceId, providers: [...rule.providers], workspaceIds: rule.workspaceIds?.slice(),
     // Arbitrary comparison values, prompts, metadata, permission input and webhook bodies may contain private data.
     conditions: (conditions ?? []).map(group => group.map(test => ({ field: test.field, op: test.op,

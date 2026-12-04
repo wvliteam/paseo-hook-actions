@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import fsPromises from "node:fs/promises";
 import { access, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { PluginHookAgent } from "@getpaseo/plugin/server";
-import { settingsSchema } from "../shared/contracts";
+import { historyRpc, settingsSchema } from "../shared/contracts";
 import type { Execution } from "../shared/hook-actions";
 import { DedupLedgerError, HookRunner } from "../server/hook-runner";
 import { readJson } from "../server/prompt-tracker";
@@ -52,6 +54,16 @@ const startedConfig = settingsSchema.parse({
     actions: [{ type: "note", text: "started" }],
   }],
 });
+
+function beforeTimeout<T>(promise: Promise<T>, label: string, ms = 15000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), ms);
+    promise.then(
+      value => { clearTimeout(timer); resolve(value); },
+      error => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
 
 test("default 100-record pruning preserves idempotency so replaying event #1 does not re-execute", async () => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-retention-dedup-"));
@@ -138,8 +150,9 @@ test("two HookRunner instances sharing a Store serialize pruning and never overw
     const [res1, res2] = await Promise.all([prune1Promise, prune2Promise]);
     assert.equal(res1.runs + res2.runs, 2);
 
-    const dedupRaw = JSON.parse(await readFile(join(dir, "hooks", hash(agent.id), "dedup.json"), "utf8")) as Record<string, unknown>;
-    assert.equal(Object.keys(dedupRaw).length, 2, "both pruned events must be recorded in dedup.json");
+    const dedupRaw = JSON.parse(await readFile(join(dir, "hooks", hash(agent.id), "dedup.json"), "utf8")) as { version: number; executions: Record<string, string> };
+    assert.equal(dedupRaw.version, 2);
+    assert.equal(Object.keys(dedupRaw.executions).length, 2, "both pruned events must be recorded in dedup.json");
 
     await runner2.dispatch("started", agent, "turn-1", { "turn.id": "turn-1" }, perform);
     await runner2.dispatch("started", agent, "turn-2", { "turn.id": "turn-2" }, perform);
@@ -440,8 +453,9 @@ test("two independent OS processes forced into lock contention via IPC serialize
       assert.equal(p2EnteredCritical, true, "Process 2 must enter critical section after Process 1 releases lock");
       assert.equal(r1.runs + r2.runs, 2);
 
-      const dedup = JSON.parse(await readFile(join(dir, "hooks", hash(agent.id), "dedup.json"), "utf8")) as Record<string, unknown>;
-      assert.equal(Object.keys(dedup).length, 2, "both cross-process pruned entries must survive in dedup.json");
+      const dedup = JSON.parse(await readFile(join(dir, "hooks", hash(agent.id), "dedup.json"), "utf8")) as { version: number; executions: Record<string, string> };
+      assert.equal(dedup.version, 2);
+      assert.equal(Object.keys(dedup.executions).length, 2, "both cross-process pruned entries must survive in dedup.json");
 
       const runner = new HookRunner(store, async () => startedConfig, () => false);
       let performCount = 0;
@@ -713,6 +727,480 @@ test("periodic maintenance timer actually fires, survives a sweep error, prunes 
     // After stop(), no further scheduled sweeps may fire.
     await new Promise(resolve => setTimeout(resolve, 60));
     assert.equal(sweepCalls, callsAtStop, "no maintenance sweeps may fire after stop()");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("pruneHistory prunes expired notify-*.json rate-limit files while retaining active ones", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-retention-notify-"));
+  try {
+    const store = new Store(dir);
+    const runner = new HookRunner(store, async () => startedConfig, () => false);
+    const agent = "agent-notify-prune-1";
+    const agentDir = join(dir, "hooks", hash(agent));
+    const now = 1_800_000_000_000;
+    const recentMtime = new Date(now - 60 * 60_000);
+    const expiredMtime = new Date(now - 3 * 3600_000);
+
+    const recentFile = join(agentDir, "notify-recent.json");
+    await writeAtomic(recentFile, [now - 10_000]);
+    await utimes(recentFile, recentMtime, recentMtime);
+
+    const activeWindowOldMtime = join(agentDir, "notify-active-window.json");
+    await writeAtomic(activeWindowOldMtime, [now - 30 * 60_000]);
+    await utimes(activeWindowOldMtime, expiredMtime, expiredMtime);
+
+    const expiredFile = join(agentDir, "notify-expired.json");
+    await writeAtomic(expiredFile, [now - 90 * 60_000]);
+    await utimes(expiredFile, expiredMtime, expiredMtime);
+
+    const invalidFile = join(agentDir, "notify-invalid.json");
+    await writeFile(invalidFile, "{not-json", "utf8");
+    await utimes(invalidFile, expiredMtime, expiredMtime);
+
+    const pruned = await runner.pruneHistory(agent, { now });
+    assert.equal(pruned.notifications, 2);
+
+    const remaining = (await readdir(agentDir)).filter(f => f.startsWith("notify-")).sort();
+    assert.deepEqual(remaining, ["notify-active-window.json", "notify-recent.json"]);
+
+    await runner.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+for (const firstOperation of ["pruning", "reservation"] as const) {
+  test(`notification pruning shares a per-file lock across runners with ${firstOperation} first`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-notify-prune-race-"));
+    const runner1 = new HookRunner(new Store(dir), async () => startedConfig, () => false);
+    const runner2 = new HookRunner(new Store(dir), async () => startedConfig, () => false);
+    const agent = "agent-notify-prune-race";
+    const rule = "rule-notify-prune-race";
+    const file = `notify-${hash(rule)}.json`;
+    const path = join(dir, "hooks", hash(agent), file);
+    const now = Date.now();
+    let readStarted!: () => void;
+    const firstRead = new Promise<void>(resolve => { readStarted = resolve; });
+    let releaseRead!: () => void;
+    const readAllowed = new Promise<void>(resolve => { releaseRead = resolve; });
+    const originalReadFile = fsPromises.readFile;
+    let paused = false;
+    let unexpectedRelease: (() => Promise<void>) | undefined;
+    let pruning: ReturnType<HookRunner["pruneHistory"]> | undefined;
+    let reserving: Promise<boolean> | undefined;
+    try {
+      await writeAtomic(path, [now - 90 * 60_000]);
+      const old = new Date(now - 3 * 3600_000);
+      await utimes(path, old, old);
+      // Pause the first operation after it captures the expired contents.
+      fsPromises.readFile = (async (...args: Parameters<typeof fsPromises.readFile>) => {
+        const raw = await Reflect.apply(originalReadFile, fsPromises, args);
+        if (args[0] === path && !paused) {
+          paused = true;
+          readStarted();
+          await readAllowed;
+        }
+        return raw;
+      }) as typeof fsPromises.readFile;
+      syncBuiltinESMExports();
+
+      if (firstOperation === "pruning") pruning = runner1.pruneHistory(agent, { now });
+      else reserving = runner1.reserveNotification(agent, rule, 1);
+      await beforeTimeout(firstRead, "maintenance notification read");
+      const budgetLocks = new Store(join(dir, "hooks", "locks"));
+      await assert.rejects(async () => {
+        unexpectedRelease = await budgetLocks.acquire(JSON.stringify(["notify-budget", hash(agent), file]));
+      }, /另一个恢复任务持有会话锁/, "the captured contents must be protected by the reservation's actual file lock");
+
+      if (firstOperation === "pruning") reserving = runner2.reserveNotification(agent, rule, 1);
+      else pruning = runner2.pruneHistory(agent, { now });
+      assert.equal(await beforeTimeout(runner2.reserveNotification(agent, "independent-rule", 1), "independent notification budget"), true);
+      releaseRead();
+      assert.equal((await beforeTimeout(pruning!, "notification pruning")).notifications, firstOperation === "pruning" ? 1 : 0);
+      assert.equal(await beforeTimeout(reserving!, "queued notification reservation"), true);
+      const ledger = await readJson(path) as number[];
+      assert.equal(ledger.length, 1, "the fresh reservation must survive pruning");
+      assert.ok(ledger[0] >= now);
+      assert.equal(await runner1.reserveNotification(agent, rule, 1), false, "pruning must not reset the active max-1 budget");
+    } finally {
+      releaseRead();
+      await unexpectedRelease?.();
+      fsPromises.readFile = originalReadFile;
+      syncBuiltinESMExports();
+      await Promise.allSettled([pruning, reserving]);
+      await Promise.all([runner1.stop(), runner2.stop()]);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("notification pruning defers an externally locked budget and continues other files", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-notify-prune-xproc-"));
+  const runner = new HookRunner(new Store(dir), async () => startedConfig, () => false);
+  const agent = "agent-notify-prune-xproc";
+  const rule = "locked-rule";
+  const file = `notify-${hash(rule)}.json`;
+  const path = join(dir, "hooks", hash(agent), file);
+  const otherPath = join(dir, "hooks", hash(agent), `notify-${hash("other-rule")}.json`);
+  const now = Date.now();
+  let child: ReturnType<typeof spawn> | undefined;
+  let exited: Promise<void> | undefined;
+  try {
+    for (const ledger of [path, otherPath]) {
+      await writeAtomic(ledger, [now - 90 * 60_000]);
+      const old = new Date(now - 3 * 3600_000);
+      await utimes(ledger, old, old);
+    }
+    const workerScript = `
+      import { Store } from "./server/store.ts";
+      const locks = new Store(process.env.TEST_LOCK_DIR);
+      const release = await locks.acquire(process.env.TEST_NOTIFY_LANE);
+      const resume = new Promise(resolve => process.once("message", resolve));
+      process.send?.({ type: "locked" });
+      await resume;
+      await release();
+      process.disconnect?.();
+    `;
+    child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", workerScript], {
+      env: { ...process.env, TEST_LOCK_DIR: join(dir, "hooks", "locks"), TEST_NOTIFY_LANE: JSON.stringify(["notify-budget", hash(agent), file]) },
+      stdio: ["ignore", "ignore", "pipe", "ipc"],
+    });
+    const worker = child;
+    let stderr = "";
+    worker.stderr?.on("data", chunk => { stderr += String(chunk); });
+    const locked = new Promise<void>((resolve, reject) => {
+      worker.once("message", message => {
+        if ((message as { type?: string })?.type === "locked") resolve();
+        else reject(new Error("Unexpected notification lock worker message"));
+      });
+      worker.once("error", reject);
+      worker.once("exit", code => reject(new Error(`Notification lock worker exited before handshake (${code}): ${stderr}`)));
+    });
+    exited = new Promise<void>((resolve, reject) => {
+      worker.once("error", reject);
+      worker.once("exit", code => code === 0 ? resolve() : reject(new Error(`Notification lock worker failed (${code}): ${stderr}`)));
+    });
+    void exited.catch(() => {});
+    await beforeTimeout(locked, "external notification budget lock");
+
+    const pruned = await beforeTimeout(runner.pruneHistory(agent, { now }), "pruning around an externally locked budget");
+    assert.equal(pruned.notifications, 1);
+    assert.deepEqual(await readJson(path), [now - 90 * 60_000], "maintenance must leave the other process's budget untouched");
+    await assert.rejects(access(otherPath));
+    await assert.rejects(runner.reserveNotification(agent, rule, 1), /另一个恢复任务持有会话锁/, "reservations must use the same cross-process lock");
+    assert.equal(await runner.reserveNotification(agent, "other-rule", 1), true);
+
+    worker.send({ type: "release" });
+    await beforeTimeout(exited, "external notification lock release");
+    assert.equal(await runner.reserveNotification(agent, rule, 1), true);
+    assert.equal((await runner.pruneHistory(agent, { now })).notifications, 0);
+    assert.equal((await readJson(path) as number[]).length, 1);
+    assert.equal(await runner.reserveNotification(agent, rule, 1), false);
+  } finally {
+    if (child && child.exitCode === null) child.kill();
+    if (exited) await Promise.allSettled([exited]);
+    await runner.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("pruneHistory compacts unreferenced automatic-turn markers without expiring suppression or deleting unknown ownership", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-retention-autoturn-"));
+  try {
+    const store = new Store(dir);
+    const runner = new HookRunner(store, async () => startedConfig, () => false);
+    const agent = "agent-autoturn-prune-1";
+    const agentDir = join(dir, "hooks", hash(agent));
+    const runsDir = join(agentDir, "runs");
+    const autoDir = join(agentDir, "automatic-turns");
+    const now = 1_800_000_000_000;
+
+    // Retained execution records in runs/ and model.pending
+    await writeAtomic(join(runsDir, "retained.json"), makeExec("exec-retained", "confirmed", now - 1000));
+    await writeAtomic(join(runsDir, "pending.json"), makeExec("exec-pending", "pending", now - 120 * 86400000));
+    await writeAtomic(join(agentDir, "model.json"), { pending: "exec-model-pending", attempts: [] });
+
+    const within90d = new Date(now - 60 * 86400000);
+    const past90d = new Date(now - 95 * 86400000);
+
+    // 1. Within 90 days even when execution record is gone -> MUST keep
+    const recentUnref = join(autoDir, hash("turn-within-90d") + ".json");
+    await writeAtomic(recentUnref, "exec-already-pruned");
+    await utimes(recentUnref, within90d, within90d);
+
+    // 2. Past 90 days, referenced by retained run in runs/ -> MUST keep
+    const oldRetainedRef = join(autoDir, hash("turn-old-retained") + ".json");
+    await writeAtomic(oldRetainedRef, "exec-retained");
+    await utimes(oldRetainedRef, past90d, past90d);
+
+    // 3. Past 90 days, referenced by pending run -> MUST keep
+    const oldPendingRef = join(autoDir, hash("turn-old-pending") + ".json");
+    await writeAtomic(oldPendingRef, "exec-pending");
+    await utimes(oldPendingRef, past90d, past90d);
+
+    // 4. Past 90 days, referenced by model.pending -> MUST keep
+    const oldModelRef = join(autoDir, hash("turn-old-model") + ".json");
+    await writeAtomic(oldModelRef, "exec-model-pending");
+    await utimes(oldModelRef, past90d, past90d);
+
+    // 5. Past 90 days AND unreferenced -> retire the individual file only after persisting suppression.
+    const oldUnref = join(autoDir, hash("turn-old-unref") + ".json");
+    await writeAtomic(oldUnref, "exec-gone");
+    await utimes(oldUnref, past90d, past90d);
+
+    // 6. Unknown ownership is preserved, keeping the original fail-closed behavior.
+    const oldInvalid = join(autoDir, hash("turn-old-invalid") + ".json");
+    await writeFile(oldInvalid, "{not-valid", "utf8");
+    await utimes(oldInvalid, past90d, past90d);
+
+    const pruned = await runner.pruneHistory(agent, { now });
+    assert.equal(pruned.automaticTurns, 1);
+    assert.deepEqual(await readJson(join(agentDir, "automatic-turns-index.json")), { version: 1, turns: [hash("turn-old-unref")] });
+
+    const remaining = (await readdir(autoDir)).sort();
+    assert.deepEqual(remaining, [
+      "turn-old-model", "turn-old-pending", "turn-old-retained", "turn-within-90d", "turn-old-invalid",
+    ].map(turn => hash(turn) + ".json").sort());
+
+    await runner.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("HookRunner.history respects requested limit (default 20, up to 200) across runs and recovery history", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-history-limit-"));
+  try {
+    const store = new Store(dir);
+    const runner = new HookRunner(store, async () => startedConfig, () => false);
+    const agent = "agent-history-limit";
+    const runsDir = join(dir, "hooks", hash(agent), "runs");
+    const recoveryDir = join(dir, "history", hash(agent));
+    const base = 1_800_000_000_000;
+
+    for (let i = 1; i <= 25; i++) {
+      await writeAtomic(join(runsDir, `run-${i}.json`), makeExec(`run-${i}`, "confirmed", base + i * 2000));
+    }
+    for (let i = 1; i <= 20; i++) {
+      await writeAtomic(join(recoveryDir, `rec-${i}.json`), makeExec(`rec-${i}`, "confirmed", base + i * 2000 + 1000));
+    }
+
+    const defaultRows = await runner.history(agent);
+    assert.equal(defaultRows.length, 20);
+    assert.equal(defaultRows[0].id, "run-25");
+
+    const pageRows = await runner.history(agent, 35);
+    assert.equal(pageRows.length, 35);
+    assert.equal(pageRows[0].id, "run-25");
+    assert.equal(pageRows[1].id, "run-24");
+    assert.equal(pageRows[5].id, "rec-20");
+
+    const clampedMin = await runner.history(agent, 0);
+    assert.equal(clampedMin.length, 1);
+
+    const clampedMax = await runner.history(agent, 500);
+    assert.equal(clampedMax.length, 45);
+
+    await runner.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("historyRpc input schema accepts optional limit 1..200 and rejects out-of-range values", () => {
+  assert.deepEqual(historyRpc.input.parse({ agentId: "a" }), { agentId: "a" });
+  assert.deepEqual(historyRpc.input.parse({ agentId: "a", limit: 1 }), { agentId: "a", limit: 1 });
+  assert.deepEqual(historyRpc.input.parse({ agentId: "a", limit: 40 }), { agentId: "a", limit: 40 });
+  assert.deepEqual(historyRpc.input.parse({ agentId: "a", limit: 200 }), { agentId: "a", limit: 200 });
+  assert.equal(historyRpc.input.safeParse({ agentId: "a", limit: 0 }).success, false);
+  assert.equal(historyRpc.input.safeParse({ agentId: "a", limit: 201 }).success, false);
+  assert.equal(historyRpc.input.safeParse({ agentId: "a", limit: 20.5 }).success, false);
+});
+
+test("HookRunner.history caches unchanged files and paginates top-K via external .history-index ordered by startedAt", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-history-index-"));
+  try {
+    const store = new Store(dir);
+    const agent = "agent-index-pagination";
+    const runsDir = join(dir, "hooks", hash(agent), "runs");
+    const base = 1_800_000_000_000;
+
+    for (let i = 1; i <= 60; i++) {
+      await writeAtomic(join(runsDir, `e-${i}.json`), makeExec(`e-${i}`, "confirmed", base + i * 1000));
+    }
+    // Give oldest startedAt (e-1) a newer mtime and newest startedAt (e-60) an older mtime
+    // so sort correctness proves startedAt ordering is preserved rather than mtimeMs.
+    const nowSec = Date.now() / 1000;
+    await utimes(join(runsDir, "e-1.json"), nowSec + 3600, nowSec + 3600);
+    await utimes(join(runsDir, "e-60.json"), nowSec - 3600, nowSec - 3600);
+
+    const readCounts = (reads: string[]) => (filePath: string) => {
+      reads.push(filePath.split("/").pop()!);
+      return readJson(filePath);
+    };
+
+    const reads1: string[] = [];
+    const runner1 = new HookRunner(store, async () => startedConfig, () => false, undefined, {
+      readRecordFile: readCounts(reads1),
+    });
+    const coldRows = await runner1.history(agent, 20);
+    assert.equal(reads1.length, 60);
+    assert.equal(coldRows.length, 20);
+    assert.equal(coldRows[0].id, "e-60");
+    assert.equal(coldRows[19].id, "e-41");
+
+    // Ensure no index file was placed inside runs/ and external .history-index exists.
+    assert.equal((await readdir(runsDir)).filter(f => !f.endsWith(".json")).length, 0);
+    assert.equal((await readdir(runsDir)).length, 60);
+    const indexPath = join(dir, ".history-index", `${hash(runsDir)}.json`);
+    await access(indexPath);
+
+    reads1.length = 0;
+    const warm20 = await runner1.history(agent, 20);
+    const warm40 = await runner1.history(agent, 40);
+    assert.equal(reads1.length, 0);
+    assert.equal(warm20.length, 20);
+    assert.equal(warm40.length, 40);
+    assert.equal(warm40[0].id, "e-60");
+    assert.equal(warm40[39].id, "e-21");
+    await runner1.stop();
+
+    // Fresh HookRunner sharing the store reads ONLY top-20, then ONLY next-20 on pagination.
+    const reads2: string[] = [];
+    const runner2 = new HookRunner(store, async () => startedConfig, () => false, undefined, {
+      readRecordFile: readCounts(reads2),
+    });
+    const page20 = await runner2.history(agent, 20);
+    assert.equal(page20.length, 20);
+    assert.equal(page20[0].id, "e-60");
+    assert.equal(page20[19].id, "e-41");
+    assert.equal(reads2.length, 20);
+    assert.equal(new Set(reads2).size, 20);
+    assert.ok(reads2.includes("e-60.json"));
+    assert.ok(!reads2.includes("e-1.json"));
+
+    reads2.length = 0;
+    const page40 = await runner2.history(agent, 40);
+    assert.equal(page40.length, 40);
+    assert.equal(page40[0].id, "e-60");
+    assert.equal(page40[39].id, "e-21");
+    assert.equal(reads2.length, 20);
+    assert.ok(reads2.includes("e-40.json"));
+    assert.ok(reads2.includes("e-21.json"));
+    assert.ok(!reads2.includes("e-60.json"));
+    assert.ok(!reads2.includes("e-1.json"));
+    await runner2.stop();
+
+    // Mutate one older file and add one new file: fresh runner only reads mutated/added + needed top-K.
+    await writeAtomic(join(runsDir, "e-61.json"), makeExec("e-61", "confirmed", base + 61 * 1000));
+    await writeAtomic(join(runsDir, "e-10.json"), makeExec("e-10", "failed", base + 10 * 1000, base + 99_000));
+    const reads3: string[] = [];
+    const runner3 = new HookRunner(store, async () => startedConfig, () => false, undefined, {
+      readRecordFile: readCounts(reads3),
+    });
+    const pageAfterMutate = await runner3.history(agent, 20);
+    assert.equal(pageAfterMutate.length, 20);
+    assert.equal(pageAfterMutate[0].id, "e-61");
+    assert.equal(pageAfterMutate[19].id, "e-42");
+    assert.equal(reads3.length, 21);
+    assert.ok(reads3.includes("e-61.json"));
+    assert.ok(reads3.includes("e-10.json"));
+    assert.ok(!reads3.includes("e-1.json"));
+    assert.ok(!reads3.includes("e-20.json"));
+    await runner3.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("HookRunner.history transparently falls back and rebuilds when .history-index is corrupt", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-history-corrupt-index-"));
+  try {
+    const store = new Store(dir);
+    const agent = "agent-corrupt-index";
+    const runsDir = join(dir, "hooks", hash(agent), "runs");
+    const base = 1_800_000_000_000;
+
+    for (let i = 1; i <= 25; i++) {
+      await writeAtomic(join(runsDir, `c-${i}.json`), makeExec(`c-${i}`, "confirmed", base + i * 1000));
+    }
+
+    const runner1 = new HookRunner(store, async () => startedConfig, () => false);
+    assert.equal((await runner1.history(agent, 5)).length, 5);
+    await runner1.stop();
+
+    const indexPath = join(dir, ".history-index", `${hash(runsDir)}.json`);
+    // Case 1: unparseable JSON
+    await writeFile(indexPath, "{corrupt-json", "utf8");
+    const runner2 = new HookRunner(store, async () => startedConfig, () => false);
+    const recovered1 = await runner2.history(agent, 5);
+    assert.deepEqual(recovered1.map(r => r.id), ["c-25", "c-24", "c-23", "c-22", "c-21"]);
+    await runner2.stop();
+
+    // Repaired index allows top-5 cold read on fresh runner without scanning all 25.
+    const readsAfterRepair: string[] = [];
+    const runner3 = new HookRunner(store, async () => startedConfig, () => false, undefined, {
+      readRecordFile: filePath => {
+        readsAfterRepair.push(filePath.split("/").pop()!);
+        return readJson(filePath);
+      },
+    });
+    assert.equal((await runner3.history(agent, 5)).length, 5);
+    assert.equal(readsAfterRepair.length, 5);
+    await runner3.stop();
+
+    // Case 2: schema-invalid index JSON
+    await writeFile(indexPath, JSON.stringify({ entries: { "c-1.json": { mtimeMs: "bad" } } }), "utf8");
+    const runner4 = new HookRunner(store, async () => startedConfig, () => false);
+    const recovered2 = await runner4.history(agent, 5);
+    assert.deepEqual(recovered2.map(r => r.id), ["c-25", "c-24", "c-23", "c-22", "c-21"]);
+    await runner4.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("HookRunner.history invalidates only modified files on writeAtomic and writeFile updates", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-history-modify-"));
+  try {
+    const store = new Store(dir);
+    const agent = "agent-direct-modify";
+    const runsDir = join(dir, "hooks", hash(agent), "runs");
+    const base = 1_800_000_000_000;
+
+    for (let i = 1; i <= 5; i++) {
+      await writeAtomic(join(runsDir, `m-${i}.json`), makeExec(`m-${i}`, "confirmed", base + i * 1000));
+    }
+
+    const reads: string[] = [];
+    const runner = new HookRunner(store, async () => startedConfig, () => false, undefined, {
+      readRecordFile: filePath => {
+        reads.push(filePath.split("/").pop()!);
+        return readJson(filePath);
+      },
+    });
+
+    const initial = await runner.history(agent, 20);
+    assert.equal(reads.length, 5);
+    assert.equal(initial[0].id, "m-5");
+
+    // Case 1: direct writeAtomic updating state
+    reads.length = 0;
+    await writeAtomic(join(runsDir, "m-3.json"), makeExec("m-3", "failed", base + 3000, base + 8000));
+    const afterAtomic = await runner.history(agent, 20);
+    assert.deepEqual(reads, ["m-3.json"]);
+    assert.equal(afterAtomic.find(r => r.id === "m-3")?.state, "failed");
+
+    // Case 2: direct in-place writeFile updating startedAt
+    reads.length = 0;
+    await writeFile(join(runsDir, "m-1.json"), JSON.stringify(makeExec("m-1", "confirmed", base + 10_000)), "utf8");
+    const afterWriteFile = await runner.history(agent, 20);
+    assert.deepEqual(reads, ["m-1.json"]);
+    assert.equal(afterWriteFile[0].id, "m-1");
+
+    await runner.stop();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

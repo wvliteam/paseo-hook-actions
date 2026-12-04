@@ -217,25 +217,25 @@ export function ruleExpression(rule: RecoveryRule): string {
   return "[" + condition + "] -> (" + actions + ")";
 }
 
-export function ruleProviderSummary(rule: RecoveryRule): string {
+export function ruleProviderSummary(rule: RecoveryRule, labels = { all: "全部", unconfigured: "未配置", conditional: "按条件匹配" }): string {
   if (!rule.conditions) {
-    if (rule.providers.includes("*")) return "全部";
-    return rule.providers.join(", ") || "未配置";
+    if (rule.providers.includes("*")) return labels.all;
+    return rule.providers.join(", ") || labels.unconfigured;
   }
   const hasAnyProviderCondition = rule.conditions.some(group => group.some(condition => condition.field === "provider"));
-  if (!hasAnyProviderCondition) return "全部";
+  if (!hasAnyProviderCondition) return labels.all;
   const providers: string[] = [];
   for (const group of rule.conditions) {
     const providerConditions = group.filter(condition => condition.field === "provider");
-    if (!providerConditions.length) return "按条件匹配";
-    if (providerConditions.some(condition => condition.op !== "equal")) return "按条件匹配";
+    if (!providerConditions.length) return labels.conditional;
+    if (providerConditions.some(condition => condition.op !== "equal")) return labels.conditional;
     const uniqueInGroup = new Set(providerConditions.map(condition => condition.value));
-    if (uniqueInGroup.size !== 1) return "按条件匹配";
+    if (uniqueInGroup.size !== 1) return labels.conditional;
     const [value] = uniqueInGroup;
-    if (typeof value !== "string") return "按条件匹配";
+    if (typeof value !== "string") return labels.conditional;
     if (!providers.includes(value)) providers.push(value);
   }
-  return providers.length ? providers.join(", ") : "按条件匹配";
+  return providers.length ? providers.join(", ") : labels.conditional;
 }
 
 // Legacy matching is retained until the user explicitly edits its conditions.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { moveRuleToIndex, ruleDropTarget } from "../client/rule-order";
+import { isRuleDragDisabled, moveRuleToIndex, ruleDropTarget } from "../client/rule-order";
 
 test("moving a rule inserts it at its global priority and preserves all other rules", () => {
   const rules = [{ id: "first" }, { id: "hidden" }, { id: "last" }];
@@ -31,4 +31,14 @@ test("filtered drop targets select the visible neighbor while insertion retains 
   assert.equal(target.after, true);
   assert.deepEqual(moveRuleToIndex(rules, "first", rules.findIndex(rule => rule.id === target.id)).map(rule => rule.id), ["hidden", "last", "first"]);
   assert.deepEqual(ruleDropTarget([], "first", 100), { id: "first", offset: 0, after: false });
+});
+
+test("isRuleDragDisabled disables dragging when filtered, blocked, or under two rules", () => {
+  assert.equal(isRuleDragDisabled({ ruleCount: 2, hasFilters: false }), false);
+  assert.equal(isRuleDragDisabled({ ruleCount: 3, hasFilters: false, blocked: false }), false);
+
+  assert.equal(isRuleDragDisabled({ ruleCount: 3, hasFilters: true }), true);
+  assert.equal(isRuleDragDisabled({ ruleCount: 0, hasFilters: false }), true);
+  assert.equal(isRuleDragDisabled({ ruleCount: 1, hasFilters: false }), true);
+  assert.equal(isRuleDragDisabled({ ruleCount: 3, hasFilters: false, blocked: true }), true);
 });

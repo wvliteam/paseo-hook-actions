@@ -47,7 +47,7 @@ export const actionTemplates = defineSettings({ id: "action-templates", scope: "
 
 /** A partial legacy template stays readable. It can be linked only after it passes the executable contract. */
 export function shortcutIssue(entry: ActionTemplate, targets: readonly Target[]): string | undefined {
-  if (entry.definitionVersion !== undefined && entry.definitionVersion !== DEFINITION_VERSION) return "动作目录版本不兼容";
+  if (entry.definitionVersion !== undefined && entry.definitionVersion > DEFINITION_VERSION) return "动作目录版本不兼容";
   if (entry.action.shortcutId) return "命名动作不能引用其他命名动作";
   if (entry.action.type === "notify" && !entry.action.target) return "请选择已登记的通知目标";
   if (entry.action.type === "mcp" && !entry.action.target) return "请选择已登记的 MCP 服务";

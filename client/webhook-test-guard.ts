@@ -40,6 +40,7 @@ export function webhookConfigSignature(target: Target): string {
     encodeSignatureValue(target.id),
     encodeSignatureValue(target.url ?? ""),
     encodeSignatureValue(target.method ?? "POST"),
+    encodeSignatureValue(target.bodyFormat ?? "json"),
     encodeSignatureValue(target.timeoutMs),
     encodeHeadersSignature(target.headers),
     encodeSignatureValue(target.body),

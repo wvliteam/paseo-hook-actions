@@ -526,7 +526,7 @@ test("N3 & E2: customFieldKeysFromConfig extracts custom keys cleanly and 20 act
     actions: [{ type: "continue", prompt: "continue" }],
   }));
   const withFuture = preferences.schema.safeParse({
-    rules: [...twentyActive, { id: "future-rule", definitionVersion: 2, unknownField: true }],
+    rules: [...twentyActive, { id: "future-rule", definitionVersion: 3, unknownField: true }],
   });
   assert.equal(withFuture.success, true);
 });

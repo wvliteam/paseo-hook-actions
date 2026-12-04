@@ -1,3 +1,4 @@
+import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
@@ -16,7 +17,8 @@ export function RuleStatusFilter({ value, disabled, theme, onValueChange }: {
   theme: PluginSurfaceProps["theme"];
   onValueChange(value: string): void;
 }) {
-  return <SegmentedControl label="筛选规则状态" value={value} options={ruleStatusOptions} disabled={disabled} theme={theme} onValueChange={onValueChange} />;
+  const { tx, locale } = useI18n();
+  return <SegmentedControl label={tx("筛选规则状态")} value={value} options={ruleStatusOptions.map(option => ({ ...option, label: tx(option.label) }))} disabled={disabled} theme={theme} onValueChange={onValueChange} />;
 }
 
 export function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle }: {
@@ -26,17 +28,18 @@ export function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle 
   theme: PluginSurfaceProps["theme"];
   onToggle(): void;
 }) {
+  const { tx, locale } = useI18n();
   if (!isEditing) {
     return (
       <StatusPill
-        label={rule.enabled ? "启用" : "停用"}
+        label={rule.enabled ? tx("启用") : tx("停用")}
         color={rule.enabled ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
         muted={!rule.enabled}
         theme={theme}
       />
     );
   }
-  return <Pressable accessibilityRole="checkbox" accessibilityLabel={"启用规则 " + rule.id}
+  return <Pressable accessibilityRole="checkbox" accessibilityLabel={tx("启用规则 ") + rule.id}
     accessibilityState={{ checked: rule.enabled, disabled }} aria-checked={rule.enabled} disabled={disabled}
     onPress={onToggle}
     style={state => {
@@ -58,7 +61,7 @@ export function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle 
     <View style={{ width: 16, height: 16, borderRadius: 4, borderWidth: 1.5, borderColor: rule.enabled ? theme.colors.accent : theme.colors.foregroundMuted, backgroundColor: rule.enabled ? theme.colors.accent : "transparent", alignItems: "center", justifyContent: "center" }}>
       {rule.enabled && <Icon name="Check" size={11} color={theme.colors.accentForeground} />}
     </View>
-    <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>{rule.enabled ? "启用" : "停用"}</Text>
+    <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>{rule.enabled ? tx("启用") : tx("停用")}</Text>
   </Pressable>;
 }
 
@@ -109,13 +112,14 @@ export function RuleOrderModal({ orderingRuleId, rules, saving, theme, onClose, 
   onClose(): void;
   onMove(ruleId: string, index: number): void;
 }) {
-  return <Modal title="调整规则顺序" open={orderingRuleId !== null} onOpenChange={open => { if (!open) onClose(); }}>
+  const { tx, locale } = useI18n();
+  return <Modal title={tx("调整规则顺序")} open={orderingRuleId !== null} onOpenChange={open => { if (!open) onClose(); }}>
     <Modal.Content>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20, marginBottom: 6 }}>选择“{orderingRuleId}”在完整列表中的位置，点击“保存规则”后生效。</Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20, marginBottom: 6 }}>{tx("选择“")}{orderingRuleId}{tx("”在完整列表中的位置，点击“保存规则”后生效。")}</Text>
       <View style={{ gap: 8 }}>
         {rules.map((rule, index) => {
           const current = rule.id === orderingRuleId;
-          return <Pressable key={rule.id} accessibilityRole="button" accessibilityLabel={`移至优先级 ${index + 1}`}
+          return <Pressable key={rule.id} accessibilityRole="button" accessibilityLabel={tx("移至优先级 {{p0}}", { p0: index + 1 })}
             accessibilityState={{ selected: current, disabled: saving }} aria-selected={current} disabled={saving}
             onPress={() => { if (orderingRuleId) onMove(orderingRuleId, index); onClose(); }}
             style={s => {
@@ -131,7 +135,7 @@ export function RuleOrderModal({ orderingRuleId, rules, saving, theme, onClose, 
                 backgroundColor: s.pressed ? theme.colors.surface2 : current ? withAlpha(theme.colors.accent, 0.08) : hovered ? theme.colors.surface1 : theme.colors.surface0,
               };
             }}>
-            <Text style={{ color: current ? theme.colors.accent : theme.colors.foreground, fontSize: 13, fontWeight: current ? "600" : "500", fontVariant: ["tabular-nums"] }}>第 {index + 1} 位{current ? " · 当前位置" : ""}</Text>
+            <Text style={{ color: current ? theme.colors.accent : theme.colors.foreground, fontSize: 13, fontWeight: current ? "600" : "500", fontVariant: ["tabular-nums"] }}>{tx("第")}{index + 1} {tx("位")}{current ? tx(" · 当前位置") : ""}</Text>
             <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{rule.id}</Text>
           </Pressable>;
         })}

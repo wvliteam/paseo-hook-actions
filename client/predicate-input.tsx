@@ -1,3 +1,4 @@
+import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -16,7 +17,9 @@ function NumericTarget({ test, theme, label, disabled, set }: { test: Predicate;
   return <RuleInput label={label} disabled={disabled} value={text} theme={theme} onChange={raw => { setText(raw); set(raw); }} />;
 }
 
-export function PredicateInput({ test, theme, change, label = "条件值", disabled = false }: { test: Predicate; label?: string; disabled?: boolean; theme: PluginSurfaceProps["theme"]; change(next: Predicate): void }) {
+export function PredicateInput({ test, theme, change, label: suppliedLabel, disabled = false }: { test: Predicate; label?: string; disabled?: boolean; theme: PluginSurfaceProps["theme"]; change(next: Predicate): void }) {
+  const { tx, locale } = useI18n();
+  const label = suppliedLabel ?? tx("条件值");
   const closeMenu = useCloseRuleMenu();
   const [hovered, setHovered] = useState<string>();
   const [focused, setFocused] = useState<string>();
@@ -31,7 +34,7 @@ export function PredicateInput({ test, theme, change, label = "条件值", disab
       <View role="group" accessibilityLabel={label} aria-label={label} style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
         {field.values.map(value => {
           const checked = selected.includes(value);
-          const option = enumChoice(test.field, value);
+          const option = enumChoice(test.field, value, locale);
           return <Pressable key={value} accessibilityRole="checkbox" accessibilityLabel={option.label} accessibilityHint={option.description} accessibilityState={{ checked, disabled }}
             aria-checked={checked} disabled={disabled}
             onHoverIn={() => { setHovered(value); setFocused(undefined); }} onHoverOut={() => setHovered(undefined)}
@@ -57,11 +60,11 @@ export function PredicateInput({ test, theme, change, label = "条件值", disab
         })}
       </View>
       {shown !== undefined && <Text testID="rule-enum-hint" selectable accessibilityLiveRegion="polite"
-        style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{enumChoice(test.field, shown).description}</Text>}
+        style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{enumChoice(test.field, shown, locale).description}</Text>}
       </View>;
     }
-    return <RuleSelect label={label} disabled={disabled} value={String(test.value ?? "")} description={enumChoice(test.field, String(test.value ?? "")).description}
-      options={field.values.map(value => enumChoice(test.field, value))} theme={theme}
+    return <RuleSelect label={label} disabled={disabled} value={String(test.value ?? "")} description={enumChoice(test.field, String(test.value ?? ""), locale).description}
+      options={field.values.map(value => enumChoice(test.field, value, locale))} theme={theme}
       onSelect={value => set(field.boolean ? value === "true" : value)} />;
   }
   if (field?.numeric) return <NumericTarget label={label} disabled={disabled} test={test} theme={theme} set={set} />;

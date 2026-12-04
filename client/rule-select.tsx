@@ -1,3 +1,4 @@
+import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
@@ -32,6 +33,7 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
   label: string; value: Value; displayValue?: string; description?: string; buttonText?: string; options: readonly SelectOption<Value>[]; disabled?: boolean;
   onSelect(value: Value): void; theme: Theme; showSelectedSubtitle?: boolean;
 }) {
+  const { tx, locale } = useI18n();
   const menu = useMenu();
   const anchor = useRef<View>(null);
   const helpAnchor = useRef<View>(null);
@@ -45,6 +47,8 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
   const hideHelp = (source: "hover" | "focus") => { if (helpAnchor.current) menu.tooltip.hide(helpAnchor.current, source); };
   const colors = theme.colors;
   const onChoose = useRef(onSelect);
+  const current = useRef({ options, value });
+  current.current = { options, value };
   useLayoutEffect(() => { onChoose.current = onSelect; }, [onSelect]);
   useEffect(() => {
     const node = anchor.current;
@@ -57,11 +61,12 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
     if (anchor.current) {
       menu.toggle({
         anchor: anchor.current,
-        options,
-        value,
+        // The overlay outlives this render; keep its labels and selection current.
+        get options() { return current.current.options; },
+        get value() { return current.current.value; },
         focusOnOpen,
         choose: id => {
-          const option = options.find(item => item.value === id);
+          const option = current.current.options.find(item => item.value === id);
           if (option) onChoose.current(option.value);
         },
       });
@@ -112,7 +117,7 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
     <View style={{ minWidth: 0, gap: 2 }}>
       {!buttonText && <Text numberOfLines={1} style={{ paddingRight: help ? 20 : 0, color: colors.foregroundMuted, fontSize: 11, fontWeight: "500", lineHeight: 14 }}>{label}</Text>}
       <View style={{ minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 13, lineHeight: 18 }}>{buttonText ?? displayValue ?? selected?.label ?? (value || "请选择")}</Text>
+        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 13, lineHeight: 18 }}>{buttonText ?? displayValue ?? selected?.label ?? (value || tx("请选择"))}</Text>
         <View style={{ transform: [{ rotate: open ? "180deg" : "0deg" }] }}>
           <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
         </View>
@@ -120,8 +125,8 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
       {!buttonText && showSelectedSubtitle && selected?.subtitle && <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>{selected.subtitle}</Text>}
     </View>
     </Pressable>
-    {help && <Pressable ref={helpAnchor} collapsable={false} accessibilityRole="button" accessibilityLabel={label + "说明"} hitSlop={4}
-      accessibilityHint="查看当前选项的完整说明"
+    {help && <Pressable ref={helpAnchor} collapsable={false} accessibilityRole="button" accessibilityLabel={label + tx("说明")} hitSlop={4}
+      accessibilityHint={tx("查看当前选项的完整说明")}
       accessibilityState={{ expanded: helpOpen }} aria-expanded={helpOpen}
       {...(Platform.OS === "web" && helpOpen ? { "aria-describedby": "rule-select-help" } : {})}
       onHoverIn={() => showHelp("hover")} onHoverOut={() => hideHelp("hover")}
