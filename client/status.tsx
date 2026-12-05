@@ -241,12 +241,12 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
   ];
   return <SettingsSection title={tx("最近执行")}><SettingsCard><View style={{ padding: 12, gap: 8 }} aria-busy={loading || refreshing || holdingSkeleton || undefined}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-      {["all", ...new Set(rows.map(r => r.event))].map(f => <ActionButton key={f} label={(activeFilter === f ? "✓ " : "") + ((f === "all" ? tx("全部") : tx(eventNames[f as Execution["event"]])) ?? f)} theme={theme} onPress={() => setFilter(f)} />)}
+      {["all", ...new Set(rows.map(r => r.event))].map(f => <ActionButton key={f} selected={activeFilter === f} label={(activeFilter === f ? "✓ " : "") + ((f === "all" ? tx("全部") : tx(eventNames[f as Execution["event"]])) ?? f)} theme={theme} onPress={() => setFilter(f)} />)}
       <ActionButton label={refreshing ? tx("刷新中…") : tx("刷新记录")} disabled={loading || refreshing} theme={theme} onPress={() => void historyQuery.refetch()} />
       <ActionButton label={rebuild.isPending ? tx("重新读取中…") : tx("重新读取原始记录")} disabled={loading || refreshing} theme={theme} onPress={() => rebuild.mutate()} />
     </View>
     {rows.length > 0 && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-      {stateFilters.map(item => <ActionButton key={item.value} label={(stateFilter === item.value ? "✓ " : "") + item.label} theme={theme} onPress={() => setStateFilter(item.value)} />)}
+      {stateFilters.map(item => <ActionButton key={item.value} selected={stateFilter === item.value} label={(stateFilter === item.value ? "✓ " : "") + item.label} theme={theme} onPress={() => setStateFilter(item.value)} />)}
     </View>}
     {!!error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{error}</Text>}
     {holdingSkeleton && <SkeletonLines theme={theme} rows={2} />}

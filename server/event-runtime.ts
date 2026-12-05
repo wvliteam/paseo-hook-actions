@@ -101,6 +101,19 @@ async function readState<T>(path: string): Promise<T | undefined> {
   try { return JSON.parse(await readFile(path, "utf8")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 }
+function isReminder(value: unknown): value is Reminder {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const reminder = value as Record<string, unknown>;
+  const agent = reminder.agent;
+  return !!agent && typeof agent === "object" && !Array.isArray(agent) &&
+    typeof (agent as Record<string, unknown>).id === "string" && !!(agent as Record<string, unknown>).id &&
+    ((agent as Record<string, unknown>).background === undefined || typeof (agent as Record<string, unknown>).background === "boolean") &&
+    (reminder.event === "slowRequest" || reminder.event === "slowTurn") &&
+    typeof reminder.id === "string" && !!reminder.id &&
+    typeof reminder.start === "number" && Number.isFinite(reminder.start) &&
+    !!reminder.facts && typeof reminder.facts === "object" && !Array.isArray(reminder.facts) &&
+    (reminder.fired === undefined || Array.isArray(reminder.fired) && reminder.fired.every(id => typeof id === "string"));
+}
 const EVENT_RETENTION_MS = 30 * 86400000;
 type AgentActivity = "active" | "inactive" | "unknown";
 
@@ -349,9 +362,20 @@ export class EventRuntime {
     try { names = await readdir(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return; }
     for (const name of names.filter(n => n.endsWith(".json"))) {
       const path = join(dir, name);
-      const r = await readState<Reminder>(path);
-      if (r) await this.enqueue(r.agent.id, signal => this.schedule(r, true, signal),
-        isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
+      try {
+        const value = await readState<unknown>(path);
+        if (value === undefined) continue;
+        if (!isReminder(value)) {
+          console.error("Skipped invalid persisted hook reminder", { file: name });
+          continue;
+        }
+        const r = value;
+        await this.enqueue(r.agent.id, signal => this.schedule(r, true, signal),
+          isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
+      } catch {
+        // One damaged reminder must not prevent restoration of other reminders or active observers.
+        console.error("Unable to restore persisted hook reminder", { file: name });
+      }
     }
   }
   private reminderPath(agent: string, event: string, id: string) {

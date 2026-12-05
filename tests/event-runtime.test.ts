@@ -197,6 +197,40 @@ test("settingsChanged stops on repeating nextCursor and observes idle agents for
   await Promise.all([runtimeSetup.runtime.stop(), runtimeSetup.runner.stop(), runtimeSetup.controller.dispose()]);
 });
 
+test("a damaged persisted reminder does not block reminder or observer restoration", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-damaged-reminder-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const config = settingsSchema.parse({
+    rules: [],
+    hookRules: [
+      { id: "slow-turn", event: "slowTurn", enabled: true, providers: ["*"],
+        tests: [[{ field: "wait.minutes", op: "gte", value: 120 }]], actions: [{ type: "note", text: "slow turn" }] },
+      { id: "tool-failure", event: "toolFailed", enabled: true, providers: ["*"],
+        actions: [{ type: "note", text: "tool failure" }] },
+    ],
+  });
+  const eventsDir = join(dir, "events");
+  const reminder = { agent: { id: "reminder-agent", background: false }, event: "slowTurn" as const,
+    id: "turn-restored", start: Date.now(), facts: {} };
+  const remindersDir = join(eventsDir, "reminders");
+  await writeAtomic(join(remindersDir, hash(JSON.stringify([reminder.agent.id, reminder.event, reminder.id])) + ".json"), reminder);
+  await writeFile(join(remindersDir, "damaged.json"), "{");
+
+  const activeAgent = { ...baseAgent, id: "active-observer-agent", status: "idle", activeTurn: null,
+    pendingPermissions: [], archivedAt: null } as unknown as PaseoAgent;
+  const setup = makeRuntime(t, dir, config, {
+    list: (async () => ({ entries: [{ agent: activeAgent }], pageInfo: { nextCursor: null } })) as unknown as PaseoApi["agents"]["list"],
+  });
+  await (setup.runtime as unknown as { changes: Promise<void> }).changes;
+
+  const timers = (setup.runtime as unknown as { timers: Map<string, unknown> }).timers;
+  const observers = (setup.runtime as unknown as { observers: Map<string, unknown> }).observers;
+  assert.equal(timers.has(join(remindersDir, hash(JSON.stringify([reminder.agent.id, reminder.event, reminder.id])) + ".json")), true,
+    "the healthy persisted reminder is restored");
+  assert.equal(observers.has(activeAgent.id), true, "active event observers are still registered");
+});
+
 test("opened/closed persists openId across plugin restarts and cleans up openIds and opens/", async t => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-er-open-close-"));
   t.after(() => rm(dir, { recursive: true, force: true }));

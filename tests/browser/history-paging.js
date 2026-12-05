@@ -34,6 +34,8 @@ async page => {
     await page.getByText("请求 保存规则", {exact:false}).waitFor();
     await page.evaluate(()=>window.host.setLanguage("en"));
     await button("✓ All").waitFor();
+    check(await page.locator('button[aria-pressed="true"]').count() === 2,
+      "selected event and state filters must expose pressed state to assistive technology");
     results.push({name:"历史语言切换保留分页和all筛选，权限结果标签翻译而用户ID保留原文",status:"passed"});
     await button("Reload original record").click();
     await button(/rule-224 ·/).waitFor({state:"hidden"});

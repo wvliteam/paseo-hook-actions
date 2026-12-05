@@ -30,7 +30,7 @@ import { canonicalType, needsWorkspace, isModelAction } from "../shared/action-b
 import { enumChoice, fieldChoice, operatorChoice, timingChoice } from "./select-copy";
 
 type Theme = PluginSurfaceProps["theme"];
-export function ActionButton(props: { label: string; onPress(): void; theme: Theme; disabled?: boolean }) {
+export function ActionButton(props: { label: string; onPress(): void; theme: Theme; disabled?: boolean; selected?: boolean }) {
   return <UiButton {...props} minHeight={36} />;
 }
 function sampleText(input: string, nullable?: boolean) {

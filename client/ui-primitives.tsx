@@ -35,12 +35,14 @@ export function withAlpha(color: string, alpha: number): string {
   return color;
 }
 
-export function UiButton({ label, onPress, theme, disabled = false, minHeight = 36 }: {
-  label: string; onPress(): void; theme: Theme; disabled?: boolean; minHeight?: number;
+export function UiButton({ label, onPress, theme, disabled = false, minHeight = 36, selected }: {
+  label: string; onPress(): void; theme: Theme; disabled?: boolean; minHeight?: number; selected?: boolean;
 }) {
   const closeMenu = useCloseRuleMenu();
   const colors = theme.colors;
-  return <Pressable accessibilityRole="button" disabled={disabled} onPress={() => { closeMenu(); onPress(); }}
+  return <Pressable accessibilityRole="button"
+    {...(selected !== undefined ? { accessibilityState: { selected }, ...(Platform.OS === "web" ? { "aria-pressed": selected } : {}) } : {})}
+    disabled={disabled} onPress={() => { closeMenu(); onPress(); }}
     style={state => {
       const hovered = isHovered(state);
       return {
