@@ -1,10 +1,10 @@
 import { useI18n } from "./i18n";
 import { useWorkspace, useWorkspaces, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useState, type ReactNode } from "react";
 import { Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { useCloseRuleMenu } from "./rule-select";
-import { isHovered, UiButton, withAlpha } from "./ui-primitives";
+import { isHovered, primaryButtonFill, UiButton, withAlpha } from "./ui-primitives";
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -201,11 +201,20 @@ export function RuleForm({ id, idError, enabled, workspaceIds, theme, disabled =
   providerScope?: ReactNode; conditions: ReactNode; actionTitle: string; actions: ReactNode; expression: string;
   scopeRequired?: boolean;
 }) {
-  const { tx, locale, builtin } = useI18n();
+  const { tx, builtin } = useI18n();
+  const toast = useToast();
   const colors = theme.colors;
   const [showExpression, setShowExpression] = useState(false);
   const closeMenu = useCloseRuleMenu();
   const heading = (label: string) => <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{label}</Text>;
+  const copyExpression = async () => {
+    try {
+      await copyText(expression);
+      toast.show(tx("表达式已复制"), { variant: "success" });
+    } catch {
+      toast.show(tx("可选择表达式文字进行复制"));
+    }
+  };
   return <View style={{ gap: 16 }}>
     <Pressable accessibilityRole="checkbox" accessibilityLabel={tx("启用规则")} accessibilityState={{ checked: enabled, disabled }} aria-checked={enabled} disabled={disabled}
       onPress={() => { closeMenu(); onEnabled(!enabled); }}
@@ -251,8 +260,11 @@ export function RuleForm({ id, idError, enabled, workspaceIds, theme, disabled =
       {heading(actionTitle)}
       {actions}
     </View>
-    <View style={{ gap: 6 }}>
-      <RuleButton label={showExpression ? tx("收起规则表达式") : tx("高级：规则表达式")} theme={theme} onPress={() => setShowExpression(value => !value)} />
+    <View style={{ gap: 8 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <RuleButton label={showExpression ? tx("收起规则表达式") : tx("高级：规则表达式")} theme={theme} onPress={() => setShowExpression(value => !value)} />
+        {showExpression && <RuleButton label={tx("复制表达式")} theme={theme} onPress={() => void copyExpression()} />}
+      </View>
       {showExpression && <Text selectable style={{ color: colors.foreground, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, padding: 12, borderRadius: 9, fontFamily: "monospace", fontSize: 12, lineHeight: 20 }}>{expression}</Text>}
     </View>
   </View>;
@@ -263,6 +275,7 @@ export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme,
 }) {
   const { tx } = useI18n();
   const colors = theme.colors;
+  const fill = tone === "danger" ? colors.statusDanger : primaryButtonFill(theme);
   return <>
     {!!error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{error}</Text>}
     <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8, paddingTop: 14, borderTopWidth: 1, borderColor: colors.border }}>
@@ -289,7 +302,7 @@ export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme,
             justifyContent: "center",
             paddingHorizontal: 16,
             borderRadius: 8,
-            backgroundColor: tone === "danger" ? colors.statusDanger : colors.accent,
+            backgroundColor: fill,
             opacity: disabled ? 0.45 : state.pressed ? 0.85 : hovered ? 0.92 : 1,
           };
         }}>

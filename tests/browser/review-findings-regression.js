@@ -25,6 +25,7 @@ async page => {
   const conflict = () => page.getByText(/已在其他位置更新，当前保留你的未保存输入/);
   try {
     await seed({ rules: [], hookRules: [hook("sort-a"), hook("sort-b", "completed", false)] });
+    await button("更多规则操作").click();
     await button("其他事件规则（2）").click();
     const handle = button("调整规则顺序 sort-a");
     const eventLabel = (await page.getByRole("button", { name: /^sort-a · / }).innerText()).split(" · ")[1].trim();
@@ -53,6 +54,7 @@ async page => {
     const futureHook = future("rule-a-copy");
     const futureFailure = { ...future("rule-a-copy-2"), trigger: { future: true } };
     await seed({ rules: [futureFailure], hookRules: [hook("rule-a"), futureHook] });
+    await button("更多规则操作").click();
     await button("其他事件规则（1）").click();
     await button("复制").click();
     const copyId = await input("规则标识").last().inputValue();
@@ -78,7 +80,7 @@ async page => {
     results.push({ name: "失败规则复制避开保留事件规则ID并可保存", status: "passed" });
 
     await seed({ rules: [], hookRules: [], maxConcurrentCompactions: 4 });
-    await button("展开设置").click();
+    await button("高级执行保护").click();
     await input("每小时单会话恢复上限").fill("7");
     await button("重置演示").click();
     await waitForInputValue("全局最大并发压缩数", "2");
@@ -90,7 +92,7 @@ async page => {
     results.push({ name: "高级参数自动合并不相交修改并保存双方结果", status: "passed" });
 
     await seed({ rules: [], hookRules: [], maxRecoveriesPerHourPerAgent: 5, maxConcurrentCompactions: 4 });
-    await button("展开设置").click();
+    await button("高级执行保护").click();
     await input("每小时单会话恢复上限").fill("7");
     await input("压缩稳定核对窗口（毫秒）").fill("1500");
     await button("重置演示").click();
@@ -106,7 +108,7 @@ async page => {
     results.push({ name: "采用冲突字段最新值时保留其他本地草稿与外部更新", status: "passed" });
 
     await seed({ rules: [], hookRules: [], maxRecoveriesPerHourPerAgent: 5, maxConcurrentCompactions: 4 });
-    await button("展开设置").click();
+    await button("高级执行保护").click();
     await input("每小时单会话恢复上限").fill("7");
     await button("重置演示").click();
     await conflict().waitFor();
@@ -115,7 +117,7 @@ async page => {
     results.push({ name: "确认保存同字段本地值时保留其他外部更新", status: "passed" });
 
     await seed({ rules: [], hookRules: [], maxRecoveriesPerHourPerAgent: 5 });
-    await button("展开设置").click();
+    await button("高级执行保护").click();
     await input("每小时单会话恢复上限").fill("3");
     await button("重置演示").click();
     await page.getByRole("button", { name: "保存高级执行保护设置", exact: true, disabled: true }).waitFor({ timeout: 5000 });

@@ -24,9 +24,13 @@ async page => {
       if(locale === 'zh-CN') await page.getByRole('button',{name:/^(Switch language|切换语言)$/}).evaluate(el=>el.click());
       await button(locale==='en'?'Edit rule list':'编辑规则列表').waitFor();
       await observe(locale + ': provider原文与固定fallback标签按来源显示', async () => {
-        for(const value of providers) check(await page.getByText(value,{exact:true}).count()>0, 'provider value missing: '+JSON.stringify(value));
-        await page.getByText(locale==='en'?'Match by conditions':'按条件匹配',{exact:true}).first().waitFor();
-        check(await page.getByText(locale==='en'?'All':'全部',{exact:true}).count()>0,'missing translated all fallback');
+        const prefix = locale==='en'?'Provider: ':'会话引擎：';
+        const providerCell = id => page.getByText(id,{exact:true}).locator('..').locator('..');
+        for(const [index,value] of providers.entries()) {
+          await providerCell('raw-provider-'+index).getByText(prefix+value,{exact:true}).waitFor();
+        }
+        await providerCell('fallback-condition').getByText(prefix+(locale==='en'?'Match by conditions':'按条件匹配'),{exact:true}).waitFor();
+        await providerCell('fallback-all').getByText(prefix+(locale==='en'?'All providers':'全部引擎'),{exact:true}).waitFor();
       });
     }
     await page.goto(base+'?lang=en');

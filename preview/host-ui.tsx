@@ -223,10 +223,29 @@ export function useToast(): ToastApi {
   return previewToastApi;
 }
 
+export function copyText(text: string): Promise<void> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    return navigator.clipboard.writeText(text);
+  }
+  return Promise.reject(new Error("Clipboard unavailable"));
+}
+
 export function Icon({ name, size = 18, color = "currentColor" }: IconProps) {
-  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
-    {name === "Search" ? <><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4" /></> : name === "ChevronDown" ? <path d="m6 9 6 6 6-6" /> : name === "X" ? <path d="M18 6 6 18M6 6l12 12" /> : name === "Check" ? <path d="M5 13l4 4L19 7" /> : name === "GripVertical" ? <>
-      {[5, 12, 19].flatMap(y => [9, 15].map(x => <circle key={`${x}-${y}`} cx={x} cy={y} r="1" />))}
-    </> : name === "Pencil" ? <><path d="m16 3 5 5L8 21H3v-5Z" /><path d="m14 5 5 5" /></> : name === "Trash2" ? <><path d="M3 6h18M9 6V4h6v2M5 6l1 15h12l1-15M10 10v7M14 10v7" /></> : name === "Info" ? <><circle cx="12" cy="12" r="9" /><path d="M12 11v6M12 7h.01" /></> : <path d="M6 6h12v12H6z" />}
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    {name === "Search" ? <><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4" /></>
+      : name === "ChevronDown" ? <path d="m6 9 6 6 6-6" />
+      : name === "ChevronUp" ? <path d="m18 15-6-6-6 6" />
+      : name === "ChevronRight" ? <path d="m9 6 6 6-6 6" />
+      : name === "MoreHorizontal" ? <><circle cx="5" cy="12" r="1.2" /><circle cx="12" cy="12" r="1.2" /><circle cx="19" cy="12" r="1.2" /></>
+      : name === "ShieldCheck" ? <><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Z" /><path d="m8 12 3 3 5-6" /></>
+      : name === "Plus" ? <path d="M12 5v14M5 12h14" />
+      : name === "Copy" ? <><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></>
+      : name === "X" ? <path d="M18 6 6 18M6 6l12 12" />
+      : name === "Check" ? <path d="M5 13l4 4L19 7" />
+      : name === "GripVertical" ? <>{[5, 12, 19].flatMap(y => [9, 15].map(x => <circle key={`${x}-${y}`} cx={x} cy={y} r="1" />))}</>
+      : name === "Pencil" ? <><path d="m16 3 5 5L8 21H3v-5Z" /><path d="m14 5 5 5" /></>
+      : name === "Trash2" ? <><path d="M3 6h18M9 6V4h6v2M5 6l1 15h12l1-15M10 10v7M14 10v7" /></>
+      : name === "Info" ? <><circle cx="12" cy="12" r="9" /><path d="M12 11v6M12 7h.01" /></>
+      : <path d="M6 6h12v12H6z" />}
   </svg>;
 }

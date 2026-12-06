@@ -22,6 +22,7 @@ async page => {
   try {
     await page.setViewportSize({ width: 1080, height: 900 });
     await seed({ rules: [failure], hookRules: [hook], actionLists: [] });
+    await button(page, "更多规则操作").click();
     await button(page, "共享动作链（0）").click();
     const manager = dialog("共享动作链");
     await button(manager, "新建动作链").click();
@@ -43,6 +44,7 @@ async page => {
     const editFailure = dialog("编辑规则");
     await pick(editFailure, "执行步骤来源", "共享链浏览器 · r1");
     await button(editFailure, "更新草稿").click();
+    await button(page, "更多规则操作").click();
     await button(page, "其他事件规则（1）").click();
     const events = dialog("其他事件规则");
     await button(events, /^browser-hook · /).click();
@@ -53,6 +55,7 @@ async page => {
     for (const rule of [stored.rules[0], stored.hookRules[0]]) check(rule.actionListId === "browser-shared" && rule.actions.length === 0, "规则未以共享引用保存");
     results.push({ name: "失败规则与停用事件规则均可绑定同一链，保存不复制内联步骤", status: "passed" });
 
+    await button(page, "更多规则操作").click();
     await button(page, "共享动作链（1）").click();
     check(await button(manager, "删除动作链").isDisabled(), "仍被引用的链可删除");
     await button(manager, "编辑动作链").click();
@@ -71,10 +74,12 @@ async page => {
     await button(page, "编辑规则 browser-failure").click();
     await pick(editFailure, "执行步骤来源", "当前规则独立配置");
     await button(editFailure, "更新草稿").click();
+    await button(page, "更多规则操作").click();
     await button(page, "其他事件规则（1）").click();
     await button(events, /^browser-hook · /).click();
     await pick(events, "执行步骤来源", "当前规则独立配置");
     await button(events, "应用到草稿").click();
+    await button(page, "更多规则操作").click();
     await button(page, "共享动作链（1）").click();
     check(await button(manager, "删除动作链").isEnabled(), "解除两类引用后无法删除链");
     await button(manager, "删除动作链").click();
@@ -88,6 +93,7 @@ async page => {
     const shared = { id: "protected-chain", name: "未来规则依赖", revision: 3, actions: [{ type: "note", text: "protected" }] };
     const future = { id: "future-rule", definitionVersion: 9, actionListId: shared.id, futureData: { keep: true } };
     await seed({ rules: [future], hookRules: [], actionLists: [shared] });
+    await button(page, "更多规则操作").click();
     await button(page, "共享动作链（1）").click();
     check(await button(manager, "编辑动作链").isDisabled(), "高版本规则引用的链仍可编辑");
     check(await button(manager, "删除动作链").isDisabled(), "高版本规则引用的链仍可删除");

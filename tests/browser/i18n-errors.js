@@ -22,7 +22,11 @@ async page => {
         for(const locale of ['en','zh-CN']) for(const raw of ['取消','provider details\n取消','Cancel','provider details\nCancel']) {
           await page.evaluate(({kind,locale,raw})=>window.host.open(kind,locale,raw),{kind,locale,raw});
           await page.waitForFunction(raw=>document.body.textContent.includes(raw),raw);
-          if(kind==='settings-save'||kind==='library-load') check(await page.getByRole('alert').textContent()===raw,'error changed for '+kind);
+          if(kind==='settings-save') {
+            const title = locale==='en'?'Failed to save rules':'规则保存失败';
+            check(await page.getByRole('alert').textContent()===title+' · '+raw,'save error title or raw content changed');
+          }
+          else if(kind==='library-load') check(await page.getByRole('alert').textContent()===raw,'error changed for '+kind);
           else check((await page.getByText(raw,{exact:true}).allTextContents()).every(value=>value===raw),'timeline text changed');
         }
       });

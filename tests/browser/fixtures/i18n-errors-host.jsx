@@ -25,6 +25,9 @@ export const SettingsSwitch = () => null;
 export const SettingsAction = ({ actionLabel, onPress, disabled }) => <button onClick={onPress} disabled={disabled}>{actionLabel}</button>;
 export const Icon = () => null;
 export const useToast = () => ({ show() {} });
+export const copyText = text => typeof navigator !== "undefined" && navigator.clipboard?.writeText
+  ? navigator.clipboard.writeText(text)
+  : Promise.reject(new Error("Clipboard unavailable"));
 export const Modal = Object.assign(({ open, children }) => open ? <div role="dialog">{children}</div> : null, { Content: SettingsCard });
 
 const root = createRoot(document.getElementById("root"));

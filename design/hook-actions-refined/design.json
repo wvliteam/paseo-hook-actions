@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "title": "Hook Actions · 优化方案与对照",
+  "kind": "prototype",
+  "description": "基于当前 B 方案优化 Paseo 插件原生设置界面。包括桌面、移动端浅深色、无结果与规则草稿状态，以及与当前方案逐点标注的对照。",
+  "artboards": [
+    {
+      "id": "desktop",
+      "title": "D · 优化桌面",
+      "file": "desktop.html",
+      "width": 1120,
+      "group": "refined-desktop"
+    },
+    {
+      "id": "mobile",
+      "title": "D · 优化移动端",
+      "file": "mobile.html",
+      "width": 390,
+      "height": 844,
+      "group": "refined-mobile"
+    },
+    {
+      "id": "mobile-dark",
+      "title": "D · 移动端深色",
+      "file": "mobile-dark.html",
+      "width": 390,
+      "height": 844,
+      "group": "refined-mobile"
+    },
+    {
+      "id": "mobile-empty",
+      "title": "状态 · 搜索无结果",
+      "file": "mobile-empty.html",
+      "width": 390,
+      "height": 844,
+      "group": "refined-states"
+    },
+    {
+      "id": "mobile-draft",
+      "title": "状态 · 编辑与保存",
+      "file": "mobile-draft.html",
+      "width": 390,
+      "height": 844,
+      "group": "refined-states"
+    },
+    {
+      "id": "mobile-error",
+      "title": "状态 · 保存失败与重试",
+      "file": "mobile-error.html",
+      "width": 390,
+      "height": 844,
+      "group": "refined-states"
+    },
+    {
+      "id": "comparison",
+      "title": "对照 · 当前 B → 优化 D",
+      "file": "comparison.html",
+      "width": 1440,
+      "group": "comparison"
+    }
+  ],
+  "tweaks": [
+    {
+      "id": "accent",
+      "label": "Paseo 强调色",
+      "var": "--accent",
+      "type": "color",
+      "default": "#2563eb"
+    }
+  ]
+}

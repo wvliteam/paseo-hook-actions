@@ -3,7 +3,7 @@ async page => {
   const results = [];
   const btn = name => page.getByRole("button", { name, exact: true });
 
-  await btn("管理通知目标和 MCP 服务").click();
+  await btn("通知与 MCP").click();
   await btn("登记目标").click();
 
   const idInput = page.getByLabel("目标标识").last();

@@ -3,22 +3,35 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
 import type { RecoveryRule } from "../shared/rules";
-import { isHovered, SegmentedControl, StatusPill, withAlpha } from "./ui-primitives";
+import { accentTextColor, isHovered, SegmentedControl, StatusPill, withAlpha } from "./ui-primitives";
 
 const ruleStatusOptions = [
-  { value: "all", label: "全部状态" },
-  { value: "enabled", label: "仅启用" },
-  { value: "disabled", label: "仅停用" },
+  { value: "all", label: "全部状态", shortLabel: "全部" },
+  { value: "enabled", label: "仅启用", shortLabel: "启用" },
+  { value: "disabled", label: "仅停用", shortLabel: "停用" },
 ] as const;
 
-export function RuleStatusFilter({ value, disabled, theme, onValueChange }: {
+export function RuleStatusFilter({ value, disabled, theme, counts, fullWidth = false, onValueChange }: {
   value: string;
   disabled: boolean;
   theme: PluginSurfaceProps["theme"];
+  counts?: { all: number; enabled: number; disabled: number };
+  fullWidth?: boolean;
   onValueChange(value: string): void;
 }) {
-  const { tx, locale } = useI18n();
-  return <SegmentedControl label={tx("筛选规则状态")} value={value} options={ruleStatusOptions.map(option => ({ ...option, label: tx(option.label) }))} disabled={disabled} theme={theme} onValueChange={onValueChange} />;
+  const { tx } = useI18n();
+  return <SegmentedControl
+    label={tx("筛选规则状态")}
+    value={value}
+    fullWidth={fullWidth}
+    options={ruleStatusOptions.map(option => ({
+      value: option.value,
+      label: counts ? `${tx(option.shortLabel)} ${counts[option.value]}` : tx(option.label),
+    }))}
+    disabled={disabled}
+    theme={theme}
+    onValueChange={onValueChange}
+  />;
 }
 
 export function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle }: {
@@ -28,7 +41,7 @@ export function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle 
   theme: PluginSurfaceProps["theme"];
   onToggle(): void;
 }) {
-  const { tx, locale } = useI18n();
+  const { tx } = useI18n();
   if (!isEditing) {
     return (
       <StatusPill
@@ -67,6 +80,7 @@ export function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle 
 
 export function ActionStepPills({ steps, theme, muted = false }: { steps: string[]; theme: PluginSurfaceProps["theme"]; muted?: boolean }) {
   const colors = theme.colors;
+  const cmdTextColor = accentTextColor(theme);
   return (
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
       {steps.map((step, i) => {
@@ -88,7 +102,7 @@ export function ActionStepPills({ steps, theme, muted = false }: { steps: string
               <Text
                 numberOfLines={1}
                 style={{
-                  color: muted ? colors.foregroundMuted : isCmd ? colors.accent : colors.foreground,
+                  color: muted ? colors.foregroundMuted : isCmd ? cmdTextColor : colors.foreground,
                   fontSize: 11.5,
                   fontWeight: "500",
                   fontFamily: isCmd ? "monospace" : undefined,
@@ -112,7 +126,8 @@ export function RuleOrderModal({ orderingRuleId, rules, saving, theme, onClose, 
   onClose(): void;
   onMove(ruleId: string, index: number): void;
 }) {
-  const { tx, locale } = useI18n();
+  const { tx } = useI18n();
+  const activeText = accentTextColor(theme);
   return <Modal title={tx("调整规则顺序")} open={orderingRuleId !== null} onOpenChange={open => { if (!open) onClose(); }}>
     <Modal.Content>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20, marginBottom: 6 }}>{tx("选择“")}{orderingRuleId}{tx("”在完整列表中的位置，点击“保存规则”后生效。")}</Text>
@@ -135,7 +150,7 @@ export function RuleOrderModal({ orderingRuleId, rules, saving, theme, onClose, 
                 backgroundColor: s.pressed ? theme.colors.surface2 : current ? withAlpha(theme.colors.accent, 0.08) : hovered ? theme.colors.surface1 : theme.colors.surface0,
               };
             }}>
-            <Text style={{ color: current ? theme.colors.accent : theme.colors.foreground, fontSize: 13, fontWeight: current ? "600" : "500", fontVariant: ["tabular-nums"] }}>{tx("第")}{index + 1} {tx("位")}{current ? tx(" · 当前位置") : ""}</Text>
+            <Text style={{ color: current ? activeText : theme.colors.foreground, fontSize: 13, fontWeight: current ? "600" : "500", fontVariant: ["tabular-nums"] }}>{tx("第")}{index + 1} {tx("位")}{current ? tx(" · 当前位置") : ""}</Text>
             <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{rule.id}</Text>
           </Pressable>;
         })}

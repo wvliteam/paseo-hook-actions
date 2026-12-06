@@ -1,0 +1,99 @@
+{
+  "version": 1,
+  "title": "Hook Actions · Paseo 插件界面优化",
+  "kind": "prototype",
+  "description": "Paseo 插件原生设置界面的桌面与移动方案。桌面 A 保留实际页面顺序、B 前置高频失败规则、C 使用暗色主题；移动组提供对应的 390×844 compact 布局。无网站侧栏或预览条。另附桌面和移动端的当前 B / 优化 D 并排组，以及 01–07 优化点标注对照画板。",
+  "artboards": [
+    {
+      "id": "a-overview",
+      "title": "A · Paseo 原生设置页",
+      "file": "a-overview.html",
+      "width": 1120,
+      "group": "rules-workspace"
+    },
+    {
+      "id": "b-split",
+      "title": "B · 规则优先",
+      "file": "b-split.html",
+      "width": 1120,
+      "group": "rules-workspace"
+    },
+    {
+      "id": "c-night",
+      "title": "C · Paseo 深色主题",
+      "file": "c-night.html",
+      "width": 1120,
+      "group": "rules-workspace"
+    },
+    {
+      "id": "a-mobile",
+      "title": "A · 移动端原生设置页",
+      "file": "a-mobile.html",
+      "width": 390,
+      "height": 844,
+      "group": "mobile-rules-workspace"
+    },
+    {
+      "id": "b-mobile",
+      "title": "B · 移动端规则优先",
+      "file": "b-mobile.html",
+      "width": 390,
+      "height": 844,
+      "group": "mobile-rules-workspace"
+    },
+    {
+      "id": "c-mobile",
+      "title": "C · 移动端深色主题",
+      "file": "c-mobile.html",
+      "width": 390,
+      "height": 844,
+      "group": "mobile-rules-workspace"
+    },
+    {
+      "id": "compare-mobile-before",
+      "title": "对照 · 移动端当前 B",
+      "file": "compare-mobile-before.html",
+      "width": 390,
+      "height": 844,
+      "group": "comparison-mobile"
+    },
+    {
+      "id": "compare-mobile-after",
+      "title": "对照 · 移动端优化 D",
+      "file": "compare-mobile-after.html",
+      "width": 390,
+      "height": 844,
+      "group": "comparison-mobile"
+    },
+    {
+      "id": "compare-desktop-before",
+      "title": "对照 · 桌面当前 B",
+      "file": "compare-desktop-before.html",
+      "width": 1120,
+      "group": "comparison-desktop"
+    },
+    {
+      "id": "compare-desktop-after",
+      "title": "对照 · 桌面优化 D",
+      "file": "compare-desktop-after.html",
+      "width": 1120,
+      "group": "comparison-desktop"
+    },
+    {
+      "id": "comparison-annotated",
+      "title": "对照 · 01–07 优化点标注",
+      "file": "comparison-annotated.html",
+      "width": 1440,
+      "group": "comparison-annotations"
+    }
+  ],
+  "tweaks": [
+    {
+      "id": "accent",
+      "label": "Paseo 强调色",
+      "var": "--accent",
+      "type": "color",
+      "default": "#2563eb"
+    }
+  ]
+}

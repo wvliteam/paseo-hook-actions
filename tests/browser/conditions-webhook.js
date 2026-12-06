@@ -30,7 +30,7 @@ async page => {
     const rule=await page.evaluate(key=>JSON.parse(localStorage.getItem(key)).rules[0],keys[0]);
     check(rule.definitionVersion===2 && rule.conditions[0][0].value[1]==="用户引擎" && rule.conditions[0][1].op==="exists","new operators did not round-trip with version marker");
     results.push({name:"失败字段in候选列表与exists在英文编辑器显示、修改、版本化保存",status:"passed"});
-    await button(page,"Manage notification targets and MCP servers").click();
+    await button(page,"Notifications & MCP").click();
     const targets=page.getByRole("dialog",{name:"Notification targets and MCP servers",exact:true});
     await button(targets,"Register target").click();
     await input(targets,"Target ID").fill("formats");

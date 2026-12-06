@@ -3,6 +3,29 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";
 import { Platform, Pressable, Text, View, type ViewStyle } from "react-native";
 import { useCloseRuleMenu } from "./rule-select";
+import {
+  accentTextColor,
+  blendHex,
+  calibrateReadableColor,
+  contrastRatio,
+  isDarkSurface,
+  parseHexColor,
+  primaryButtonFill,
+  relativeLuminance,
+  withAlpha,
+} from "./theme-contrast";
+
+export {
+  accentTextColor,
+  blendHex,
+  calibrateReadableColor,
+  contrastRatio,
+  isDarkSurface,
+  parseHexColor,
+  primaryButtonFill,
+  relativeLuminance,
+  withAlpha,
+};
 
 type Theme = PluginSurfaceProps["theme"];
 export type ChoiceOption<Value extends string = string> = {
@@ -13,26 +36,6 @@ export type ChoiceOption<Value extends string = string> = {
 
 export function isHovered(state: unknown): boolean {
   return !!state && typeof state === "object" && "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
-}
-
-/** Derives a translucent RGBA tint from a hex color token so components stay theme-agnostic. */
-export function withAlpha(color: string, alpha: number): string {
-  if (typeof color !== "string") return "";
-  const hex = color.trim();
-  if (!hex.startsWith("#")) return color;
-  const raw = hex.slice(1);
-  if (raw.length === 3) {
-    const r = parseInt(raw[0] + raw[0], 16);
-    const g = parseInt(raw[1] + raw[1], 16);
-    const b = parseInt(raw[2] + raw[2], 16);
-    if (!Number.isNaN(r + g + b)) return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-  } else if (raw.length === 6) {
-    const r = parseInt(raw.slice(0, 2), 16);
-    const g = parseInt(raw.slice(2, 4), 16);
-    const b = parseInt(raw.slice(4, 6), 16);
-    if (!Number.isNaN(r + g + b)) return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-  }
-  return color;
 }
 
 export function UiButton({ label, onPress, theme, disabled = false, minHeight = 36, selected }: {
@@ -92,23 +95,26 @@ export function StatusPill({
   muted?: boolean;
 }) {
   const colors = theme.colors;
+  const dark = isDarkSurface(colors.surface0);
+  const surfaceBg = muted ? colors.surface2 : blendHex(color, colors.surface0, dark ? 0.18 : 0.1);
+  const readableColor = muted
+    ? calibrateReadableColor(colors.foregroundMuted, surfaceBg, 4.5)
+    : calibrateReadableColor(color, surfaceBg, 4.8);
   return (
     <View
       style={{
         flexDirection: "row",
         alignItems: "center",
         alignSelf: "flex-start",
-        gap: 6,
+        gap: 5,
         paddingHorizontal: 8,
-        paddingVertical: 3,
+        paddingVertical: 2,
         borderRadius: 999,
-        borderWidth: 1,
-        borderColor: muted ? colors.border : withAlpha(color, 0.3),
-        backgroundColor: muted ? colors.surface1 : withAlpha(color, 0.1),
+        backgroundColor: surfaceBg,
       }}
     >
-      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: color }} />
-      <Text style={{ color: muted ? colors.foregroundMuted : color, fontSize: 12, fontWeight: "600" }}>
+      <View style={{ width: 5, height: 5, borderRadius: 3, backgroundColor: readableColor }} />
+      <Text style={{ color: readableColor, fontSize: 11.5, fontWeight: "600", lineHeight: 18 }}>
         {label}
       </Text>
     </View>
@@ -167,6 +173,7 @@ export function SegmentedControl<Value extends string>({
   value,
   options,
   disabled = false,
+  fullWidth = false,
   theme,
   onValueChange,
 }: {
@@ -174,6 +181,7 @@ export function SegmentedControl<Value extends string>({
   value: Value;
   options: readonly ChoiceOption<Value>[];
   disabled?: boolean;
+  fullWidth?: boolean;
   theme: Theme;
   onValueChange(value: Value): void;
 }) {
@@ -186,11 +194,12 @@ export function SegmentedControl<Value extends string>({
       accessibilityLabel={label}
       style={{
         flexDirection: "row",
-        flexWrap: "wrap",
+        flexWrap: fullWidth ? "nowrap" : "wrap",
         alignItems: "stretch",
-        alignSelf: "flex-start",
+        alignSelf: fullWidth ? "stretch" : "flex-start",
+        width: fullWidth ? "100%" : undefined,
         maxWidth: "100%",
-        minHeight: 40,
+        minHeight: fullWidth ? 42 : 40,
         padding: 3,
         gap: 3,
         borderWidth: 1,
@@ -218,10 +227,12 @@ export function SegmentedControl<Value extends string>({
             style={state => {
               const hovered = isHovered(state);
               return {
-                minHeight: 32,
+                flex: fullWidth ? 1 : undefined,
+                minWidth: fullWidth ? 0 : undefined,
+                minHeight: fullWidth ? 36 : 32,
                 justifyContent: "center",
                 alignItems: "center",
-                paddingHorizontal: 11,
+                paddingHorizontal: fullWidth ? 6 : 11,
                 borderRadius: 6,
                 backgroundColor: selected ? colors.surface0 : state.pressed ? colors.surface2 : hovered ? withAlpha(colors.foreground, 0.04) : "transparent",
                 borderWidth: 1,
@@ -238,6 +249,7 @@ export function SegmentedControl<Value extends string>({
                 color: selected ? colors.foreground : colors.foregroundMuted,
                 fontSize: 12,
                 fontWeight: selected ? "600" : "500",
+                fontVariant: ["tabular-nums"],
               }}
             >
               {option.label}
@@ -364,7 +376,10 @@ export function AlertBanner({
   action?: ReactNode;
 }) {
   const colors = theme.colors;
-  const accent = tone === "danger" ? colors.statusDanger : colors.statusWarning;
+  const rawAccent = tone === "danger" ? colors.statusDanger : colors.statusWarning;
+  const dark = isDarkSurface(colors.surface0);
+  const bg = blendHex(rawAccent, colors.surface0, dark ? 0.16 : 0.08);
+  const readableAccent = calibrateReadableColor(rawAccent, bg, 4.5);
   return (
     <View
       accessibilityRole="alert"
@@ -374,17 +389,17 @@ export function AlertBanner({
         alignItems: "center",
         justifyContent: "space-between",
         gap: 10,
-        paddingHorizontal: 14,
+        paddingHorizontal: 12,
         paddingVertical: 10,
         borderRadius: 9,
         borderWidth: 1,
-        borderColor: withAlpha(accent, 0.32),
-        backgroundColor: withAlpha(accent, 0.08),
+        borderColor: withAlpha(rawAccent, 0.32),
+        backgroundColor: bg,
       }}
     >
       <View style={{ flex: 1, minWidth: 160, flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: accent, flexShrink: 0 }} />
-        <Text style={{ flex: 1, color: accent, fontSize: 12, fontWeight: "500", lineHeight: 18 }}>
+        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: readableAccent, flexShrink: 0 }} />
+        <Text style={{ flex: 1, color: readableAccent, fontSize: 12, fontWeight: "500", lineHeight: 18 }}>
           {children}
         </Text>
       </View>
@@ -431,7 +446,7 @@ export function SkeletonLines({
   theme: Theme;
   rows?: number;
 }) {
-  const { tx, locale } = useI18n();
+  const { tx } = useI18n();
   const widths = ["78%", "92%", "64%", "85%"] as const;
   return (
     <View
