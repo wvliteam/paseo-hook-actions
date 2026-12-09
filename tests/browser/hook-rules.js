@@ -2,6 +2,7 @@
 async page => {
   page.setDefaultTimeout(6500);
   const button = name => page.getByRole("button", { name, exact: true });
+  const openTab = name => page.getByRole("radio", { name }).click();
   const actionsPanel = page.locator("section").filter({ has: page.getByRole("heading", { name: "动作管理", level: 2, exact: true }) });
   const storageKey = "paseo-recovery-h5-preview-v1";
   const saved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)), storageKey);
@@ -11,18 +12,18 @@ async page => {
     await page.waitForFunction(() => {
       const headings = [...document.querySelectorAll("h2")];
       const panel = title => headings.find(h => h.textContent === title)?.closest("section");
-      const rules = panel("失败规则");
-      const actions = panel("动作管理");
-      if (!rules || !actions || rules.contains(actions) || actions.contains(rules)) return false;
-      const r = rules.getBoundingClientRect(), a = actions.getBoundingClientRect();
-      if (document.documentElement.scrollWidth > window.innerWidth || !r.width || !a.width) return false;
-      return a.bottom <= r.top && Math.abs(a.left - r.left) < 2 && Math.abs(a.right - r.right) < 2;
+      const rules = panel("自动规则");
+      if (!rules) return false;
+      const r = rules.getBoundingClientRect();
+      return document.documentElement.scrollWidth <= window.innerWidth && r.width > 0;
     });
   };
   await button("重置演示").click();
   try {
     await checkLayout(1280);
+    await openTab(/^动作与目标 /);
     await actionsPanel.getByRole("button", { name: "新建动作" }).waitFor();
+    await openTab(/^规则 /);
 
     // Two recovery rules and an event rule still depend on the same v3 list.
     await page.evaluate(key => {
@@ -90,30 +91,27 @@ async page => {
     await page.getByText(/1\. \/compact[\s\S]*复盘 codex[\s\S]*3\. 继续验证/).waitFor();
     await button("关闭").click();
 
-    await button("其他事件规则（1）").click();
-    await button("old-success · 轮次成功后").click();
-    const eventDialog = page.getByRole("dialog", { name: "其他事件规则" });
-    const scope = button("工作区范围");
+    await button("编辑规则 old-success").click();
+    const eventDialog = page.getByRole("dialog", { name: "编辑事件规则" });
+    const scope = eventDialog.getByRole("button", { name: "工作区范围", exact: true });
     if (await scope.getAttribute("aria-expanded") !== "false" || !((await scope.textContent()) ?? "").includes("预览工作区")) {
       throw new Error("已有作用域应在收起时显示已绑定工作区");
     }
     await choose("触发时机", "轮次开始时");
-    await page.getByRole("dialog", { name: "其他事件规则" }).getByRole("button", { name: "取消", exact: true }).click();
-    await button("其他事件规则（1）").click();
-    await button("old-success · 轮次成功后").click();
+    await eventDialog.getByRole("button", { name: "取消", exact: true }).click();
+    await button("编辑规则 old-success").click();
     await eventDialog.getByText(/^提示内容 · 旧参数/).waitFor();
     await choose("触发时机", "轮次开始时");
     await choose("触发时机", "轮次成功后");
     await eventDialog.getByText(/^提示内容 · 旧参数/).waitFor();
-    await button("应用到草稿").click();
+    await button("更新草稿").click();
     await button("保存规则").click();
     await button("编辑规则列表").waitFor();
     if ((await saved()).hookRules[0].actionListId !== "shared") throw new Error("往返切换断开已有共享链");
     await button("编辑规则列表").click();
-    await button("其他事件规则（1）").click();
-    await button("old-success · 轮次成功后").click();
+    await button("编辑规则 old-success").click();
     await selectAction(eventDialog, 0, "成功复盘");
-    await button("应用到草稿").click();
+    await button("更新草稿").click();
 
     await button("新增规则").click();
     await choose("触发时机", "轮次成功后");
@@ -176,12 +174,15 @@ async page => {
     }, storageKey);
     await page.reload();
     await button("预览匹配").click();
+    const previewDialog = page.getByRole("dialog", { name: "草稿预览匹配" });
     await choose("预览时机", "请求待处理时");
     await choose("请求种类", "提问");
-    await page.getByText("other-note · 首条命中", { exact: true }).waitFor();
-    await page.getByText(/tool-reply · 仅回应工具请求/).waitFor();
+    await previewDialog.getByText("other-note", { exact: true }).waitFor();
+    await previewDialog.getByText("首条命中", { exact: true }).waitFor();
+    await previewDialog.getByText(/仅回应工具请求/).waitFor();
     await choose("请求种类", "工具权限");
-    await page.getByText("tool-reply · 首条命中", { exact: true }).waitFor();
+    await previewDialog.getByText("tool-reply", { exact: true }).waitFor();
+    await previewDialog.getByText("首条命中", { exact: true }).waitFor();
     await button("关闭").click();
     return [{ name: "固定动作列表和只读参数", status: "passed" }, { name: "固定动作有序组合、试跑、保存与重载", status: "passed" }, { name: "切换与取消后保留草稿及共享链", status: "passed" }, { name: "工具请求与提问在试跑中命中不同规则", status: "passed" }];
   } finally {

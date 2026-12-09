@@ -2,13 +2,14 @@ import { useI18n } from "./i18n";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { ActionButton } from "./hook-settings";
 import { classifyExecutionRecord, matchesExecutionFilter, permissionHistory, submissionLabels, type ExecutionStateFilter } from "./status-classification";
-import { SkeletonLines, StatusPill, useDelayedFlag } from "./ui-primitives";
+import { accentTextColor, isHovered, SkeletonLines, StatusPill, useDelayedFlag, withAlpha } from "./ui-primitives";
 import { eventNames } from "../shared/event-catalog";
 import type { Execution } from "../shared/hook-actions";
+import type { UiLocale } from "../shared/i18n";
 import { useAgent, useRpc, type PluginAgentPanelProps, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { SettingsAction, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
+import { Icon, SettingsCard, SettingsSection, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import { cancelRpc, historyPageRpc, inspectRpc, phaseLabels, releaseRpc, retryRpc, STATUS_KEY, statusSchema, type HistoryPage, type HookExecutionStatus, type Phase, type RecoveryStatus } from "../shared/contracts";
 
 const ACTIVE_PHASES = new Set<Phase>([
@@ -33,6 +34,17 @@ function formatUpdatedAt(timestamp: number): string {
   if (Number.isNaN(date.getTime())) return "";
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    const clip = (globalThis as { navigator?: { clipboard?: { writeText?(value: string): Promise<void> } } }).navigator?.clipboard;
+    if (clip?.writeText) {
+      await clip.writeText(text);
+      return true;
+    }
+  } catch { /* fallback below */ }
+  return false;
 }
 
 function HookExecutionStatusView({ data, theme }: { data: HookExecutionStatus; theme: PluginAgentPanelProps["theme"] }) {
@@ -72,6 +84,100 @@ type ActionKind = "inspect" | "retry" | "cancel" | "release";
 
 export function RecoveryPanel(props: PluginAgentPanelProps) {
   return <AgentRecoveryPanel key={props.params.agentId} {...props} />;
+}
+
+function CompactActionBtn({
+  label,
+  disabled,
+  tone = "default",
+  theme,
+  onPress,
+}: {
+  label: string;
+  disabled?: boolean;
+  tone?: "default" | "warning";
+  theme: PluginAgentPanelProps["theme"];
+  onPress(): void;
+}) {
+  const colors = theme.colors;
+  const isWarning = tone === "warning";
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      disabled={disabled}
+      onPress={onPress}
+      style={state => {
+        const hovered = isHovered(state);
+        return {
+          minHeight: 34,
+          justifyContent: "center",
+          paddingHorizontal: 11,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: isWarning ? withAlpha(colors.statusWarning, 0.5) : colors.border,
+          backgroundColor: state.pressed
+            ? colors.surface2
+            : isWarning
+              ? withAlpha(colors.statusWarning, hovered ? 0.16 : 0.1)
+              : hovered
+                ? colors.surface1
+                : colors.surface0,
+          opacity: disabled ? 0.45 : 1,
+        };
+      }}
+    >
+      <Text style={{ color: isWarning ? colors.statusWarning : colors.foreground, fontSize: 12.5, fontWeight: isWarning ? "600" : "500" }}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+function FilterChip({
+  label,
+  selected,
+  theme,
+  onPress,
+}: {
+  label: string;
+  selected: boolean;
+  theme: PluginAgentPanelProps["theme"];
+  onPress(): void;
+}) {
+  const colors = theme.colors;
+  const activeText = accentTextColor(theme);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ selected }}
+      {...(Platform.OS === "web" ? { "aria-pressed": selected } : {})}
+      onPress={onPress}
+      style={state => {
+        const hovered = isHovered(state);
+        return {
+          minHeight: 30,
+          justifyContent: "center",
+          paddingHorizontal: 10,
+          borderRadius: 999,
+          borderWidth: 1,
+          borderColor: selected ? withAlpha(colors.accent, 0.45) : colors.border,
+          backgroundColor: state.pressed
+            ? colors.surface2
+            : selected
+              ? withAlpha(colors.accent, 0.12)
+              : hovered
+                ? colors.surface1
+                : colors.surface0,
+        };
+      }}
+    >
+      <Text style={{ color: selected ? activeText : colors.foregroundMuted, fontSize: 12, fontWeight: selected ? "600" : "500" }}>
+        {label}
+      </Text>
+    </Pressable>
+  );
 }
 
 function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentPanelProps) {
@@ -162,28 +268,65 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
       ? tx("无法读取恢复状态")
       : showStatusLoading ? tx("正在读取恢复状态…") : tx("恢复状态");
 
-  return <View style={{ padding: layout.compact ? 16 : 24, gap: 16, backgroundColor: theme.colors.surface0 }}>
-    <View style={{ gap: 8 }}>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: 18, fontWeight: "600" }}>{heading}</Text>
-        {tone && <StatusPill label={tx(tone.label)} color={tone.color} muted={tone.color === theme.colors.foregroundMuted} theme={theme} />}
-      </View>
-      {!!updatedText && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{tx("更新于")}{updatedText}</Text>}
-      {!!status?.reason && <Text style={{ color: theme.colors.foregroundMuted, lineHeight: 20 }}>{status.reason}</Text>}
-      {!!error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 13, lineHeight: 19 }}>{error}</Text>}
+  return (
+    <View style={{ padding: layout.compact ? 14 : 20, gap: 14, backgroundColor: theme.colors.surface0 }}>
+      <SettingsCard>
+        <View style={{ padding: 14, gap: 10 }}>
+          <View style={{ gap: 6 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "600" }}>{heading}</Text>
+                {tone && <StatusPill label={tx(tone.label)} color={tone.color} muted={tone.color === theme.colors.foregroundMuted} theme={theme} />}
+              </View>
+              {!!updatedText && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontVariant: ["tabular-nums"] }}>{tx("更新于")}{updatedText}</Text>}
+            </View>
+            {!!status?.reason && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 19 }}>{status.reason}</Text>}
+            {!!error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12.5, lineHeight: 18 }}>{error}</Text>}
+          </View>
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            <CompactActionBtn
+              label={activeAction === "inspect" ? tx("检查中…") : tx("检查状态")}
+              disabled={busy}
+              theme={theme}
+              onPress={() => actionMutation.mutate({ kind: "inspect", run: () => inspect({ agentId }) })}
+            />
+            <CompactActionBtn
+              label={activeAction === "retry" ? tx("重试中…") : tx("重试恢复")}
+              disabled={busy}
+              theme={theme}
+              onPress={() => actionMutation.mutate({ kind: "retry", run: () => retry({ agentId }) })}
+            />
+            <CompactActionBtn
+              label={activeAction === "cancel" ? tx("取消中…") : tx("取消自动续执行")}
+              disabled={busy || !canCancel}
+              theme={theme}
+              onPress={() => actionMutation.mutate({ kind: "cancel", run: () => cancel({ agentId }) })}
+            />
+            {status?.workflowId && (
+              <CompactActionBtn
+                label={activeAction === "release" ? tx("核对中…") : tx("核对并解除占用")}
+                disabled={busy}
+                tone="warning"
+                theme={theme}
+                onPress={() => actionMutation.mutate({ kind: "release", run: () => release({ agentId, executionId: status.workflowId! }) })}
+              />
+            )}
+          </View>
+
+          {status?.workflowId && (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, lineHeight: 17 }}>
+              {status.workflowKind === "recovery"
+                ? tx("会检查会话是否空闲；请先在原会话确认上次操作结果，解除后不会重发。")
+                : tx("会检查会话是否空闲及对应轮次的证据。")}
+            </Text>
+          )}
+        </View>
+      </SettingsCard>
+
+      <ExecutionHistory agentId={agentId} theme={theme} />
     </View>
-    <SettingsSection title={tx("恢复操作")}><SettingsCard>
-      <SettingsAction label={tx("检查原会话与恢复记录")} actionLabel={activeAction === "inspect" ? tx("检查中…") : tx("检查状态")} disabled={busy}
-        onPress={() => actionMutation.mutate({ kind: "inspect", run: () => inspect({ agentId }) })} />
-      {status?.workflowId && <SettingsAction label={tx("核对原会话后解除此次占用")} hint={status.workflowKind === "recovery" ? tx("会检查会话是否空闲；请先在原会话确认上次操作结果，解除后不会重发。") : tx("会检查会话是否空闲及对应轮次的证据。")} actionLabel={activeAction === "release" ? tx("核对中…") : tx("核对并解除占用")} disabled={busy}
-        onPress={() => actionMutation.mutate({ kind: "release", run: () => release({ agentId, executionId: status.workflowId! }) })} />}
-      <SettingsAction label={tx("按当前规则手动重试一次")} actionLabel={activeAction === "retry" ? tx("重试中…") : tx("重试恢复")} disabled={busy}
-        onPress={() => actionMutation.mutate({ kind: "retry", run: () => retry({ agentId }) })} />
-      <SettingsAction label={tx("停止尚未提交的自动动作")} hint={!canCancel && status ? tx("当前没有进行中的自动动作") : undefined} actionLabel={activeAction === "cancel" ? tx("取消中…") : tx("取消自动续执行")} disabled={busy || !canCancel}
-        onPress={() => actionMutation.mutate({ kind: "cancel", run: () => cancel({ agentId }) })} />
-    </SettingsCard></SettingsSection>
-    <ExecutionHistory agentId={agentId} theme={theme} />
-  </View>;
+  );
 }
 
 function executionBadgeTone(
@@ -199,8 +342,40 @@ function executionBadgeTone(
   return { color, label: classified.label, muted: classified.tone === "muted" };
 }
 
+function formatExecutionRawDetails(row: Execution, tx: (s: string, params?: Record<string, string | number>) => string, locale: UiLocale): string {
+  return [
+    row.event + " · " + row.source,
+    row.contract && tx("目录 v{{p0}} · {{p1}}", { p0: row.contract.definitionVersion, p1: row.contract.hook }),
+    row.contract && [
+      row.contract.provider,
+      row.contract.workspaceId,
+      "Agent " + row.contract.agentId,
+      row.contract.eventId && tx("事件 ") + row.contract.eventId,
+    ].filter(Boolean).join(" · "),
+    row.contract?.conditions.length
+      ? row.contract.conditions.map(group => group.map(x => x.field + " " + x.op + (x.threshold === undefined ? "" : " " + x.threshold)).join(" AND ")).join(" OR ")
+      : null,
+    row.cursor && tx("时间线 {{p0}} · 基线 {{p1}}", { p0: row.cursor.epoch, p1: row.cursor.baselineSeq }),
+    (row.prompt?.observedTurnId || row.cursor?.observedTurnId) && tx("已观察轮次 ") + (row.prompt?.observedTurnId ?? row.cursor?.observedTurnId),
+    row.actionListId && row.actionListId + tx(" · 修订 ") + row.revision,
+    row.permission && permissionHistory(row.permission, locale),
+    ...row.steps.map((step, i) => [
+      (i + 1) + ". " + step.type,
+      step.stepId,
+      step.completion,
+      step.submission && tx(submissionLabels[step.submission]),
+      step.state,
+      step.observation?.turnId && tx("轮次 ") + step.observation.turnId,
+      step.observation?.outcome,
+      step.deliveryId,
+    ].filter(Boolean).join(" · ")),
+    !row.steps.some(step => step.deliveryId === row.deliveryId) && row.deliveryId,
+  ].filter(Boolean).join("\n");
+}
+
 function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAgentPanelProps["theme"] }) {
   const { tx, locale } = useI18n();
+  const toast = useToast();
   const load = useRpc(historyPageRpc);
   const queryClient = useQueryClient();
   const queryKey = ["paseo-hook-actions", "hooks-history", agentId] as const;
@@ -239,43 +414,174 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
     { value: "uncertain", label: tx("待核对/进行中") },
     { value: "skipped", label: tx("已跳过/取消") },
   ];
-  return <SettingsSection title={tx("最近执行")}><SettingsCard><View style={{ padding: 12, gap: 8 }} aria-busy={loading || refreshing || holdingSkeleton || undefined}>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-      {["all", ...new Set(rows.map(r => r.event))].map(f => <ActionButton key={f} selected={activeFilter === f} label={(activeFilter === f ? "✓ " : "") + ((f === "all" ? tx("全部") : tx(eventNames[f as Execution["event"]])) ?? f)} theme={theme} onPress={() => setFilter(f)} />)}
-      <ActionButton label={refreshing ? tx("刷新中…") : tx("刷新记录")} disabled={loading || refreshing} theme={theme} onPress={() => void historyQuery.refetch()} />
-      <ActionButton label={rebuild.isPending ? tx("重新读取中…") : tx("重新读取原始记录")} disabled={loading || refreshing} theme={theme} onPress={() => rebuild.mutate()} />
-    </View>
-    {rows.length > 0 && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-      {stateFilters.map(item => <ActionButton key={item.value} selected={stateFilter === item.value} label={(stateFilter === item.value ? "✓ " : "") + item.label} theme={theme} onPress={() => setStateFilter(item.value)} />)}
-    </View>}
-    {!!error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{error}</Text>}
-    {holdingSkeleton && <SkeletonLines theme={theme} rows={2} />}
-    {!holdingSkeleton && loading && !rows.length && !error && <View style={{ minHeight: 38 }} />}
-    {visible.map(row => {
-      const tone = executionBadgeTone(row, theme.colors);
-      return <View key={row.id} style={{ gap: 6 }}>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-          <StatusPill label={tx(tone.label)} color={tone.color} muted={tone.color === theme.colors.foregroundMuted} theme={theme} />
-          <View style={{ flex: 1, minWidth: 160 }}>
-            <ActionButton label={formatUpdatedAt(row.startedAt) + " · " + row.ruleId + " · " + row.reason} theme={theme} onPress={() => setExpanded(id => id === row.id ? null : row.id)} />
-          </View>
+
+  const colors = theme.colors;
+
+  return (
+    <SettingsSection
+      title={tx("最近执行")}
+      trailing={
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+          <CompactActionBtn
+            label={refreshing ? tx("刷新中…") : tx("刷新记录")}
+            disabled={loading || refreshing}
+            theme={theme}
+            onPress={() => void historyQuery.refetch()}
+          />
+          <CompactActionBtn
+            label={rebuild.isPending ? tx("重新读取中…") : tx("重新读取原始记录")}
+            disabled={loading || refreshing}
+            theme={theme}
+            onPress={() => rebuild.mutate()}
+          />
         </View>
-        {expanded === row.id && <Text selectable style={{ color: theme.colors.foreground, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6, padding: 10, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}>{[row.event + " · " + row.source,
-          row.contract && tx("目录 v{{p0}} · {{p1}}", { p0: row.contract.definitionVersion, p1: row.contract.hook }),
-          row.contract && [row.contract.provider, row.contract.workspaceId, "Agent " + row.contract.agentId,
-            row.contract.eventId && tx("事件 ") + row.contract.eventId].filter(Boolean).join(" · "),
-          row.contract?.conditions.length ? row.contract.conditions.map(group => group.map(x => x.field + " " + x.op + (x.threshold === undefined ? "" : " " + x.threshold)).join(" AND ")).join(" OR ") : null,
-          row.cursor && tx("时间线 {{p0}} · 基线 {{p1}}", { p0: row.cursor.epoch, p1: row.cursor.baselineSeq }),
-          (row.prompt?.observedTurnId || row.cursor?.observedTurnId) && tx("已观察轮次 ") + (row.prompt?.observedTurnId ?? row.cursor?.observedTurnId),
-          row.actionListId && row.actionListId + tx(" · 修订 ") + row.revision, row.permission && permissionHistory(row.permission, locale),
-          ...row.steps.map((step, i) => [(i + 1) + ". " + step.type, step.stepId, step.completion, step.submission && tx(submissionLabels[step.submission]), step.state,
-            step.observation?.turnId && tx("轮次 ") + step.observation.turnId, step.observation?.outcome, step.deliveryId].filter(Boolean).join(" · ")),
-          !row.steps.some(step => step.deliveryId === row.deliveryId) && row.deliveryId].filter(Boolean).join("\n")}</Text>}
-      </View>;
-    })}
-    {!loading && !error && !visible.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{rows.length ? tx("没有符合当前筛选条件的执行记录") : tx("暂无执行记录")}</Text>}
-    {historyQuery.hasNextPage && <View style={{ flexDirection: "row" }}>
-      <ActionButton label={historyQuery.isFetchingNextPage ? tx("加载中…") : tx("加载更多记录")} disabled={loading || refreshing} theme={theme} onPress={() => void historyQuery.fetchNextPage()} />
-    </View>}
-  </View></SettingsCard></SettingsSection>;
+      }
+    >
+      <SettingsCard>
+        <View style={{ padding: 12, gap: 10 }} aria-busy={loading || refreshing || holdingSkeleton || undefined}>
+          <View style={{ gap: 6 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {["all", ...new Set(rows.map(r => r.event))].map(f => (
+                <FilterChip
+                  key={f}
+                  selected={activeFilter === f}
+                  label={(f === "all" ? tx("全部") : tx(eventNames[f as Execution["event"]])) ?? f}
+                  theme={theme}
+                  onPress={() => setFilter(f)}
+                />
+              ))}
+            </View>
+            {rows.length > 0 && (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {stateFilters.map(item => (
+                  <FilterChip
+                    key={item.value}
+                    selected={stateFilter === item.value}
+                    label={item.label}
+                    theme={theme}
+                    onPress={() => setStateFilter(item.value)}
+                  />
+                ))}
+              </View>
+            )}
+          </View>
+
+          {!!error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12 }}>{error}</Text>}
+          {holdingSkeleton && <SkeletonLines theme={theme} rows={2} />}
+          {!holdingSkeleton && loading && !rows.length && !error && <View style={{ minHeight: 38 }} />}
+
+          <View style={{ gap: 8 }}>
+            {visible.map(row => {
+              const tone = executionBadgeTone(row, colors);
+              const isOpen = expanded === row.id;
+              const rawDetails = isOpen ? formatExecutionRawDetails(row, tx, locale) : "";
+              const metaItems = [
+                { k: tx("触发时机"), v: tx(eventNames[row.event]) ?? row.event },
+                { k: tx("来源"), v: row.source },
+                ...(row.contract?.provider ? [{ k: tx("会话引擎"), v: row.contract.provider }] : []),
+                ...(row.contract?.workspaceId ? [{ k: tx("工作区"), v: row.contract.workspaceId }] : []),
+                ...((row.prompt?.observedTurnId || row.cursor?.observedTurnId) ? [{ k: tx("已观察轮次"), v: row.prompt?.observedTurnId ?? row.cursor?.observedTurnId ?? "" }] : []),
+                ...(row.actionListId ? [{ k: tx("共享动作链"), v: `${row.actionListId} · r${row.revision ?? 1}` }] : []),
+              ];
+              return (
+                <View key={row.id} style={{ borderRadius: 9, borderWidth: 1, borderColor: isOpen ? withAlpha(colors.accent, 0.4) : colors.border, backgroundColor: colors.surface0, overflow: "hidden" }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`${row.ruleId} · ${formatUpdatedAt(row.startedAt)} · ${row.reason}`}
+                    accessibilityState={{ expanded: isOpen }}
+                    aria-expanded={isOpen}
+                    onPress={() => setExpanded(id => id === row.id ? null : row.id)}
+                    style={state => ({
+                      paddingHorizontal: 11,
+                      paddingVertical: 10,
+                      gap: 5,
+                      backgroundColor: state.pressed ? colors.surface2 : isHovered(state) ? colors.surface1 : colors.surface0,
+                    })}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 }}>
+                        <StatusPill label={tx(tone.label)} color={tone.color} muted={tone.muted} theme={theme} />
+                        <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                          {row.ruleId}
+                        </Text>
+                      </View>
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
+                        {formatUpdatedAt(row.startedAt)}
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <Text numberOfLines={2} style={{ flex: 1, color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                        {row.reason}
+                      </Text>
+                      <Icon name={isOpen ? "ChevronUp" : "ChevronDown"} size={14} color={colors.foregroundMuted} />
+                    </View>
+                  </Pressable>
+
+                  {isOpen && (
+                    <View style={{ padding: 11, gap: 10, borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                        {metaItems.map(item => (
+                          <View key={item.k} style={{ minWidth: 110, gap: 2, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
+                            <Text style={{ color: colors.foregroundMuted, fontSize: 10.5 }}>{item.k}</Text>
+                            <Text selectable numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>{item.v}</Text>
+                          </View>
+                        ))}
+                      </View>
+
+                      {row.permission && (
+                        <View style={{ padding: 9, borderRadius: 7, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
+                          <Text selectable style={{ color: colors.foreground, fontFamily: "monospace", fontSize: 11.5, lineHeight: 17 }}>
+                            {permissionHistory(row.permission, locale)}
+                          </Text>
+                        </View>
+                      )}
+
+                      {row.steps.length > 0 && (
+                        <View style={{ gap: 5 }}>
+                          <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontWeight: "600" }}>{tx("执行步骤")}</Text>
+                          {row.steps.map((step, i) => (
+                            <View key={`${step.stepId ?? step.type}-${i}`} style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingHorizontal: 9, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
+                              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{i + 1}</Text>
+                              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>{step.type}</Text>
+                              {!!step.stepId && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>· {step.stepId}</Text>}
+                              {!!step.state && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>· {step.state}</Text>}
+                              {!!step.submission && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>· {tx(submissionLabels[step.submission])}</Text>}
+                              {!!step.observation?.turnId && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>· {tx("轮次 ")}{step.observation.turnId}</Text>}
+                            </View>
+                          ))}
+                        </View>
+                      )}
+
+                      <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                        <CompactActionBtn
+                          label={tx("复制排查详情")}
+                          theme={theme}
+                          onPress={() => {
+                            void copyToClipboard(rawDetails).then(ok => {
+                              toast.show(ok ? tx("已复制排查详情") : tx("当前环境不支持自动复制"), { variant: ok ? "success" : "info" });
+                            });
+                          }}
+                        />
+                      </View>
+                    </View>
+                  )}
+                </View>
+              );
+            })}
+          </View>
+
+          {!loading && !error && !visible.length && (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>
+              {rows.length ? tx("没有符合当前筛选条件的执行记录") : tx("暂无执行记录")}
+            </Text>
+          )}
+          {historyQuery.hasNextPage && (
+            <View style={{ flexDirection: "row" }}>
+              <ActionButton label={historyQuery.isFetchingNextPage ? tx("加载中…") : tx("加载更多记录")} disabled={loading || refreshing} theme={theme} onPress={() => void historyQuery.fetchNextPage()} />
+            </View>
+          )}
+        </View>
+      </SettingsCard>
+    </SettingsSection>
+  );
 }

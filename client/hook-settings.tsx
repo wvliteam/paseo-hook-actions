@@ -1,26 +1,22 @@
 import { useI18n } from "./i18n";
 import { useEffect, useRef, useState } from "react";
 import { useWorkspaces, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Icon, Modal } from "@getpaseo/plugin/client/ui";
-import { Pressable, Text, TextInput, View } from "react-native";
+import { Text, View } from "react-native";
 import { ConditionGroups, RuleCard, RuleForm, RuleInput } from "./rule-form";
-import { ActionStepPills, RuleStatusFilter } from "./rule-list-views";
-import { isHovered, SegmentedControl, StatusPill, UiButton, withAlpha } from "./ui-primitives";
+import { SegmentedControl, StatusPill, UiButton } from "./ui-primitives";
 import { RuleSelect } from "./rule-select";
 import { isCompactAction, newStepId, explainRecoveryRules, type RuleSample } from "../shared/rules";
 import { customFieldKeysFromConfig, eventFields, failureFields, hookActions, hookMatches, hookSkipReason, renderActions, resolveFailure, newHookAction, type Target, type HookAction, type HookConfig, type HookRule } from "../shared/hook-actions";
-import { deleteHookRuleEntry, duplicateHookRuleEntry, filterHookRulesForEditor, hookRuleUndoHint, MAX_HOOK_RULES, parseProviderScope, undoDeletedHookRule, type DeletedHookRuleEntry } from "./hook-editor-state";
+import { parseProviderScope } from "./hook-editor-state";
 
-import { isPresence, permissionBinding, testPredicate, timings, hookEvents, eventNames, eventActions, defaultTests, fieldForKey, fieldKeys, fields, operators, type Predicate, type HookEvent, type Facts } from "../shared/event-catalog";
+import { isPresence, permissionBinding, timings, hookEvents, eventActions, defaultTests, fieldForKey, fieldKeys, operators, type Predicate, type HookEvent, type Facts } from "../shared/event-catalog";
 
 import { conditionIssue, draftActions, hookDraftIssues, missingThreshold } from "./hook-draft";
 import { PredicateInput } from "./predicate-input";
 import { canonicalPredicate, conditionValueIssue } from "../shared/event-catalog";
 import { RuleActions } from "./rule-actions";
-import { actionLabels, Field, Picker } from "./action-parameters";
-import { shortcutIdFor, type ActionTemplate } from "../shared/action-templates";
-import { isRuleDragDisabled, moveRuleToIndex } from "./rule-order";
-import { RuleOrderHandle, useRuleDrag } from "./rule-order-control";
+import { Field, Picker } from "./action-parameters";
+import type { ActionTemplate } from "../shared/action-templates";
 
 import { EventFieldPicker } from "./event-field-picker";
 import { TargetConnectionEditor } from "./target-connection-editor";
@@ -116,14 +112,43 @@ export function DryRun({ config, sample, change, theme }: { config: HookConfig; 
       <ActionButton theme={theme} label={showMoreFields ? tx("收起更多事件字段") : tx("展开更多事件字段（{{p0}}）", { p0: secondaryExtraKeys.length })} onPress={() => setShowMoreFields(v => !v)} />
     </View>}
     {showMoreFields && secondaryExtraKeys.map(renderExtraField)}
-    {failed ? result?.rows.map(row => <Text key={row.id} style={{ color: theme.colors.foreground }}>{row.id} · {builtin(row.outcome || "")} · {builtin(row.reason || "")}</Text>) :
-      config.hookRules.map(rule => {
-        const reason = hookSkipReason(rule, event, sample.provider, sample.workspaceId, facts, config.actionLists)
-          ?? (firingHooks.includes(rule) ? (multiFire ? tx("到期触发") : tx("首条命中")) : tx("匹配，优先级较低"));
-        return <Text key={rule.id} style={{ color: theme.colors.foreground }}>{rule.id} · {reason}</Text>;
-      })}
-    <Text selectable style={{ color: theme.colors.foreground }}>{preview.join("\n") || tx("无匹配动作")}</Text>
-    <Text style={{ color: theme.colors.foregroundMuted }}>{tx("执行时检查会话状态、来源、可用命令和预算。")}</Text>
+    <RuleCard theme={theme}>
+      <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>{tx("规则评估结果")}</Text>
+      {failed ? (
+        result?.rows.length ? result.rows.map(row => {
+          const hit = result.winner?.id === row.id;
+          return (
+            <View key={row.id} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6, paddingTop: 4 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 140 }}>
+                <StatusPill label={builtin(row.outcome || "")} color={hit ? theme.colors.statusSuccess : theme.colors.foregroundMuted} muted={!hit} theme={theme} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: hit ? "600" : "500" }}>{row.id}</Text>
+              </View>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{builtin(row.reason || "")}</Text>
+            </View>
+          );
+        }) : <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("暂无失败规则")}</Text>
+      ) : (
+        config.hookRules.length ? config.hookRules.map(rule => {
+          const skip = hookSkipReason(rule, event, sample.provider, sample.workspaceId, facts, config.actionLists);
+          const fired = !skip && firingHooks.includes(rule);
+          const statusLabel = skip ?? (fired ? (multiFire ? tx("到期触发") : tx("首条命中")) : tx("匹配，优先级较低"));
+          const toneColor = fired ? theme.colors.statusSuccess : !skip ? theme.colors.statusWarning : theme.colors.foregroundMuted;
+          return (
+            <View key={rule.id} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6, paddingTop: 4 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 140 }}>
+                <StatusPill label={statusLabel} color={toneColor} muted={!!skip} theme={theme} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: fired ? "600" : "500" }}>{rule.id}</Text>
+              </View>
+            </View>
+          );
+        }) : <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("暂无事件规则")}</Text>
+      )}
+    </RuleCard>
+    <View style={{ gap: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontWeight: "600" }}>{tx("渲染后动作预览")}</Text>
+      <Text selectable style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}>{preview.join("\n") || tx("无匹配动作")}</Text>
+    </View>
+    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("执行时检查会话状态、来源、可用命令和预算。")}</Text>
   </View>;
 }
 
@@ -272,202 +297,4 @@ export function EventForm({ rule, config, theme, compact, templates, reservedRul
       {!!issues.form.length && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{issues.form.map(builtin).join("\n")}</Text>}
       <RuleActions actions={actions} event={rule.event} theme={theme} compact={compact}
       templates={templates} targets={config.targets ?? []} change={actions => patch({ actions, actionListId: undefined })} /></>} />;
-}
-export function HookEditor({ config, theme, compact, templates, reservedRuleIds = [], change }: { templates: ActionTemplate[]; config: HookConfig; theme: Theme; compact: boolean; reservedRuleIds?: readonly string[]; change(patch: Partial<HookConfig>): void }) {
-  const { tx, locale, builtin } = useI18n();
-  const [editing, setEditing] = useState<number | null>(null);
-  const [orderingRuleId, setOrderingRuleId] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
-  const [eventFilter, setEventFilter] = useState<string>("all");
-  const [deletedRules, setDeletedRules] = useState<DeletedHookRuleEntry[]>([]);
-  const lastDeleted = deletedRules.at(-1);
-  const undoHint = hookRuleUndoHint(lastDeleted, config.hookRules, config.rules, reservedRuleIds);
-  const undoDisabled = !!undoHint;
-  const dismissLastDelete = () => setDeletedRules(current => current.slice(0, -1));
-  const undoLastDelete = () => {
-    const restored = undoDeletedHookRule(deletedRules, config.hookRules, config.rules, editing, reservedRuleIds);
-    if (!restored) return;
-    change({ hookRules: restored.hookRules });
-    setDeletedRules(restored.deletedRules);
-    setEditing(restored.nextEditing);
-  };
-  const deleteHookRule = (index: number) => {
-    const result = deleteHookRuleEntry(config.hookRules, index, editing);
-    if (!result) return;
-    change({ hookRules: result.hookRules });
-    setDeletedRules(current => [...current, result.deleted]);
-    setEditing(result.nextEditing);
-  };
-  // Retain all timings while this rule is being edited, including shared-list bindings.
-  const drafts = useRef(new WeakMap<HookRule, Map<HookEvent, HookRule>>());
-  const moveHookRule = (id: string, targetIndex: number) => {
-    const next = moveRuleToIndex(config.hookRules, id, targetIndex);
-    if (next === config.hookRules) return;
-    const editingId = editing !== null ? config.hookRules[editing]?.id : undefined;
-    change({ hookRules: next });
-    if (editingId) setEditing(next.findIndex(r => r.id === editingId));
-  };
-  const duplicateHookRule = (index: number) => {
-    const duplicated = duplicateHookRuleEntry(config.hookRules, config.rules, index, statusFilter, reservedRuleIds);
-    if (!duplicated) return;
-    change({ hookRules: duplicated.hookRules });
-    if (duplicated.nextStatusFilter !== statusFilter) setStatusFilter(duplicated.nextStatusFilter);
-    setEditing(duplicated.nextEditing);
-  };
-  const activeEventFilter = eventFilter === "all" || config.hookRules.some(r => r.event === eventFilter) ? eventFilter : "all";
-  const hasFilters = searchQuery.trim().length > 0 || statusFilter !== "all" || activeEventFilter !== "all";
-  const visibleRows = filterHookRulesForEditor(config.hookRules, {
-    searchQuery,
-    statusFilter,
-    eventFilter: activeEventFilter,
-    editing,
-  });
-  const ruleDrag = useRuleDrag(
-    visibleRows.map(({ rule }) => rule.id),
-    isRuleDragDisabled({
-      ruleCount: config.hookRules.length,
-      hasFilters,
-      blocked: editing !== null || orderingRuleId !== null,
-    }),
-    `${config.hookRules.length}:${editing ?? "none"}:${searchQuery}:${statusFilter}:${activeEventFilter}`,
-    (id, targetId) => moveHookRule(id, config.hookRules.findIndex(rule => rule.id === targetId)),
-  );
-  const scoped = config.hookRules.filter(rule => {
-    if (rule.event !== "permission" || !hookActions(rule, config.actionLists).some(a => a.type === "permission")) return false;
-    return !rule.tests?.length || rule.tests.some(group => fields["request.kind"].values!.some(kind =>
-      kind !== "tool" && group.every(test => !["request.kind", "tool.name"].includes(test.field) ||
-        testPredicate(test, { "request.kind": kind }, "permission"))));
-  });
-  const actionStepNames = (rule: HookRule) => draftActions(rule, config.actionLists).map(action => {
-    if (action.shortcutId) return templates.find(entry => shortcutIdFor(entry) === action.shortcutId)?.name ?? tx("失效的已保存动作");
-    return isCompactAction(action) ? "/compact" : tx(actionLabels[canonicalType(action)]) ?? action.type;
-  });
-  const presentEvents = [...new Set(config.hookRules.map(r => r.event))];
-  return <View style={{ gap: 10 }}>
-    {!!scoped.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{tx("仅在工具请求时应答的规则：")}{scoped.map(rule => rule.id).join("、")}{tx("。其他请求继续匹配后续规则。")}</Text>}
-    {config.hookRules.length > 0 && <View style={{ gap: 8 }}>
-      <View style={{ flexDirection: compact ? "column" : "row", alignItems: compact ? "stretch" : "center", gap: 8 }}>
-        <View style={{ flex: compact ? undefined : 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, minHeight: 38, paddingHorizontal: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8, backgroundColor: theme.colors.surface0 }}>
-          <Icon name="Search" size={14} color={theme.colors.foregroundMuted} />
-          <TextInput accessibilityLabel={tx("搜索事件规则")} value={searchQuery} onChangeText={setSearchQuery} placeholder={tx("搜索规则标识或触发时机…")} placeholderTextColor={theme.colors.foregroundMuted} style={{ flex: 1, minWidth: 0, paddingVertical: 5, color: theme.colors.foreground, fontSize: 13 }} />
-          {!!searchQuery && <Pressable accessibilityRole="button" accessibilityLabel={tx("清空搜索")} onPress={() => setSearchQuery("")} style={{ padding: 4 }}>
-            <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
-          </Pressable>}
-        </View>
-        <RuleStatusFilter value={statusFilter} disabled={false} theme={theme} onValueChange={setStatusFilter} />
-      </View>
-      {presentEvents.length > 1 && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-        {["all", ...presentEvents].map(ev => <ActionButton key={ev} theme={theme}
-          label={(activeEventFilter === ev ? "✓ " : "") + (ev === "all" ? tx("全部时机") : tx(eventNames[ev as HookEvent]))}
-          onPress={() => setEventFilter(ev)} />)}
-      </View>}
-    </View>}
-    {lastDeleted && <View accessibilityRole="alert" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 9, borderWidth: 1, borderColor: withAlpha(theme.colors.accent, 0.3), backgroundColor: withAlpha(theme.colors.accent, 0.06) }}>
-      <View style={{ flex: 1, minWidth: 160, gap: 3 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}>{tx("已从草稿移除规则“")}{lastDeleted.rule.id}”</Text>
-        {!!undoHint && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{builtin(undoHint || "")}</Text>}
-      </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Pressable accessibilityRole="button" accessibilityLabel={tx("撤销事件规则删除")} disabled={undoDisabled} accessibilityState={{ disabled: undoDisabled }} onPress={undoLastDelete}
-          style={s => {
-            const hovered = isHovered(s);
-            return {
-              minHeight: 32,
-              justifyContent: "center",
-              paddingHorizontal: 12,
-              borderRadius: 8,
-              backgroundColor: theme.colors.accent,
-              opacity: undoDisabled ? 0.5 : s.pressed ? 0.85 : hovered ? 0.92 : 1,
-            };
-          }}>
-          <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>{tx("撤销")}</Text>
-        </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel={deletedRules.length > 1 ? tx("保留此次删除，查看上一条") : tx("关闭提示")} onPress={dismissLastDelete}
-          style={({ pressed }) => ({ minWidth: 32, minHeight: 32, alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: pressed ? theme.colors.surface2 : "transparent" })}>
-          {deletedRules.length > 1 ? <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{tx("保留删除，查看上一条")}</Text> : <Icon name="X" size={14} color={theme.colors.foregroundMuted} />}
-        </Pressable>
-      </View>
-    </View>}
-    {!config.hookRules.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>{tx("暂无其他事件规则。返回后点击“新增规则”，选择触发时机即可创建。")}</Text>}
-    {config.hookRules.length > 0 && !visibleRows.length && <View style={{ gap: 8, paddingVertical: 12 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{tx("没有符合当前筛选条件的事件规则。")}</Text>
-      <View style={{ flexDirection: "row" }}><ActionButton label={tx("清空筛选")} theme={theme} onPress={() => { setSearchQuery(""); setStatusFilter("all"); setEventFilter("all"); }} /></View>
-    </View>}
-    {visibleRows.map(({ rule, index: i }) => {
-      const timingsDraft = drafts.current.get(rule) ?? new Map<HookEvent, HookRule>();
-      const edit = (next: HookRule) => {
-        drafts.current.delete(rule); drafts.current.set(next, timingsDraft);
-        change({ hookRules: config.hookRules.map((old, n) => i === n ? next : old) });
-      };
-      const dragging = ruleDrag.drag?.id === rule.id;
-      const dropMarker = ruleDrag.drag?.targetId === rule.id && !dragging ? <View pointerEvents="none"
-        style={{ position: "absolute", left: 0, right: 0, height: 2, opacity: 0.9, backgroundColor: theme.colors.accent, ...(ruleDrag.drag.after ? { bottom: 0 } : { top: 0 }) }} /> : null;
-      return <View key={rule.id || i} ref={node => ruleDrag.register(rule.id, node)} collapsable={false}
-        style={[{ gap: 6, paddingVertical: 8, borderTopWidth: 1, borderColor: dragging ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface0 }, ruleDrag.rowStyle(rule.id, theme)]}>
-        <View style={{ flexDirection: "row", flexWrap: compact ? "wrap" : "nowrap", alignItems: "center", gap: 8 }}>
-          <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{i + 1}</Text>
-          </View>
-          <View style={{ flex: 1, minWidth: 140 }}>
-            <ActionButton theme={theme} label={rule.id + " · " + tx(eventNames[rule.event])} onPress={() => setEditing(editing === i ? null : i)} />
-          </View>
-          <StatusPill label={rule.enabled ? tx("已启用") : tx("已停用")} color={rule.enabled ? theme.colors.statusSuccess : theme.colors.foregroundMuted} muted={!rule.enabled} theme={theme} />
-          <ActionButton theme={theme} label={rule.enabled ? tx("停用") : tx("启用")} onPress={() => edit({ ...rule, enabled: !rule.enabled })} />
-          <ActionButton theme={theme} label={tx("复制")} disabled={config.hookRules.length >= MAX_HOOK_RULES} onPress={() => duplicateHookRule(i)} />
-          <RuleOrderHandle id={rule.id} index={i} total={config.hookRules.length} theme={theme}
-            disabled={config.hookRules.length < 2 || editing !== null} active={dragging}
-            onChoosePosition={() => setOrderingRuleId(rule.id)} onStart={() => ruleDrag.start(rule.id)}
-            onMove={ruleDrag.move} onEnd={ruleDrag.end} />
-        </View>
-        {editing !== i && <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingLeft: 4 }}>
-          <ActionStepPills steps={actionStepNames(rule)} theme={theme} muted={!rule.enabled} />
-          {!!rule.workspaceIds?.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{tx("限定")}{rule.workspaceIds.length} {tx("个工作区")}</Text>}
-        </View>}
-        {editing !== i && hookDraftIssues(rule, config.actionLists, {
-          rules: config.rules,
-          hookRules: config.hookRules,
-          reservedRuleIds,
-          currentHookIndex: i,
-        }).all.map(issue => <Text key={builtin(issue || "")} accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{builtin(issue || "")}</Text>)}
-        {editing === i && <>
-          <TimingPicker value={rule.event} choices={hookEvents} theme={theme}
-            change={value => {
-              timingsDraft.set(rule.event, rule);
-              const next = timingsDraft.get(value) ?? { ...rule, event: value };
-              edit(next);
-            }} />
-          <EventForm templates={templates} compact={compact} config={config} rule={rule} reservedRuleIds={reservedRuleIds} currentHookIndex={i} theme={theme} change={edit} />
-          <View style={{ flexDirection: "row", gap: 8 }}>
-            <ActionButton label={tx("删除规则")} theme={theme} onPress={() => deleteHookRule(i)} />
-          </View>
-        </>}
-        {dropMarker}
-      </View>;
-    })}
-    <Modal title={tx("调整事件规则顺序")} open={orderingRuleId !== null} onOpenChange={open => { if (!open) setOrderingRuleId(null); }}>
-      <Modal.Content>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20, marginBottom: 6 }}>{tx("选择“")}{orderingRuleId}{tx("”在事件规则列表中的位置，应用并点击“保存规则”后生效。")}</Text>
-        <View style={{ gap: 8 }}>
-          {config.hookRules.map((rule, index) => {
-            const current = rule.id === orderingRuleId;
-            return <Pressable key={rule.id} accessibilityRole="button" accessibilityLabel={tx("移至优先级 {{p0}}", { p0: index + 1 })}
-              accessibilityState={{ selected: current }} aria-selected={current}
-              onPress={() => { if (orderingRuleId) moveHookRule(orderingRuleId, index); setOrderingRuleId(null); }}
-              style={s => {
-                const hovered = isHovered(s);
-                return {
-                  minHeight: 48, paddingHorizontal: 12, paddingVertical: 10, gap: 3, borderRadius: 8, borderWidth: 1,
-                  borderColor: current ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: s.pressed ? theme.colors.surface2 : current ? withAlpha(theme.colors.accent, 0.08) : hovered ? theme.colors.surface1 : theme.colors.surface0,
-                };
-              }}>
-              <Text style={{ color: current ? theme.colors.accent : theme.colors.foreground, fontSize: 13, fontWeight: current ? "600" : "500", fontVariant: ["tabular-nums"] }}>{tx("第")}{index + 1} {tx("位")}{current ? tx(" · 当前位置") : ""}</Text>
-              <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{rule.id} · {tx(eventNames[rule.event])}</Text>
-            </Pressable>;
-          })}
-        </View>
-      </Modal.Content>
-    </Modal>
-  </View>;
 }

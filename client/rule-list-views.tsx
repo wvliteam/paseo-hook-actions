@@ -2,7 +2,7 @@ import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
-import type { RecoveryRule } from "../shared/rules";
+import { eventNames, type HookEvent } from "../shared/event-catalog";
 import { accentTextColor, isHovered, SegmentedControl, StatusPill, withAlpha } from "./ui-primitives";
 
 const ruleStatusOptions = [
@@ -35,7 +35,7 @@ export function RuleStatusFilter({ value, disabled, theme, counts, fullWidth = f
 }
 
 export function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle }: {
-  rule: RecoveryRule;
+  rule: { id: string; enabled: boolean };
   isEditing: boolean;
   disabled: boolean;
   theme: PluginSurfaceProps["theme"];
@@ -118,17 +118,18 @@ export function ActionStepPills({ steps, theme, muted = false }: { steps: string
   );
 }
 
-export function RuleOrderModal({ orderingRuleId, rules, saving, theme, onClose, onMove }: {
+export function RuleOrderModal({ orderingRuleId, rules, saving, theme, title, onClose, onMove }: {
   orderingRuleId: string | null;
-  rules: RecoveryRule[];
+  rules: Array<{ id: string; event?: HookEvent }>;
   saving: boolean;
   theme: PluginSurfaceProps["theme"];
+  title?: string;
   onClose(): void;
   onMove(ruleId: string, index: number): void;
 }) {
   const { tx } = useI18n();
   const activeText = accentTextColor(theme);
-  return <Modal title={tx("调整规则顺序")} open={orderingRuleId !== null} onOpenChange={open => { if (!open) onClose(); }}>
+  return <Modal title={title ?? tx("调整规则顺序")} open={orderingRuleId !== null} onOpenChange={open => { if (!open) onClose(); }}>
     <Modal.Content>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20, marginBottom: 6 }}>{tx("选择“")}{orderingRuleId}{tx("”在完整列表中的位置，点击“保存规则”后生效。")}</Text>
       <View style={{ gap: 8 }}>
@@ -151,7 +152,7 @@ export function RuleOrderModal({ orderingRuleId, rules, saving, theme, onClose, 
               };
             }}>
             <Text style={{ color: current ? activeText : theme.colors.foreground, fontSize: 13, fontWeight: current ? "600" : "500", fontVariant: ["tabular-nums"] }}>{tx("第")}{index + 1} {tx("位")}{current ? tx(" · 当前位置") : ""}</Text>
-            <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{rule.id}</Text>
+            <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{rule.event ? `${rule.id} · ${tx(eventNames[rule.event])}` : rule.id}</Text>
           </Pressable>;
         })}
       </View>

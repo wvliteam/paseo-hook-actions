@@ -95,7 +95,7 @@ export function ActionParameters({ action, theme, targets, change }: { action: H
         displayValue={action.target && !targetIds.includes(action.target) ? action.target + tx("（已失效）") : !targetIds.length ? tx("尚无可选目标") : undefined}
         theme={theme} onSelect={target => change({ ...action, target })} />
       {!targetIds.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-        {tx("请先在动作管理的「管理通知目标和 MCP 服务」中登记")}{action.type === "notify" ? tx("通知目标") : tx("MCP 服务")}。
+        {tx("请先在「动作与目标 → 通知与 MCP」中登记")}{action.type === "notify" ? tx("通知目标") : tx("MCP 服务")}。
       </Text>}
     </>}
     {action.type === "notify" && source(tx("每小时通知上限（可选）"), "maxPerHour", action.maxPerHour, "number")}

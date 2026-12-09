@@ -23,30 +23,28 @@ async page => {
   const future = id => ({ id, definitionVersion: 3, enabled: true, event: "future.event", providers: ["*"], actions: [{ type: "future.action", preserve: { value: 42 } }] });
   const hook = (id, event = "started", enabled = true) => ({ id, enabled, event, providers: ["*"], actions: [{ type: "note", text: "test", stepId: "s1" }] });
   const conflict = () => page.getByText(/已在其他位置更新，当前保留你的未保存输入/);
+  const openTab = name => page.getByRole("radio", { name, exact: typeof name === "string" }).click();
   try {
     await seed({ rules: [], hookRules: [hook("sort-a"), hook("sort-b", "completed", false)] });
-    await button("更多规则操作").click();
-    await button("其他事件规则（2）").click();
+    await button("编辑规则列表").click();
     const handle = button("调整规则顺序 sort-a");
-    const eventLabel = (await page.getByRole("button", { name: /^sort-a · / }).innerText()).split(" · ")[1].trim();
-    await input("搜索事件规则").fill("sort-a");
+    await input("搜索规则").fill("sort-a");
     check(!(await handle.isDisabled()), "搜索不得禁用完整列表排序入口");
     await handle.press("Enter");
     check(await page.getByRole("button", { name: /^移至优先级 / }).count() === 2, "搜索排序必须包括隐藏规则");
     await button("移至优先级 2").click();
-    await input("搜索事件规则").fill("");
-    await page.getByRole("radio", { name: "仅启用", exact: true }).last().click();
+    await input("搜索规则").fill("");
+    await page.getByRole("radio", { name: /^启用 / }).click();
     check(!(await handle.isDisabled()), "状态筛选不得禁用完整列表排序入口");
     await handle.click();
     check(await page.getByRole("button", { name: /^移至优先级 / }).count() === 2, "状态筛选排序必须包括隐藏规则");
     await button("移至优先级 1").click();
-    await page.getByRole("radio", { name: "全部状态", exact: true }).last().click();
-    await button(eventLabel).click();
+    await page.getByRole("radio", { name: /^全部 2$/ }).first().click();
+    await page.getByRole("radio", { name: /^事件与权限 / }).click();
     check(!(await handle.isDisabled()), "时机筛选不得禁用完整列表排序入口");
     await handle.press("Enter");
     check(await page.getByRole("button", { name: /^移至优先级 / }).count() === 2, "时机筛选排序必须包括隐藏规则");
     await button("移至优先级 2").click();
-    await button("应用到草稿").click();
     await button("保存规则").click();
     check((await saved()).hookRules.map(rule => rule.id).join(",") === "sort-b,sort-a", "筛选后的排序应按完整列表位置保存");
     results.push({ name: "搜索、状态与时机筛选支持鼠标和键盘选择完整列表优先级并保存", status: "passed" });
@@ -54,15 +52,12 @@ async page => {
     const futureHook = future("rule-a-copy");
     const futureFailure = { ...future("rule-a-copy-2"), trigger: { future: true } };
     await seed({ rules: [futureFailure], hookRules: [hook("rule-a"), futureHook] });
-    await button("更多规则操作").click();
-    await button("其他事件规则（1）").click();
-    await button("复制").click();
-    const copyId = await input("规则标识").last().inputValue();
-    check(![futureHook.id, futureFailure.id].includes(copyId), "事件规则复制ID应避开所有保留规则ID");
-    await button("应用到草稿").click();
+    await button("编辑规则列表").click();
+    await button("复制规则 rule-a").click();
     await button("保存规则").click();
     const copiedHooks = await saved();
-    const copy = copiedHooks.hookRules.find(rule => rule.id === copyId);
+    const copy = copiedHooks.hookRules.find(rule => rule.id !== "rule-a" && rule.id !== futureHook.id);
+    check(!!copy && ![futureHook.id, futureFailure.id].includes(copy.id), "事件规则复制ID应避开所有保留规则ID");
     check(!!copy && !copy.enabled, "事件规则副本应成功保存且默认停用");
     check(JSON.stringify(copiedHooks.hookRules.find(rule => rule.id === futureHook.id)) === JSON.stringify(futureHook), "保留事件规则应原文保存");
     check(JSON.stringify(copiedHooks.rules.find(rule => rule.id === futureFailure.id)) === JSON.stringify(futureFailure), "保留失败规则应原文保存");
@@ -80,6 +75,7 @@ async page => {
     results.push({ name: "失败规则复制避开保留事件规则ID并可保存", status: "passed" });
 
     await seed({ rules: [], hookRules: [], maxConcurrentCompactions: 4 });
+    await openTab("执行保护");
     await button("高级执行保护").click();
     await input("每小时单会话恢复上限").fill("7");
     await button("重置演示").click();
@@ -92,6 +88,7 @@ async page => {
     results.push({ name: "高级参数自动合并不相交修改并保存双方结果", status: "passed" });
 
     await seed({ rules: [], hookRules: [], maxRecoveriesPerHourPerAgent: 5, maxConcurrentCompactions: 4 });
+    await openTab("执行保护");
     await button("高级执行保护").click();
     await input("每小时单会话恢复上限").fill("7");
     await input("压缩稳定核对窗口（毫秒）").fill("1500");
@@ -108,6 +105,7 @@ async page => {
     results.push({ name: "采用冲突字段最新值时保留其他本地草稿与外部更新", status: "passed" });
 
     await seed({ rules: [], hookRules: [], maxRecoveriesPerHourPerAgent: 5, maxConcurrentCompactions: 4 });
+    await openTab("执行保护");
     await button("高级执行保护").click();
     await input("每小时单会话恢复上限").fill("7");
     await button("重置演示").click();
@@ -117,6 +115,7 @@ async page => {
     results.push({ name: "确认保存同字段本地值时保留其他外部更新", status: "passed" });
 
     await seed({ rules: [], hookRules: [], maxRecoveriesPerHourPerAgent: 5 });
+    await openTab("执行保护");
     await button("高级执行保护").click();
     await input("每小时单会话恢复上限").fill("3");
     await button("重置演示").click();

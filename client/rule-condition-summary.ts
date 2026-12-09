@@ -1,7 +1,17 @@
-import { comparisons, fieldForKey, isPresence, type Predicate } from "../shared/event-catalog";
+import { isModelAction } from "../shared/action-bindings";
+import { comparisons, eventNames, fieldForKey, isPresence, type HookEvent, type Predicate } from "../shared/event-catalog";
+import { hookActions, type ActionList, type HookRule } from "../shared/hook-actions";
 import { uiLocale, uiText, type UiLocale } from "../shared/i18n";
 import { initialConditions, ruleExpression, ruleProviderSummary, type RecoveryRule } from "../shared/rules";
 import { fieldChoice } from "./select-copy";
+
+export type RuleTimingCategory = "all" | "failed" | "events" | "startup";
+
+const startupEvents = new Set<HookEvent>(["create", "resume", "refresh"]);
+
+export function hookTimingCategory(event: HookEvent): "events" | "startup" {
+  return startupEvents.has(event) ? "startup" : "events";
+}
 
 export type FailureConditionSummary = {
   caption: string;
@@ -16,7 +26,7 @@ function formatPredicateValue(predicate: Predicate): string {
   return String(predicate.value);
 }
 
-function predicateCaption(predicate: Predicate, locale: UiLocale): string {
+function predicateCaption(predicate: Predicate, locale: UiLocale, event: HookEvent | "failed" = "failed"): string {
   const { field, op } = predicate;
   if (field === "error.code") {
     if (op === "equal") return uiText("错误码等于", locale);
@@ -33,13 +43,13 @@ function predicateCaption(predicate: Predicate, locale: UiLocale): string {
     if (op === "equal") return uiText("错误信息等于", locale);
     if (op === "not_equal") return uiText("错误信息不等于", locale);
   }
-  const fieldLabel = fieldForKey(field) ? fieldChoice(field, "failed", locale).label : field;
+  const fieldLabel = fieldForKey(field) ? fieldChoice(field, event, locale).label : field;
   const opLabel = uiText(comparisons[op] ?? op, locale);
   return `${fieldLabel} · ${opLabel}`;
 }
 
-function formatPredicateInline(predicate: Predicate, locale: UiLocale): string {
-  const caption = predicateCaption(predicate, locale);
+function formatPredicateInline(predicate: Predicate, locale: UiLocale, event: HookEvent | "failed" = "failed"): string {
+  const caption = predicateCaption(predicate, locale, event);
   const value = formatPredicateValue(predicate);
   return value ? `${caption} ${value}` : caption;
 }
@@ -142,6 +152,83 @@ export function countRuleDraftChanges(
     if (JSON.stringify(draftExtras.targets) !== JSON.stringify(savedExtras.targets)) count += 1;
   }
   return count;
+}
+
+export function summarizeHookCondition(
+  rule: HookRule,
+  localeInput?: string,
+  actionLists: readonly ActionList[] = [],
+): FailureConditionSummary {
+  const locale = uiLocale(localeInput);
+  const groups = (rule.tests ?? []).filter(group => group.length > 0);
+  const workspaces = rule.workspaceIds?.filter(Boolean) ?? [];
+  const effectiveActions = hookActions(rule, [...actionLists]);
+  const workspaceTag = workspaces.length
+    ? uiText("限定 {{p0}} 个工作区", locale, { p0: workspaces.length })
+    : "";
+  const permissionTag = rule.event === "permission" && effectiveActions.some(action => action.type === "permission")
+    ? uiText("内置约束：request.kind = tool", locale)
+    : "";
+  const completedInputTag = rule.event === "completed" && effectiveActions.some(isModelAction)
+    ? uiText("需用 /hook-input 发起任务", locale)
+    : "";
+  const extraTags = [permissionTag, workspaceTag, completedInputTag].filter(Boolean);
+
+  let caption: string;
+  let value: string;
+
+  if (!groups.length) {
+    if (extraTags.length) {
+      caption = permissionTag ? uiText("内置约束", locale) : workspaces.length ? uiText("工作区范围", locale) : uiText("触发要求", locale);
+      value = extraTags.join(" · ");
+    } else {
+      caption = uiText("匹配条件", locale);
+      value = uiText("该时机下全部命中", locale);
+    }
+  } else if (groups.length === 1 && groups[0].length === 1) {
+    const predicate = groups[0][0];
+    caption = predicateCaption(predicate, locale, rule.event);
+    const predVal = formatPredicateValue(predicate);
+    value = [predVal, ...extraTags].filter(Boolean).join(" · ");
+  } else {
+    const andJoin = locale === "en" ? " AND " : " 且 ";
+    const orJoin = locale === "en" ? " OR " : " 或 ";
+    if (groups.length === 1) {
+      caption = uiText("满足全部 {{p0}} 项条件", locale, { p0: groups[0].length });
+      value = [groups[0].map(item => formatPredicateInline(item, locale, rule.event)).join(andJoin), ...extraTags].filter(Boolean).join(" · ");
+    } else {
+      caption = uiText("满足任一条件组（{{p0}} 组）", locale, { p0: groups.length });
+      const expr = groups.map(group => group.map(item => formatPredicateInline(item, locale, rule.event)).join(andJoin)).join(orJoin);
+      value = [expr, ...extraTags].filter(Boolean).join(" · ");
+    }
+  }
+
+  const searchText = [caption, value, ...workspaces].filter(Boolean).join(" ");
+  return { caption, value, searchText };
+}
+
+export function hookRuleSearchHaystack(
+  rule: HookRule,
+  providerLabels: { all: string; unconfigured: string; conditional: string },
+  stepLabels: readonly string[],
+  locale?: string,
+  actionLists: readonly ActionList[] = [],
+): string {
+  const summary = summarizeHookCondition(rule, locale, actionLists);
+  const providers = !rule.providers?.length
+    ? providerLabels.unconfigured
+    : rule.providers.includes("*")
+      ? providerLabels.all
+      : rule.providers.join(", ");
+  return [
+    rule.id,
+    rule.event,
+    eventNames[rule.event],
+    uiText(eventNames[rule.event], uiLocale(locale)),
+    providers,
+    summary.searchText,
+    ...stepLabels,
+  ].join(" ").toLocaleLowerCase();
 }
 
 export function ruleSearchHaystack(

@@ -24,9 +24,12 @@ export default function contribute(client: PluginClientContext) {
     },
   });
   for (const command of [
-    { name: "turn-limit-status", description: "查看规则执行状态", contract: inspectRpc },
-    { name: "turn-limit-retry", description: "按规则手动重试一次", contract: retryRpc },
-    { name: "turn-limit-cancel", description: "取消尚未提交的自动续执行", contract: cancelRpc },
+    { name: "hook-status", description: "查看规则执行状态", contract: inspectRpc },
+    { name: "hook-retry", description: "按规则手动重试一次", contract: retryRpc },
+    { name: "hook-cancel", description: "取消尚未提交的自动续执行", contract: cancelRpc },
+    { name: "turn-limit-status", description: "查看规则执行状态（/hook-status 兼容别名）", contract: inspectRpc },
+    { name: "turn-limit-retry", description: "按规则手动重试一次（/hook-retry 兼容别名）", contract: retryRpc },
+    { name: "turn-limit-cancel", description: "取消尚未提交的自动续执行（/hook-cancel 兼容别名）", contract: cancelRpc },
   ]) {
     client.addSlashCommand({ name: command.name, description: message(command.description), argumentHint: "", context: "agent",
       async onSubmit({ agent, rpc, openPanel }) { await rpc(command.contract, { agentId: agent.id }); openPanel("recovery"); },

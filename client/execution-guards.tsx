@@ -37,6 +37,8 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
     }),
   );
   const [advancedError, setAdvancedError] = useState("");
+  const [containerWidth, setContainerWidth] = useState(0);
+  const compactFields = layout.compact || (containerWidth > 0 && containerWidth < 560);
 
   useEffect(() => {
     if (settings.status !== "ready") return;
@@ -194,6 +196,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
   const executionSettingsSection = (
     <SettingsSection title={tx("执行设置")}>
       <SettingsCard>
+        <View onLayout={event => setContainerWidth(event.nativeEvent.layout.width)} style={{ minWidth: 0 }}>
         <View>
           <Pressable
             accessibilityRole="button"
@@ -259,7 +262,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
               {tx("调整单会话恢复限频、压缩并发数、续执行观察超时与稳定窗口。")}
             </Text>
-            <View style={{ flexDirection: layout.compact ? "column" : "row", gap: 10 }}>
+            <View style={{ flexDirection: compactFields ? "column" : "row", gap: 10 }}>
               <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("每小时单会话恢复上限（1–20 次）")}</Text>
                 <RuleInput label={tx("每小时单会话恢复上限")} value={advancedInputs.maxRecoveriesPerHourPerAgent} placeholder="3" theme={theme}
@@ -273,7 +276,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
                   onChange={v => updateAdvancedField("maxConcurrentCompactions", v)} />
               </View>
             </View>
-            <View style={{ flexDirection: layout.compact ? "column" : "row", gap: 10 }}>
+            <View style={{ flexDirection: compactFields ? "column" : "row", gap: 10 }}>
               <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("续执行观察超时（30–3600 秒）")}</Text>
                 <RuleInput label={tx("续执行观察超时（秒）")} value={advancedInputs.resumeObservationTimeoutSec} placeholder="600" theme={theme}
@@ -287,7 +290,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
                   onChange={v => updateAdvancedField("settleWindowMs", v)} />
               </View>
             </View>
-            <View style={{ flexDirection: layout.compact ? "column" : "row", alignItems: layout.compact ? "stretch" : "flex-end", gap: 10 }}>
+            <View style={{ flexDirection: compactFields ? "column" : "row", alignItems: compactFields ? "stretch" : "flex-end", gap: 10 }}>
               <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("成功后提示上限（1–20 次/小时）")}</Text>
                 <RuleInput label={tx("成功后提示上限（次/小时）")} value={advancedInputs.maxHookTurnsPerHour} placeholder="3" theme={theme}
@@ -308,6 +311,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
             {!!(advancedError || (advancedDirty && advancedValidationError)) && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{builtin(advancedError || advancedValidationError || "")}</Text>}
             {!!advancedConflicts.length && <AlertBanner tone="warning" theme={theme} action={<ActionButton theme={theme} label={tx("采用最新值")} onPress={adoptLatestAdvancedConflicts} />}>{advancedConflicts.map(field => tx(advancedGuardLabels[field])).join("、")}{tx("已在其他位置更新，当前保留你的未保存输入；点击「保存保护参数」将覆盖这些冲突字段，或采用最新值。其他字段的修改已合并。")}</AlertBanner>}
           </View>}
+        </View>
         </View>
       </SettingsCard>
     </SettingsSection>

@@ -24,7 +24,7 @@ export function useAgent() {
 }
 
 export const SettingsCard = ({ children }) => children;
-export const SettingsSection = SettingsCard;
+export const SettingsSection = ({ children, trailing }) => <>{trailing}{children}</>;
 export const Icon = () => null;
 export const SettingsSwitch = () => null;
 export const Modal = Object.assign(SettingsCard, { Content: SettingsCard });

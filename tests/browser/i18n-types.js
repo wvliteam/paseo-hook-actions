@@ -14,6 +14,7 @@ async page => {
       localStorage.setItem(keys[1],JSON.stringify({templates:[{id:'type-probe',name:'取消',action:{type:'prompt',prompt:'保持原文'}}]}));
     },keys);
     await page.reload();
+    await page.getByRole('radio',{name:/^Actions & targets /}).click();
     await button(page,'New action').waitFor();
     await observe('英文动作列表类型badge跟随locale，用户名称保持原文',async()=>{
       check(await page.getByText('Send prompt',{exact:true}).count()>0,'persisted action badge stayed Chinese');

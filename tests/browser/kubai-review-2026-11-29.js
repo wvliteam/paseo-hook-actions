@@ -23,7 +23,7 @@ async page => {
     await record("desktop_and_buttons", async () => {
       await page.screenshot({ path: `${outDir}/review-2026-11-29-desktop-light.png`, fullPage: true });
       const metrics = await page.evaluate(() => {
-        const labels = ["管理通知目标和 MCP 服务", "新建动作", "预览匹配", "编辑规则列表", "新增规则"];
+        const labels = ["导入 / 导出", "预览匹配", "编辑规则列表", "新增规则"];
         const out = {};
         for (const lbl of labels) {
           const el =
@@ -45,18 +45,16 @@ async page => {
       return metrics;
     });
 
-    await record("other_events_modal", async () => {
-      await page.getByRole("button", { name: /其他事件规则/ }).click();
-      const dialog = page.getByRole("dialog", { name: "其他事件规则" });
+    await record("rule_edit_modal", async () => {
+      await page.getByRole("button", { name: /^查看规则 / }).first().click();
+      const dialog = page.getByRole("dialog", { name: "编辑规则" });
       await dialog.waitFor();
       const box = await dialog.boundingBox();
       const transition = await dialog.evaluate(el => getComputedStyle(el).transition);
       const ariaLabel = await dialog.getAttribute("aria-label");
-      await page.screenshot({ path: `${outDir}/review-2026-11-29-other-events-modal.png` });
+      await page.screenshot({ path: `${outDir}/review-2026-11-29-rule-edit-modal.png` });
       await page.keyboard.press("Escape");
       await dialog.waitFor({ state: "hidden" });
-      const cancel = page.getByRole("button", { name: "取消", exact: true });
-      if (await cancel.isVisible()) await cancel.click();
       return {
         width: box ? Math.round(box.width * 10) / 10 : null,
         height: box ? Math.round(box.height * 10) / 10 : null,
@@ -132,7 +130,8 @@ async page => {
     });
 
     await record("target_modal_and_toast", async () => {
-      await page.getByRole("button", { name: "管理通知目标和 MCP 服务" }).click();
+      await page.getByRole("radio", { name: /^动作与目标 / }).click();
+      await page.getByRole("button", { name: "通知与 MCP" }).click();
       const dialog = page.getByRole("dialog", { name: "通知目标和 MCP 服务" });
       await dialog.waitFor();
       await dialog.getByRole("button", { name: "登记目标" }).click();
@@ -187,6 +186,7 @@ async page => {
     });
 
     await record("toast_behavior", async () => {
+      await page.getByRole("radio", { name: /^规则 / }).click();
       await page.getByRole("button", { name: "编辑规则列表" }).click();
       await page.locator('[role="checkbox"][aria-label^="启用规则 "]').first().click();
       await page.getByRole("button", { name: "保存规则" }).click();

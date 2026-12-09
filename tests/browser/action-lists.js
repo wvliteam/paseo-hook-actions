@@ -12,7 +12,8 @@ async page => {
     await page.evaluate(({ keys, settings }) => { localStorage.setItem(keys[0], JSON.stringify(settings)); localStorage.setItem(keys[1], JSON.stringify({ templates: [] })); }, { keys, settings });
     await page.reload();
   };
-  const save = async () => { await button(page, "保存规则").click(); await button(page, "编辑规则列表").waitFor(); };
+  const openTab = name => page.getByRole("radio", { name, exact: typeof name === "string" }).click();
+  const save = async () => { await button(page, "保存规则").click(); await page.getByTestId("draft-savebar").waitFor({ state: "hidden" }); };
   const pick = async (root, label, choice) => {
     await button(root, new RegExp("^" + label + "[:：]")).click();
     await button(root.getByTestId("rule-select-options"), choice).click();
@@ -22,7 +23,7 @@ async page => {
   try {
     await page.setViewportSize({ width: 1080, height: 900 });
     await seed({ rules: [failure], hookRules: [hook], actionLists: [] });
-    await button(page, "更多规则操作").click();
+    await openTab(/^动作与目标 /);
     await button(page, "共享动作链（0）").click();
     const manager = dialog("共享动作链");
     await button(manager, "新建动作链").click();
@@ -39,23 +40,22 @@ async page => {
     check(stored.actionLists[0].revision === 1 && stored.actionLists[0].actions.length === 2, "创建有序动作链未持久化");
     results.push({ name: "在真实表单创建两步共享动作链并通过规则保存边界持久化", status: "passed" });
 
+    await openTab(/^规则 /);
     await button(page, "编辑规则列表").click();
     await button(page, "编辑规则 browser-failure").click();
     const editFailure = dialog("编辑规则");
     await pick(editFailure, "执行步骤来源", "共享链浏览器 · r1");
     await button(editFailure, "更新草稿").click();
-    await button(page, "更多规则操作").click();
-    await button(page, "其他事件规则（1）").click();
-    const events = dialog("其他事件规则");
-    await button(events, /^browser-hook · /).click();
+    await button(page, "编辑规则 browser-hook").click();
+    const events = dialog("编辑事件规则");
     await pick(events, "执行步骤来源", "共享链浏览器 · r1");
-    await button(events, "应用到草稿").click();
+    await button(events, "更新草稿").click();
     await save();
     stored = await saved();
     for (const rule of [stored.rules[0], stored.hookRules[0]]) check(rule.actionListId === "browser-shared" && rule.actions.length === 0, "规则未以共享引用保存");
     results.push({ name: "失败规则与停用事件规则均可绑定同一链，保存不复制内联步骤", status: "passed" });
 
-    await button(page, "更多规则操作").click();
+    await openTab(/^动作与目标 /);
     await button(page, "共享动作链（1）").click();
     check(await button(manager, "删除动作链").isDisabled(), "仍被引用的链可删除");
     await button(manager, "编辑动作链").click();
@@ -70,16 +70,15 @@ async page => {
     check(stored.actionLists[0].revision === 2 && stored.actionLists[0].actions[0].text === "updated shared", "共享步骤编辑未增加revision或保存文本");
     results.push({ name: "引用中的动作链可编辑，链ID固定，步骤变化递增revision，删除受阻", status: "passed" });
 
+    await openTab(/^规则 /);
     await button(page, "编辑规则列表").click();
     await button(page, "编辑规则 browser-failure").click();
     await pick(editFailure, "执行步骤来源", "当前规则独立配置");
     await button(editFailure, "更新草稿").click();
-    await button(page, "更多规则操作").click();
-    await button(page, "其他事件规则（1）").click();
-    await button(events, /^browser-hook · /).click();
+    await button(page, "编辑规则 browser-hook").click();
     await pick(events, "执行步骤来源", "当前规则独立配置");
-    await button(events, "应用到草稿").click();
-    await button(page, "更多规则操作").click();
+    await button(events, "更新草稿").click();
+    await openTab(/^动作与目标 /);
     await button(page, "共享动作链（1）").click();
     check(await button(manager, "删除动作链").isEnabled(), "解除两类引用后无法删除链");
     await button(manager, "删除动作链").click();
@@ -93,7 +92,7 @@ async page => {
     const shared = { id: "protected-chain", name: "未来规则依赖", revision: 3, actions: [{ type: "note", text: "protected" }] };
     const future = { id: "future-rule", definitionVersion: 9, actionListId: shared.id, futureData: { keep: true } };
     await seed({ rules: [future], hookRules: [], actionLists: [shared] });
-    await button(page, "更多规则操作").click();
+    await openTab(/^动作与目标 /);
     await button(page, "共享动作链（1）").click();
     check(await button(manager, "编辑动作链").isDisabled(), "高版本规则引用的链仍可编辑");
     check(await button(manager, "删除动作链").isDisabled(), "高版本规则引用的链仍可删除");

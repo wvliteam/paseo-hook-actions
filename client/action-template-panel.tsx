@@ -26,7 +26,7 @@ const columns = {
 
 export function ActionTemplatePanel({ state, theme, compact, compactTable, targets, onManageTargets, targetsDisabled, validateChange }: {
   state: SettingsState<typeof templateLibrarySchema>; theme: PluginSurfaceProps["theme"]; compact: boolean; compactTable: boolean; targets: Target[];
-  onManageTargets(): void; targetsDisabled?: boolean; validateChange?(previous: ActionTemplate, next?: ActionTemplate): string | undefined;
+  onManageTargets?(): void; targetsDisabled?: boolean; validateChange?(previous: ActionTemplate, next?: ActionTemplate): string | undefined;
 }) {
   const { tx, locale, builtin } = useI18n();
   const types = [
@@ -103,7 +103,7 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
     finally { saving.current = false; }
   };
 
-  const targetsTrigger = (
+  const targetsTrigger = onManageTargets ? (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={tx("通知与 MCP")}
@@ -128,10 +128,10 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
       <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "500" }}>{tx("通知与 MCP")}</Text>
       <Icon name="ChevronRight" size={14} color={colors.foregroundMuted} />
     </Pressable>
-  );
+  ) : null;
 
   return <>
-    <SettingsSection title={tx("动作管理")} trailing={<CountPill theme={theme}>{templates.length} {tx("个")}</CountPill>}>
+    <SettingsSection title={tx("动作管理")} info={<CountPill theme={theme}>{templates.length} {tx("个")}</CountPill>} trailing={<Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>{tx("单步复用 · 立即保存")}</Text>}>
       <SettingsCard>
         <View onLayout={event => setPanelWidth(event.nativeEvent.layout.width)} style={{ minWidth: 0 }}>
           {!templates.length ? (
@@ -163,9 +163,9 @@ export function ActionTemplatePanel({ state, theme, compact, compactTable, targe
               <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
                 {tx("保存常用提示或通知，供多条规则复用。")}
               </Text>
-              <View style={{ flexDirection: "row", alignItems: "center", marginTop: 2 }}>
+              {targetsTrigger && <View style={{ flexDirection: "row", alignItems: "center", marginTop: 2 }}>
                 {targetsTrigger}
-              </View>
+              </View>}
             </View>
           ) : (
             <View style={{ padding: effectiveCompactTable ? 12 : 16, gap: 12, minWidth: 0 }}>

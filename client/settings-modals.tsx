@@ -1,19 +1,19 @@
 import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Modal } from "@getpaseo/plugin/client/ui";
-import { Pressable, Text, View } from "react-native";
+import { Modal, useToast } from "@getpaseo/plugin/client/ui";
+import { useState } from "react";
+import { Pressable, Text, TextInput, View } from "react-native";
 import type { ActionTemplate } from "../shared/action-templates";
 import type { RecoverySettings } from "../shared/contracts";
-import type { HookConfig, Target } from "../shared/hook-actions";
+import type { ActionList, HookConfig, HookRule, Target } from "../shared/hook-actions";
 import type { RecoveryRule, RuleSample } from "../shared/rules";
-import { DryRun, HookEditor, TargetEditor } from "./hook-settings";
-import { hookDraftIssues } from "./hook-draft";
+import { DryRun, TargetEditor } from "./hook-settings";
 import { RuleFooter } from "./rule-form";
+import { exportRulesConfigJson, parseImportedRulesConfig, type ImportMode } from "./rule-import-export";
 import { RuleEditorScroll } from "./rule-select";
-import { isHovered } from "./ui-primitives";
+import { AlertBanner, isHovered, primaryButtonFill, SegmentedControl } from "./ui-primitives";
 
 type Theme = PluginSurfaceProps["theme"];
-type EventSettings = Pick<RecoverySettings, "hookRules" | "actionLists" | "targets">;
 
 export function TargetsModal({ state, error, disabled, theme, compact, change, close, save }: {
   state: { targets: Target[] } | null; error: string; disabled: boolean; theme: Theme; compact: boolean; change(targets: Target[]): void; close(): void; save(): void;
@@ -40,25 +40,6 @@ export function DraftPreviewModal({ open, config, sample, theme, compact, change
   </Modal>;
 }
 
-export function EventRulesModal({ state, rules, templates, reservedRuleIds, maxHookTurnsPerHour, error, disabled, theme, compact, change, close, apply }: {
-  state: EventSettings | null; rules: RecoveryRule[]; templates: ActionTemplate[]; reservedRuleIds: readonly string[]; maxHookTurnsPerHour: number;
-  error: string; disabled: boolean; theme: Theme; compact: boolean; change(patch: Partial<HookConfig>): void; close(): void; apply(): void;
-}) {
-  const { tx, locale, builtin } = useI18n();
-  return <Modal title={tx("其他事件规则")} open={state !== null} onOpenChange={open => { if (!open) close(); }}>
-    <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
-      {state && <RuleEditorScroll theme={theme} compact={compact} testID={state.hookRules.length ? undefined : "compact-modal-viewport"}>
-        <HookEditor templates={templates} compact={compact} reservedRuleIds={reservedRuleIds} config={{ ...state, rules }} theme={theme} change={change} />
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-          {tx("成功后提示上限（当前")}{maxHookTurnsPerHour} {tx("次/小时）请在「插件设置 → 高级执行保护」中统一调整。")}</Text>
-        <RuleFooter theme={theme} label={tx("应用到草稿")} error={builtin(error || "")} disabled={disabled || state.hookRules.some((rule, index) => hookDraftIssues(rule, state.actionLists, {
-          rules, hookRules: state.hookRules, reservedRuleIds, currentHookIndex: index,
-        }).all.length > 0)} onCancel={close} onConfirm={apply} />
-      </RuleEditorScroll>}
-    </Modal.Content>
-  </Modal>;
-}
-
 export function DiscardRulesModal({ open, disabled, theme, onOpenChange, discard }: {
   open: boolean; disabled: boolean; theme: Theme; onOpenChange(open: boolean): void; discard(): void;
 }) {
@@ -73,4 +54,158 @@ export function DiscardRulesModal({ open, disabled, theme, onOpenChange, discard
       </View>
     </View></Modal.Content>
   </Modal>;
+}
+
+export function RuleImportExportModal({
+  open,
+  rules,
+  hookRules,
+  actionLists,
+  reservedRuleIds,
+  reservedActionListIds,
+  validation,
+  disabled,
+  theme,
+  compact,
+  onOpenChange,
+  onImport,
+}: {
+  open: boolean;
+  rules: RecoveryRule[];
+  hookRules: HookRule[];
+  actionLists: ActionList[];
+  reservedRuleIds: readonly string[];
+  reservedActionListIds: readonly string[];
+  validation?: {
+    baseSettings: RecoverySettings;
+    savedSettings: RecoverySettings;
+    templates: ActionTemplate[];
+    targets: Target[];
+  };
+  disabled: boolean;
+  theme: Theme;
+  compact: boolean;
+  onOpenChange(open: boolean): void;
+  onImport(next: { rules: RecoveryRule[]; hookRules: HookRule[]; actionLists: ActionList[] }): void;
+}) {
+  const { tx, builtin } = useI18n();
+  const toast = useToast();
+  const [importText, setImportText] = useState("");
+  const [mode, setMode] = useState<ImportMode>("merge");
+  const [error, setError] = useState("");
+  const exportedJson = exportRulesConfigJson({ rules, hookRules, actionLists });
+  const primaryFill = primaryButtonFill(theme);
+
+  const handleCopy = async () => {
+    try {
+      const clip = (globalThis as { navigator?: { clipboard?: { writeText?(value: string): Promise<void> } } }).navigator?.clipboard;
+      if (clip?.writeText) {
+        await clip.writeText(exportedJson);
+        toast.show(tx("已复制规则 JSON"), { variant: "success" });
+        return;
+      }
+    } catch { /* fallback */ }
+    toast.show(tx("当前环境不支持自动复制，请手动选择复制"), { variant: "info" });
+  };
+
+  const handleImport = () => {
+    const result = parseImportedRulesConfig(importText, {
+      currentRules: rules,
+      currentHookRules: hookRules,
+      currentActionLists: actionLists,
+      reservedRuleIds,
+      reservedActionListIds,
+      mode,
+      validation,
+    });
+    if (!result.ok) {
+      setError(result.error);
+      return;
+    }
+    setError("");
+    onImport({ rules: result.rules, hookRules: result.hookRules, actionLists: result.actionLists });
+    setImportText("");
+    onOpenChange(false);
+    toast.show(tx("已导入到草稿，请点击“保存规则”生效"), { variant: "success" });
+  };
+
+  return (
+    <Modal title={tx("导入 / 导出规则 JSON")} open={open} onOpenChange={next => { if (!next) setError(""); onOpenChange(next); }}>
+      <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
+        <RuleEditorScroll theme={theme} compact={compact}>
+          <View style={{ gap: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}>{tx("导出当前规则")}</Text>
+              <Pressable accessibilityRole="button" accessibilityLabel={tx("复制 JSON")} onPress={() => void handleCopy()}
+                style={s => ({
+                  minHeight: 32, justifyContent: "center", paddingHorizontal: 10, borderRadius: 7, borderWidth: 1, borderColor: theme.colors.border,
+                  backgroundColor: s.pressed ? theme.colors.surface2 : isHovered(s) ? theme.colors.surface1 : theme.colors.surface0,
+                })}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>{tx("复制 JSON")}</Text>
+              </Pressable>
+            </View>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+              {tx("仅导出失败规则、事件规则与共享动作链，不包含通知目标 URL 与本地凭据。")}
+            </Text>
+            <View style={{ maxHeight: 160, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
+              <Text selectable numberOfLines={8} style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 11.5, lineHeight: 17 }}>
+                {exportedJson}
+              </Text>
+            </View>
+          </View>
+
+          <View style={{ gap: 8, paddingTop: 4 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}>{tx("导入规则 JSON")}</Text>
+            <SegmentedControl<ImportMode>
+              label={tx("导入模式")}
+              value={mode}
+              options={[
+                { value: "merge", label: tx("合并到现有草稿") },
+                { value: "replace", label: tx("替换当前草稿") },
+              ]}
+              theme={theme}
+              onValueChange={setMode}
+            />
+            <TextInput
+              accessibilityLabel={tx("导入 JSON 内容")}
+              value={importText}
+              onChangeText={value => { setError(""); setImportText(value); }}
+              multiline
+              placeholder={tx("粘贴导出的规则 JSON…")}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={{
+                minHeight: 120,
+                padding: 10,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: error ? theme.colors.statusDanger : theme.colors.border,
+                backgroundColor: theme.colors.surface0,
+                color: theme.colors.foreground,
+                fontFamily: "monospace",
+                fontSize: 12,
+                textAlignVertical: "top",
+              }}
+            />
+            {!!error && <AlertBanner tone="danger" theme={theme}>{builtin(error)}</AlertBanner>}
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+              <Pressable accessibilityRole="button" disabled={disabled} onPress={() => onOpenChange(false)}
+                style={s => ({
+                  minHeight: 36, justifyContent: "center", paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border,
+                  backgroundColor: s.pressed ? theme.colors.surface2 : isHovered(s) ? theme.colors.surface1 : theme.colors.surface0,
+                })}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>{tx("取消")}</Text>
+              </Pressable>
+              <Pressable accessibilityRole="button" accessibilityLabel={tx("导入到草稿")} disabled={disabled || !importText.trim()} onPress={handleImport}
+                style={s => ({
+                  minHeight: 36, justifyContent: "center", paddingHorizontal: 14, borderRadius: 8, backgroundColor: primaryFill,
+                  opacity: disabled || !importText.trim() ? 0.45 : s.pressed ? 0.85 : isHovered(s) ? 0.92 : 1,
+                })}>
+                <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>{tx("导入到草稿")}</Text>
+              </Pressable>
+            </View>
+          </View>
+        </RuleEditorScroll>
+      </Modal.Content>
+    </Modal>
+  );
 }

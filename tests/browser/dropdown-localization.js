@@ -75,6 +75,7 @@ async page => {
     passed("信息图标悬停与聚焦显示旁侧说明，Escape 和移焦关闭");
     await button(create, "取消").click();
 
+    await page.getByRole("radio", { name: /^动作与目标 / }).click();
     await button(page, "新建动作").click();
     const action = page.getByRole("dialog", { name: "新建动作" });
     await button(action, /^动作类型:/).click();
@@ -91,10 +92,10 @@ async page => {
     await button(action, "取消").click();
     passed("扩展动作说明与目标说明齐全，目标原名保持不变");
 
+    await page.getByRole("radio", { name: /^规则 / }).click();
     if (await button(page, "编辑规则列表").count()) await button(page, "编辑规则列表").click();
-    await button(page, "其他事件规则（1）").click();
-    await button(page, /^localized-request · /).click();
-    const editor = page.getByRole("dialog", { name: "其他事件规则" });
+    await button(page, "编辑规则 localized-request").click();
+    const editor = page.getByRole("dialog", { name: "编辑事件规则" });
     await button(editor, "条件值: 工具权限").waitFor();
     await button(editor, /^条件值:/).first().click();
     const values = editor.getByTestId("rule-select-options");
@@ -115,7 +116,7 @@ async page => {
     await pick(editor, "执行动作", "Team · Note 原名");
     await button(editor, "执行动作说明").click();
     await editor.getByTestId("rule-select-help").getByText(/已保存动作.*添加时间线备注/).waitFor();
-    await button(editor, "应用到草稿").click();
+    await button(editor, "更新草稿").click();
     await button(page, "保存规则").click();
     await button(page, "编辑规则列表").waitFor();
     const saved = await page.evaluate(k => JSON.parse(localStorage.getItem(k)), key);
@@ -126,11 +127,13 @@ async page => {
     passed("保存仍为原始枚举数组和 boolean false，用户动作名称及引用保持不变");
 
     await button(page, "预览匹配").click();
+    const previewDialog = page.getByRole("dialog", { name: "草稿预览匹配" });
     await pick(page, "预览时机", "请求待处理时");
     await pick(page, "请求种类", "提问");
-    await page.getByText("localized-request · 条件未命中", { exact: true }).waitFor();
+    await previewDialog.getByText("localized-request", { exact: true }).waitFor();
+    await previewDialog.getByText("条件未命中", { exact: true }).waitFor();
     await pick(page, "请求提供选项.*", "无选项");
-    await page.getByText("localized-request · 首条命中", { exact: true }).waitFor();
+    await previewDialog.getByText("首条命中", { exact: true }).waitFor();
     passed("预览与条件标签一致，未提供和无选项（false）的匹配结果保持区别");
 
     // A real touch-enabled browser context exercises help without a hover fallback.
@@ -142,9 +145,8 @@ async page => {
     }, { key, libraryKey, saved });
     await phone.goto(preview);
     await button(phone, "编辑规则列表").tap();
-    await button(phone, "其他事件规则（1）").tap();
-    await button(phone, /^localized-request · /).tap();
-    const mobile = phone.getByRole("dialog", { name: "其他事件规则" });
+    await button(phone, "编辑规则 localized-request").tap();
+    const mobile = phone.getByRole("dialog", { name: "编辑事件规则" });
     await button(mobile, "条件值说明").tap();
     await mobile.getByTestId("rule-select-help").getByText(/request.hasOptions.*false/).waitFor();
     await mobile.getByTestId("rule-select-help").getByText(/request.hasOptions.*false/).scrollIntoViewIfNeeded();
@@ -160,7 +162,7 @@ async page => {
     await button(mobile, "使用此字段").tap();
     await button(mobile, /^条件值:/).last().tap();
     await button(mobile.getByTestId("rule-select-options"), "否").tap();
-    await button(mobile, "应用到草稿").tap();
+    await button(mobile, "更新草稿").tap();
     await button(phone, "保存规则").tap();
     await button(phone, "编辑规则列表").waitFor();
     const custom = await phone.evaluate(k => JSON.parse(localStorage.getItem(k)).hookRules[0].tests[0][2], key);

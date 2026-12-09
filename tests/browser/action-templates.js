@@ -1,6 +1,7 @@
 // Run against the H5 preview using playwright-cli run-code --filename.
 async page => {
   const button = (root, name) => root.getByRole("button", { name, exact: typeof name === "string" });
+  const openTab = name => page.getByRole("radio", { name }).click();
   const box = (root, name) => root.getByRole("textbox", { name, exact: true });
   const dialog = name => page.getByRole("dialog", { name, exact: true });
   const libraryKey = "paseo-action-templates-h5-preview-v1";
@@ -35,6 +36,7 @@ async page => {
   await button(page, "重置演示").click();
   try {
     await page.setViewportSize({ width: 1080, height: 900 });
+    await openTab(/^动作与目标 /);
     await button(page, "新建动作").click();
     const create = dialog("新建动作");
     await button(create, /^动作类型:/).click();
@@ -51,6 +53,7 @@ async page => {
     await box(create, "提示内容").fill("核查当前失败原因");
     await saveAction(create);
     await page.reload();
+    await openTab(/^动作与目标 /);
     const initial = (await read(libraryKey)).templates.find(t => t.name === name);
     if (!initial?.id) throw new Error("新动作缺少稳定标识");
     const row = table.getByRole("row").filter({ has: button(page, "编辑动作 " + name) });
@@ -61,6 +64,7 @@ async page => {
       const a = await headers.nth(i).boundingBox(), b = await cells.nth(i).boundingBox();
       if (!a || !b || Math.abs(a.x - b.x) > 1 || Math.abs(a.width - b.width) > 1) throw new Error("动作表头与正文未对齐");
     }
+    await openTab(/^规则 /);
     await button(page, "新增规则").click();
     const add = dialog("新增规则");
     await box(add, "规则标识").fill(id);
@@ -71,6 +75,7 @@ async page => {
     await saveRules();
     const binding = (await read(settingsKey)).rules.find(r => r.id === id)?.actions[0];
     if (!binding?.stepId || binding.shortcutId !== initial.id) throw new Error("规则未持久化动作引用");
+    await openTab(/^动作与目标 /);
     await button(row, "编辑动作 " + name).click();
     const edit = dialog("编辑动作");
     await pick(edit, "动作类型", "追加启动说明");
@@ -94,7 +99,8 @@ async page => {
     await reopen.getByText(/核查网络后重试/).first().waitFor();
     if (await box(reopen, "提示内容").count()) throw new Error("规则仍能覆盖固定动作的 Prompt");
     await button(reopen, "取消").click();
-    await button(page, "取消").click();
+    await button(page, "退出编辑").click();
+    await openTab(/^动作与目标 /);
     await button(page, "删除动作 " + renamed).click();
     const remove = dialog("删除动作");
     if (await button(remove, "确认删除").isEnabled()) await button(remove, "确认删除").click();
@@ -108,16 +114,18 @@ async page => {
     await info.getByText(/核查网络后重试/).first().waitFor();
     const actionsBox = await button(narrow, "编辑动作 " + renamed).boundingBox(), tableBox = await table.boundingBox();
     if (!actionsBox || !tableBox || actionsBox.x + actionsBox.width > tableBox.x + tableBox.width || tableBox.x + tableBox.width > 375) throw new Error("窄屏快捷动作表超出视口");
+    await openTab(/^规则 /);
     await button(page, "编辑规则列表").click();
     await button(page, "删除规则 " + id).click();
     await saveRules();
+    await openTab(/^动作与目标 /);
     await button(page, "删除动作 " + renamed).click();
     await button(remove, "确认删除").click();
     await remove.waitFor({ state: "hidden" });
     if ((await read(libraryKey)).templates.some(t => t.id === initial.id)) throw new Error("解除引用后仍无法删除动作");
 
     // Historical parameter presets may have omitted required fields. Repair one in the real editor.
-    await button(page, "管理通知目标和 MCP 服务").click();
+    await button(page, "通知与 MCP").click();
     const targetDialog = dialog("通知目标和 MCP 服务");
     await button(targetDialog, "登记目标").click();
     await box(targetDialog, "目标标识").fill("team");
@@ -129,11 +137,13 @@ async page => {
       localStorage.setItem(key, JSON.stringify({ templates: [{ name: "旧通知", action: { type: "notify", text: "请检查", target: "" } }] }));
     }, libraryKey);
     await page.reload();
+    await openTab(/^动作与目标 /);
     await table.getByText(/待补全/).first().waitFor();
     await button(table, "编辑动作 旧通知").click();
     await pick(edit, "通知目标", "team");
     await saveAction(edit);
     await page.reload();
+    await openTab(/^动作与目标 /);
     const repaired = (await read(libraryKey)).templates.find(t => t.name === "旧通知");
     if (repaired?.action.target !== "team" || await table.getByText(/待补全/).count()) throw new Error("旧动作未完成修复");
     return [

@@ -3,6 +3,7 @@ async page => {
   const results = [];
   const btn = name => page.getByRole("button", { name, exact: true });
 
+  await page.getByRole("radio", { name: /^动作与目标 / }).click();
   await btn("通知与 MCP").click();
   await btn("登记目标").click();
 

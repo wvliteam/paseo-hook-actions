@@ -20,6 +20,12 @@ import {
 import { hookDraftIssues } from "../client/hook-draft";
 import { rulePresets } from "../shared/rule-presets";
 import { validateRuleSettings } from "../client/shortcut-settings";
+import {
+  applyEditedHookRuleToDraft,
+  createHookRuleEditSession,
+  inspectHookRuleEditConflict,
+  resolveHookEditTargetIndex,
+} from "../client/rule-edit-session";
 import { MAX_RECOVERY_RULES } from "../shared/rules";
 
 function makeRule(overrides: Partial<HookRule> & { id: string }): HookRule {
@@ -394,4 +400,64 @@ test("ruleIdCollisionError and hookDraftIssues detect reserved, failure-rule, an
   });
   assert.equal(collidesReserved.idIssue, "该规则标识已被高版本保留规则占用，请换用其他标识。");
   assert.ok(collidesReserved.all.includes("该规则标识已被高版本保留规则占用，请换用其他标识。"));
+});
+
+test("event-rule edit session preserves read-only view open, detects external conflicts, and updates draft by originalId", () => {
+  const hookA = makeRule({ id: "hook-a", event: "started" });
+  const hookB = makeRule({ id: "hook-b", event: "completed" });
+  const baseValues = settingsSchema.parse({ rules: [], hookRules: [hookA, hookB] });
+
+  const viewSession = createHookRuleEditSession({
+    hookRules: baseValues.hookRules,
+    index: 0,
+    isEditing: false,
+    draftBase: null,
+    latestValues: baseValues,
+    latestRevision: "rev-1",
+  });
+  assert.ok(viewSession);
+  assert.equal(viewSession.openedFromView, true);
+  assert.equal(viewSession.originalId, "hook-a");
+  assert.equal(viewSession.openedBase.revision, "rev-1");
+
+  // Mutating session copy does not mutate draft source.
+  viewSession.rule.enabled = false;
+  assert.equal(baseValues.hookRules[0].enabled, true);
+
+  // Same revision -> no conflict.
+  assert.deepEqual(inspectHookRuleEditConflict(viewSession, baseValues, "rev-1"), {
+    hasConflict: false,
+    kind: "none",
+    remoteIndex: 0,
+  });
+
+  // External modification at same index.
+  assert.deepEqual(inspectHookRuleEditConflict(viewSession, baseValues, "rev-2"), {
+    hasConflict: true,
+    kind: "modified",
+    remoteIndex: 0,
+  });
+
+  // External reorder.
+  const reorderedValues = settingsSchema.parse({ rules: [], hookRules: [hookB, hookA] });
+  assert.deepEqual(inspectHookRuleEditConflict(viewSession, reorderedValues, "rev-3"), {
+    hasConflict: true,
+    kind: "reordered",
+    remoteIndex: 1,
+  });
+
+  // External deletion.
+  const deletedValues = settingsSchema.parse({ rules: [], hookRules: [hookB] });
+  assert.deepEqual(inspectHookRuleEditConflict(viewSession, deletedValues, "rev-4"), {
+    hasConflict: true,
+    kind: "deleted",
+    remoteIndex: -1,
+  });
+
+  // Applying edit targets by originalId even after draft reorder.
+  assert.equal(resolveHookEditTargetIndex([hookB, hookA], viewSession), 1);
+  const renamed: HookRule = { ...viewSession.rule, id: "hook-a-renamed" };
+  const applied = applyEditedHookRuleToDraft([hookB, hookA], viewSession, renamed);
+  assert.equal(applied.targetIndex, 1);
+  assert.deepEqual(applied.nextHookRules.map(rule => rule.id), ["hook-b", "hook-a-renamed"]);
 });

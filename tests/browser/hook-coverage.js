@@ -2,6 +2,7 @@
 async page => {
   const results = [];
   const btn = (scope, name) => scope.getByRole("button", { name, exact: typeof name === "string" });
+  const openTab = name => page.getByRole("radio", { name }).click();
   const box = (scope, name) => scope.getByRole("textbox", { name, exact: true });
   const pick = async (scope, label, option) => {
     await btn(scope, new RegExp("^" + label + ":")).click();
@@ -12,7 +13,8 @@ async page => {
   await page.evaluate(() => localStorage.setItem("paseo-action-templates-h5-preview-v1", JSON.stringify({ templates: [{ id: "coverage-note", name: "覆盖备注", action: { type: "note", text: "done" } }] })));
   await page.reload();
   await page.setViewportSize({ width: 1100, height: 950 });
-  await btn(page, "管理通知目标和 MCP 服务").click();
+  await openTab(/^动作与目标 /);
+  await btn(page, "通知与 MCP").click();
   const targets = page.getByRole("dialog", { name: "通知目标和 MCP 服务" });
   await btn(targets, "登记目标").click();
   await box(targets, "目标标识").fill("hook");
@@ -30,7 +32,8 @@ async page => {
   let saved = await page.evaluate(k => JSON.parse(localStorage.getItem(k)), key);
   if (saved.targets[0].method !== "PUT" || saved.targets[0].headers.Authorization.env !== "HOOK_TOKEN" || saved.targets[0].timeoutMs !== 1500 || saved.targets[0].body.content !== "{{text}}") throw new Error("webhook settings did not round-trip");
   results.push({ name: "Webhook 参数保存、重载与无效 JSON 拒绝", status: "passed" });
-  await btn(page, "管理通知目标和 MCP 服务").click();
+  await openTab(/^动作与目标 /);
+  await btn(page, "通知与 MCP").click();
   await btn(targets, "登记目标").click();
   const radios = targets.getByRole("radiogroup", { name: "目标种类" });
   await radios.nth(1).getByRole("radio", { name: "MCP", exact: true }).click();
@@ -46,7 +49,8 @@ async page => {
   saved = await page.evaluate(k => JSON.parse(localStorage.getItem(k)), key);
   if (saved.targets[1].url !== undefined || saved.targets[1].transport !== "stdio" || saved.targets[1].env.TOKEN.env !== "MCP_TOKEN" || saved.targets[1].alwaysLoad !== true) throw new Error("stdio configuration did not round-trip");
   for (const [option, expected] of [["关闭", false], ["使用宿主默认", undefined]]) {
-    await btn(page, "管理通知目标和 MCP 服务").click();
+    await openTab(/^动作与目标 /);
+    await btn(page, "通知与 MCP").click();
     await pick(targets, "始终加载", option);
     await btn(targets, "保存目标").click();
     await targets.waitFor({ state: "hidden" });
@@ -78,7 +82,8 @@ async page => {
   if (condition.field !== "metadata.custom.number.retryCount" || condition.value !== 2) throw new Error("typed custom field was not preserved");
   results.push({ name: "窄屏配置自定义数字元数据，保存后保持类型", status: "passed" });
   if ((await btn(page, "切换配色").innerText()).includes("深色模式")) await btn(page, "切换配色").click();
-  await btn(page, "管理通知目标和 MCP 服务").click();
+  await openTab(/^动作与目标 /);
+  await btn(page, "通知与 MCP").click();
   await page.screenshot({ path: "test-results/hook-targets-mobile-dark.png", fullPage: true });
   const overflowing = await targets.evaluate(el => el.scrollWidth > el.clientWidth + 2);
   if (overflowing) throw new Error("target editor overflows on mobile");

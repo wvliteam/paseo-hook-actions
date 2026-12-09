@@ -21,12 +21,11 @@ async page => {
     await page.reload();
     await page.setViewportSize({width:1050,height:900});
     await button("编辑规则列表").click();
-    await button("其他事件规则（1）").click();
-    await page.getByRole("button",{name:/^typed-event · /}).click();
+    await button("编辑规则 typed-event").click();
     await choose("条件值","无选项");
     await choose("执行动作", "记录工具名");
     if (await page.getByRole("textbox", { name:"备注文本", exact:true }).count()) throw new Error("规则中出现可编辑的备注参数");
-    await button("应用到草稿").click();
+    await button("更新草稿").click();
     await button("保存规则").click();
     await button("编辑规则列表").waitFor();
     const cfg = await page.evaluate(k=>JSON.parse(localStorage.getItem(k)),key);

@@ -28,10 +28,8 @@ async page => {
     await button("编辑规则列表").click();
   };
   const edit = async () => {
-    await button("其他事件规则（1）").click();
-    const dialog = page.getByRole("dialog", { name: "其他事件规则" });
-    await dialog.getByRole("button", { name: /^original ·/ }).click();
-    return dialog;
+    await button("编辑规则 original").click();
+    return page.getByRole("dialog", { name: "编辑事件规则" });
   };
   const results = [];
   const oldViewport = page.viewportSize();
@@ -41,24 +39,24 @@ async page => {
       await seed();
       let dialog = await edit();
       await choose(dialog, "触发时机", "轮次开始时");
-      assert(await button("应用到草稿", dialog).isDisabled(), "不兼容的条件和动作可以提交");
+      assert(await button("更新草稿", dialog).isDisabled(), "不兼容的条件和动作可以提交");
       assert(await valueOf(dialog, "条件值") === "only-this-request", "切换时丢弃了原条件值");
       await dialog.getByText(/原始理由/).waitFor();
       await dialog.getByText(/共享动作链 review-reply/).waitFor();
       await dialog.getByRole("alert").filter({ hasText: "request.id" }).first().waitFor();
       await dialog.getByRole("alert").filter({ hasText: "permission" }).first().waitFor();
       await choose(dialog, "触发时机", "请求待处理时");
-      assert(await button("应用到草稿", dialog).isEnabled(), "切回原 Hook 未恢复共享链与条件");
+      assert(await button("更新草稿", dialog).isEnabled(), "切回原 Hook 未恢复共享链与条件");
       await choose(dialog, "触发时机", "轮次开始时");
       await button("取消", dialog).click();
       dialog = await edit();
       await dialog.getByText(/原始理由/).waitFor();
       await choose(dialog, "触发时机", "轮次开始时");
       await button("删除条件", dialog).click();
-      assert(await button("应用到草稿", dialog).isDisabled(), "仅移除失效条件即可提交失效共享步骤");
+      assert(await button("更新草稿", dialog).isDisabled(), "仅移除失效条件即可提交失效共享步骤");
       const nextAction = width === 1280 ? "改为备注" : "内置 · 添加时间线备注";
       await choose(dialog, "执行动作", nextAction);
-      await button("应用到草稿", dialog).click();
+      await button("更新草稿", dialog).click();
       if (width === 1280) {
         await button("保存规则").click();
         await button("编辑规则列表").waitFor();

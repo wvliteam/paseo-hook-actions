@@ -29,11 +29,11 @@ async page => {
     check(detail.includes("Request 保存规则"), "missing English permission detail: " + detail.slice(0,3500));
     check(detail.includes("Final request result deny · 取消 (responder unknown)"),"permission result or user option ID changed: " + detail.slice(0,3500));
     await page.evaluate(()=>window.host.setLanguage("zh-CN"));
-    await button("✓ 全部").waitFor();
+    await page.getByRole("button", { name: "全部", exact: true, pressed: true }).waitFor();
     check(await button(/rule-224 ·/).count()===1,"language change lost loaded pages or all filter");
     await page.getByText("请求 保存规则", {exact:false}).waitFor();
     await page.evaluate(()=>window.host.setLanguage("en"));
-    await button("✓ All").waitFor();
+    await page.getByRole("button", { name: "All", exact: true, pressed: true }).waitFor();
     check(await page.locator('button[aria-pressed="true"]').count() === 2,
       "selected event and state filters must expose pressed state to assistive technology");
     results.push({name:"历史语言切换保留分页和all筛选，权限结果标签翻译而用户ID保留原文",status:"passed"});

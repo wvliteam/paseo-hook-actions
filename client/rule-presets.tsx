@@ -15,7 +15,7 @@ export function RulePresetPicker({ selectedId, theme, compact, disabled = false,
   onApply(preset: RulePreset): void;
 }) {
   const { tx, locale } = useI18n();
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(false);
   const closeMenu = useCloseRuleMenu();
   const colors = theme.colors;
   const activePreset = rulePresets.find(preset => preset.id === selectedId);
@@ -51,7 +51,7 @@ export function RulePresetPicker({ selectedId, theme, compact, disabled = false,
                 accessibilityState={{ selected, disabled }}
                 aria-selected={selected}
                 disabled={disabled}
-                onPress={() => { closeMenu(); onApply(preset); }}
+                onPress={() => { closeMenu(); onApply(preset); setExpanded(false); }}
                 style={state => {
                   const hovered = isHovered(state);
                   return {

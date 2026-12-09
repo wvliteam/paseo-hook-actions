@@ -50,14 +50,15 @@ async page => {
       await button(/raw-0 ·/).waitFor();
       for(const locale of ['en','zh-CN']) {
         await page.evaluate(locale=>window.host.setLanguage(locale),locale);
-        await button(locale==='en'?'✓ All':'✓ 全部').waitFor();
+        await page.getByRole('button',{name:locale==='en'?'All':'全部',exact:true,pressed:true}).waitFor();
         await observe(locale+': 历史reason和步骤state原文保持单行、多行及phase同名值',async()=>{
           for(let i=0;i<raw.length;i++) {
             const rowButton=button(new RegExp('raw-'+i+' ·'));
-            const label=await rowButton.textContent();
+            const label=await rowButton.getAttribute('aria-label');
             check(label.endsWith(' · '+raw[i]),'reason changed: '+JSON.stringify({raw:raw[i],label}));
             await rowButton.click();
-            check((await page.locator('body').textContent()).includes('1. note · 取消 · '+raw[i]),'step state changed: '+JSON.stringify(raw[i]));
+            const bodyText = await page.locator('body').textContent();
+            check(bodyText.includes('note') && bodyText.includes('· 取消') && bodyText.includes('· '+raw[i]),'step state changed: '+JSON.stringify(raw[i]));
             await rowButton.click();
           }
         });

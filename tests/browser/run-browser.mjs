@@ -16,6 +16,7 @@ const suites = [
   ["i18n-types", 3],
   ["i18n-transient", 7],
   ["i18n-boundaries", 5],
+  ["unified-rules-and-tabs", 5],
 ].map(([name, count]) => ({ name, count, file: `tests/browser/${name}.js` }));
 const requested = process.argv.slice(2);
 if (requested.length === 1 && requested[0] === "--list") {
