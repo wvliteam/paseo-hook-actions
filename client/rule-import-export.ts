@@ -34,15 +34,22 @@ export function importChanges(before: ExportableRulesBundle, after: ExportableRu
 }
 
 export function missingDependencies(bundle: ExportableRulesBundle, templates: ActionTemplate[], targets: Target[], existing: readonly ActionList[] = []) {
-  const chains = new Set([...existing, ...bundle.actionLists].map(list => list.id));
+  const incomingListIds = new Set(bundle.actionLists.map(list => list.id));
+  const existingLists = new Map(existing.map(list => [list.id, list]));
   const shortcuts = new Map(templates.map(item => [shortcutIdFor(item), item.action]));
   const missing = new Set<string>();
   for (const row of [...bundle.rules, ...bundle.hookRules, ...bundle.actionLists]) {
+    let actions = row.actions;
     if ("actionListId" in row && row.actionListId) {
-      if (!chains.has(row.actionListId)) missing.add("actionList/" + row.actionListId);
-      continue;
+      if (incomingListIds.has(row.actionListId)) continue;
+      const list = existingLists.get(row.actionListId);
+      if (!list) {
+        missing.add("actionList/" + row.actionListId);
+        continue;
+      }
+      actions = list.actions;
     }
-    for (const step of row.actions) {
+    for (const step of actions) {
       const action = step.shortcutId ? shortcuts.get(step.shortcutId) : step;
       if (!action) { missing.add("shortcut/" + step.shortcutId); continue; }
       if (action.type === "notify" || action.type === "mcp") {

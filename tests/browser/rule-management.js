@@ -2,6 +2,8 @@ async page => {
   const results = [];
   const key = "paseo-recovery-h5-preview-v1";
   const original = await page.evaluate(k => localStorage.getItem(k), key);
+  const libraryKey = "paseo-action-templates-h5-preview-v1";
+  const library = await page.evaluate(k => localStorage.getItem(k), libraryKey);
   const url = page.url();
   const viewport = page.viewportSize();
   const button = name => page.getByRole("button", { name, exact: true });
@@ -56,8 +58,19 @@ async page => {
     check(await rows.count() === 3, "确认前不得删除");
     await button("确认批量删除").click();
     check(await rows.count() === 1, "跨类别删除失败");
+    await page.getByRole("radio", { name: /^动作与目标 / }).click();
+    await button("共享动作链（2）").click();
+    check(await button("删除动作链").first().isDisabled(), "批量删除后仍可撤销的规则应保护共享链");
+    await button("完成动作链管理").click();
+    await page.getByRole("radio", { name: /^规则 / }).click();
     await button("撤销更改").click();
     check(await rows.count() === 3, "一次撤销应恢复两类规则");
+    await button("导入 / 导出").click();
+    const identical = await page.getByLabel("导出的 JSON").inputValue();
+    await page.getByRole("radio", { name: "替换当前草稿", exact: true }).click();
+    await input("导入 JSON 内容").fill(identical);
+    await button("导入到草稿").click();
+    check(await button("重做更改").count() && !await button("撤销导入").count(), "无变化的替换导入不应清空重做记录");
     await box("选择规则 f1").click();
     await button("批量启用").click();
     check(await button("重做更改").count(), "没有实际变化的操作不应清空重做记录");
@@ -134,6 +147,8 @@ async page => {
     await button("编辑规则列表").click();
     await button("全选当前结果").click();
     await button("批量停用").click();
+    await button("删除规则 f1").click();
+    await button("撤销删除").waitFor();
     await button("重置演示").evaluate(el => el.click());
     await button("切换到最新修订").waitFor();
     await button("撤销更改").click();
@@ -141,11 +156,53 @@ async page => {
     check(await button("保存规则").isDisabled(), "回退历史不能绕过外部修订保护");
     await button("切换到最新修订").click();
     check(!await button("撤销更改").count() && !await button("重做更改").count(), "不能回退到旧修订的历史");
-    check(await rows.count() === 4, "切换修订应保留当前草稿");
+    check(await rows.count() === 3 && !await button("撤销删除").count(), "切换修订应保留当前草稿并清除单条撤销");
     pass("跨修订撤销重做保持冲突保护");
+    await page.reload();
+    await page.getByRole("radio", { name: /^事件与权限 / }).click();
+    await button("新增规则").first().click();
+    await input("规则名称").fill("切换时机");
+    await input("规则备注").fill("保留我的备注");
+    await page.getByRole("button", { name: /^触发时机[:：]/ }).click();
+    await page.getByTestId("rule-select-options").getByRole("button", { name: "轮次失败后", exact: true }).click();
+    check(await input("规则名称").inputValue() === "切换时机" && await input("规则备注").inputValue() === "保留我的备注",
+      "切换到失败时机后不应丢失名称和备注");
+    await button("取消").click();
+    pass("切换触发时机保留名称与备注");
+    await page.evaluate(({ key, values, libraryKey }) => {
+      values.targets = [{ id: "dest", kind: "webhook", url: "https://example.invalid/notification" }];
+      values.actionLists[0].actions = [{ ...values.actionLists[0].actions[0], shortcutId: "shared-note" }];
+      localStorage.setItem(key, JSON.stringify(values));
+      localStorage.setItem(libraryKey, JSON.stringify({ templates: [
+        { id: "shared-note", name: "动态步骤", action: { type: "note", text: "note" } },
+      ] }));
+    }, { key, values, libraryKey });
+    await page.reload();
+    await button("编辑规则列表").click();
+    await button("全选当前结果").click();
+    await button("批量停用").click();
+    await button("调整规则顺序 h1").click();
+    await button("移至优先级 2").click();
+    await button("变更详情").click();
+    await page.getByText("修改并移动 · 事件规则 · h1", { exact: true }).waitFor({ timeout: 5000 });
+    check(await page.getByText(/修改并移动 · 事件规则/).count() === 2, "更改与移动需同时显示且每条只计一次");
+    pass("同一规则同时修改和移动");
+    await page.getByRole("radio", { name: /^动作与目标 / }).click();
+    await button("编辑动作 动态步骤").click({ timeout: 5000 });
+    await page.getByRole("button", { name: /^动作类型[:：]/ }).first().click();
+    await page.getByTestId("rule-select-options").getByRole("button", { name: "发送通知", exact: true }).click({ timeout: 5000 });
+    await button("保存动作").click();
+    await page.getByRole("dialog", { name: "编辑动作" }).waitFor({ state: "hidden", timeout: 5000 });
+    await page.getByRole("radio", { name: /^规则 / }).click();
+    await button("更多筛选").click();
+    await box("发送通知").click({ timeout: 5000 });
+    await box("选择规则 h1").waitFor({ timeout: 3000 });
+    check(await rows.count() === 1 && await box("发送通知").isChecked(), "筛选应使用共享链引用的最新动作类型");
+    pass("编辑中更新动作模板后筛选立即同步");
     return results;
   } finally {
     await page.evaluate(({ key, original }) => original === null ? localStorage.removeItem(key) : localStorage.setItem(key, original), { key, original });
+    await page.evaluate(({ libraryKey, library }) => library === null ? localStorage.removeItem(libraryKey) : localStorage.setItem(libraryKey, library), { libraryKey, library });
     if (viewport) await page.setViewportSize(viewport);
     await page.goto(url);
   }

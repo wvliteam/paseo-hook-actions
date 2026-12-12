@@ -49,7 +49,7 @@ import { ActionListsSection, TargetsSection } from "./targets-section";
 import { AlertBanner, isHovered, primaryButtonFill, SegmentedControl, SkeletonLines, useDelayedFlag, withAlpha } from "./ui-primitives";
 
 import { useRuleDraft, type EventSettings } from "./use-rule-draft";
-import { batchRules, draftChanges, emptyFacets, matchesFacets, ruleFacets, selectedBundle } from "./rule-management";
+import { batchRules, deletedEntries, draftChanges, emptyFacets, matchesFacets, ruleFacets, selectedBundle } from "./rule-management";
 import type { ExportableRulesBundle } from "./rule-import-export";
 type SettingsTab = "rules" | "actions" | "guards";
 
@@ -65,7 +65,8 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     referencedIds: settings.protectedActionListIds,
   };
   const library = catalogState<typeof templateLibrarySchema>(useSettings(actionTemplates), viewTemplates);
-  const templates = library.status === "ready" ? library.values.templates : [];
+  const templates = useMemo(() => library.status === "ready" ? library.values.templates : [],
+    [library.status, library.status === "ready" ? library.revision : null]);
   const toast = useToast();
   const [activeTab, setActiveTab] = useState<SettingsTab>("rules");
   const [timingCategory, setTimingCategory] = useState<RuleTimingCategory>("all");
@@ -146,8 +147,17 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const execution = useMemo(() => resolveShortcutSettings({ ...hookDraft, rules: rulesDraft }, templates),
     [hookDraft, rulesDraft, templates]);
-  const facetIndex = useMemo(() => new Map([...rulesDraft, ...hookDraft.hookRules].map(rule =>
-    [rule.id, ruleFacets(rule, hookDraft.actionLists)] as const)), [rulesDraft, hookDraft.hookRules, hookDraft.actionLists]);
+  const facetIndex = useMemo(() => {
+    // Saved action templates can change while the rule draft remains open.
+    const live = execution.values;
+    const resolved = new Map([...live.rules, ...live.hookRules].map(rule => [rule.id, rule] as const));
+    return new Map([...rulesDraft, ...hookDraft.hookRules].map(rule => {
+      const active = resolved.get(rule.id);
+      const facets = ruleFacets(active ?? rule, live.actionLists);
+      if (!active) facets.action = [];
+      return [rule.id, facets] as const;
+    }));
+  }, [execution, rulesDraft, hookDraft.hookRules]);
   const changes = useMemo(() => isEditing && draftBase ? draftChanges(draftBase.values, {
     rules: rulesDraft, hookRules: hookDraft.hookRules, actionLists: hookDraft.actionLists,
   }) : [], [isEditing, draftBase, rulesDraft, hookDraft]);
@@ -165,18 +175,19 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     startup: hookDraft.hookRules.filter(rule => hookTimingCategory(rule.event) === "startup").length,
   };
   const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
+  const matchesFilters = (rule: RecoveryRule | HookRule) =>
+    (statusFilter === "all" || rule.enabled === (statusFilter === "enabled")) &&
+    matchesFacets(facetIndex.get(rule.id)!, facets);
   const visibleRules = rulesDraft.map((rule, index) => ({ rule, index })).filter(({ rule }) => {
     if (timingCategory !== "all" && timingCategory !== "failed") return false;
-    const matchesStatus = statusFilter === "all" || (statusFilter === "enabled" ? rule.enabled : !rule.enabled);
-    if (!matchesStatus || !matchesFacets(facetIndex.get(rule.id)!, facets)) return false;
+    if (!matchesFilters(rule)) return false;
     if (!normalizedQuery) return true;
     return ruleSearchHaystack(rule, providerLabels, actionSteps(rule), locale).includes(normalizedQuery);
   });
   const visibleHookRules = hookDraft.hookRules.map((rule, index) => ({ rule, index })).filter(({ rule }) => {
     if (timingCategory === "failed") return false;
     if (timingCategory !== "all" && hookTimingCategory(rule.event) !== timingCategory) return false;
-    const matchesStatus = statusFilter === "all" || (statusFilter === "enabled" ? rule.enabled : !rule.enabled);
-    if (!matchesStatus || !matchesFacets(facetIndex.get(rule.id)!, facets)) return false;
+    if (!matchesFilters(rule)) return false;
     if (!normalizedQuery) return true;
     return hookRuleSearchHaystack(rule, providerLabels, hookActionSteps(rule), locale, hookDraft.actionLists).includes(normalizedQuery);
   });
@@ -318,6 +329,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   };
 
   const config: HookConfig = { ...hookDraft, rules: rulesDraft };
+  const chainReferences = { rules: [...rulesDraft, ...deletedRules.map(entry => entry.rule)], hookRules: [...hookDraft.hookRules, ...deletedHookRules.map(entry => entry.rule)] };
   const updateExtras = (patch: Partial<EventSettings>) => { applyDraft({ extras: { ...hookDraft, ...patch } }); setRulesError(""); };
   const timingPicker = <TimingPicker value={newHook?.event ?? "failed"} choices={["failed", ...hookEvents]} theme={theme} change={value => {
     if (!newRuleDraft || value === (newHook?.event ?? "failed")) return;
@@ -333,7 +345,12 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         const converted = recoveryFromEvent(newHook, config.actionLists);
         setNewRuleDraft(converted.rule); setBlockedItems([...blockedItems, ...converted.blocked]);
         failedDraft.current.edited = true;
-      } else setBlockedItems(failedDraft.current.blocked);
+      } else {
+        if (newHook && !failedDraft.current.edited) {
+          setNewRuleDraft({ ...newRuleDraft, displayName: newHook.displayName, description: newHook.description });
+        }
+        setBlockedItems(failedDraft.current.blocked);
+      }
       setNewHook(null);
     } else {
       const saved = newEventDrafts.current.get(value);
@@ -580,7 +597,12 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             }
             if (op !== "delete" && ![...rulesDraft, ...hookDraft.hookRules].some(rule =>
               ids.has(rule.id) && rule.enabled !== (op === "enable"))) return;
-            applyDraft({ rules: batchRules(rulesDraft, ids, op),
+            applyDraft({
+              ...(op === "delete" && {
+                deletedRules: [...deletedRules, ...deletedEntries(rulesDraft, ids)],
+                deletedHookRules: [...deletedHookRules, ...deletedEntries(hookDraft.hookRules, ids)],
+              }),
+              rules: batchRules(rulesDraft, ids, op),
               extras: { ...hookDraft, hookRules: batchRules(hookDraft.hookRules, ids, op) } });
             setRulesError("");
           }}
@@ -640,7 +662,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           />
           <ActionListsSection
             actionLists={hookDraft.actionLists}
-            config={{ rules: [...rulesDraft, ...deletedRules.map(entry => entry.rule)], hookRules: [...hookDraft.hookRules, ...deletedHookRules.map(entry => entry.rule)] }}
+            config={chainReferences}
             theme={theme}
             compact={compactRules}
             disabled={settings.saving || library.status !== "ready"}
@@ -666,7 +688,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       )}
       {isEditing && showChanges && hasUnsavedChanges && <View style={{ gap: 5, padding: 12, backgroundColor: theme.colors.surface1, borderRadius: 8 }}>
         {changes.map(({ id, kind, group }) => <Text key={group + ":" + id} selectable style={{ fontSize: 13, color: theme.colors.foreground }}>
-          {tx({ added: "新增", removed: "删除", changed: "修改", moved: "移动" }[kind])} · {tx({ rules: "失败恢复", hookRules: "事件规则", actionLists: "共享动作链" }[group])} · {id}
+          {tx({ added: "新增", removed: "删除", changed: "修改", moved: "移动", changedAndMoved: "修改并移动" }[kind])} · {tx({ rules: "失败恢复", hookRules: "事件规则", actionLists: "共享动作链" }[group])} · {id}
         </Text>)}
         {targetsChanged && <Text style={{ color: theme.colors.foreground }}>{tx("通知与 MCP")}</Text>}
       </View>}
@@ -700,9 +722,9 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
             {hasUnsavedChanges && <ActionButton theme={theme} label={tx(showChanges ? "收起变更" : "变更详情")} onPress={() => setShowChanges(!showChanges)} />}
             {draft.canUndo && <ActionButton theme={theme} label={tx(draft.lastImport ? "撤销导入" : "撤销更改")} disabled={settings.saving}
-              onPress={() => { draft.travel("past"); setRulesError(""); }} />}
+              onPress={() => { draft.undo(); setRulesError(""); }} />}
             {draft.canRedo && <ActionButton theme={theme} label={tx("重做更改")} disabled={settings.saving}
-              onPress={() => { draft.travel("future"); setRulesError(""); }} />}
+              onPress={() => { draft.redo(); setRulesError(""); }} />}
             <Pressable accessibilityRole="button" accessibilityLabel={tx("放弃")} disabled={settings.saving} onPress={requestCancelEditing}
               style={s => [buttonStyle(), { backgroundColor: s.pressed ? theme.colors.surface2 : isHovered(s) ? theme.colors.surface1 : theme.colors.surface0 }]}>
               <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>{tx("放弃")}</Text>
@@ -717,7 +739,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         </View>
       )}
 
-      {actionListsOpen && <ActionListsModal open config={{ ...config, rules: [...rulesDraft, ...deletedRules.map(entry => entry.rule)], hookRules: [...hookDraft.hookRules, ...deletedHookRules.map(entry => entry.rule)] }} templates={templates} protection={actionListProtection}
+      {actionListsOpen && <ActionListsModal open config={{ ...config, ...chainReferences }} templates={templates} protection={actionListProtection}
         theme={theme} compact={layout.compact} disabled={settings.saving || library.status !== "ready"}
         change={actionLists => updateExtras({ actionLists })} close={() => setActionListsOpen(false)} />}
 

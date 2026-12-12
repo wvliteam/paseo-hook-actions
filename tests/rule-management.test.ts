@@ -70,6 +70,38 @@ test("missing dependency report lists actionable identifiers without connection 
   assert.deepEqual(missingDependencies(bundle, [], [], [chain]), ["shortcut/template", "webhook/chat", "mcp/adapter"]);
 });
 
+test("merge reports missing dependencies inside an existing chain used by imported rules", () => {
+  const currentActionLists = [
+    { ...chain, actions: [
+      { type: "notify" as const, target: "chat", text: "Done", stepId: "notify" },
+      { type: "note" as const, shortcutId: "deleted", text: "Done", stepId: "deleted" },
+      { type: "notify" as const, shortcutId: "alert", target: "old-target", text: "Done", stepId: "alert" },
+    ] },
+    { ...chain, id: "startup", actions: [{ type: "mcp" as const, target: "adapter" }] },
+    { ...chain, id: "unrelated", actions: [{ type: "note" as const, shortcutId: "unrelated", text: "Done" }] },
+  ];
+  const raw = JSON.stringify({ hookRules: [
+    { ...hook, id: "imported" }, { ...hook, id: "also-imported" },
+    { ...hook, id: "create", event: "create", actionListId: "startup" },
+  ] });
+  const result = parseImportedRulesConfig(raw, { ...options, currentActionLists, validation: {
+    ...options.validation,
+    templates: [{ id: "alert", name: "Alert", action: { type: "notify", target: "live-target", text: "Done" } }],
+  } });
+  assert.ok(!result.ok);
+  assert.deepEqual(result.missing, ["webhook/chat", "shortcut/deleted", "webhook/live-target", "mcp/adapter"], result.error);
+});
+
+test("merge checks the incoming chain when auto-renaming it away from a same-ID existing chain", () => {
+  const currentActionLists = [{ ...chain, actions: [{ type: "note" as const, shortcutId: "existing-only", text: "Done" }] }];
+  const raw = exportRulesConfigJson({ rules: [], hookRules: [{ ...hook, id: "imported" }], actionLists: [
+    { ...chain, actions: [{ type: "notify", target: "incoming-only", text: "Done" }] },
+  ] });
+  const result = parseImportedRulesConfig(raw, { ...options, currentActionLists });
+  assert.ok(!result.ok);
+  assert.deepEqual(result.missing, ["webhook/incoming-only"], result.error);
+});
+
 test("rule labels survive import and search without invalidating live executions", () => {
   const named = { ...failure, displayName: "Nightly", description: "A scheduled task" };
   const result = parseImportedRulesConfig(exportRulesConfigJson({ rules: [named], hookRules: [], actionLists: [] }), { ...options, mode: "replace" });

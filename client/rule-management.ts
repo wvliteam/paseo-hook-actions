@@ -42,14 +42,19 @@ export function batchRules<T extends ManagedRule>(rules: T[], ids: ReadonlySet<s
     ? { ...rule, enabled: op === "enable" } : rule);
 }
 
+// Restore in ascending index order so each insertion sees all earlier removed rows.
+export function deletedEntries<T extends ManagedRule>(rules: T[], ids: ReadonlySet<string>) {
+  return rules.flatMap((rule, index) => ids.has(rule.id) ? [{ rule, index }] : []).reverse();
+}
+
 export function draftChanges(before: ExportableRulesBundle, after: ExportableRulesBundle) {
-  const changes: { id: string; group: keyof ExportableRulesBundle; kind: "added" | "removed" | "changed" | "moved" }[] = [];
+  const changes: { id: string; group: keyof ExportableRulesBundle; kind: "added" | "removed" | "changed" | "moved" | "changedAndMoved" }[] = [];
   for (const group of ["rules", "hookRules", "actionLists"] as const) {
     const previous = new Map(before[group].map((entry, index) => [entry.id, { entry, index }] as const));
     after[group].forEach((entry, index) => {
       const old = previous.get(entry.id);
       if (!old) changes.push({ group, id: entry.id, kind: "added" });
-      else if (JSON.stringify(old.entry) !== JSON.stringify(entry)) changes.push({ group, id: entry.id, kind: "changed" });
+      else if (JSON.stringify(old.entry) !== JSON.stringify(entry)) changes.push({ group, id: entry.id, kind: old.index !== index ? "changedAndMoved" : "changed" });
       else if (old.index !== index) changes.push({ group, id: entry.id, kind: "moved" });
       previous.delete(entry.id);
     });

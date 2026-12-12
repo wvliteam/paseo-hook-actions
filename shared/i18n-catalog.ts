@@ -22,6 +22,7 @@ export const uiCatalog: Readonly<Record<string, string>> = {
   "新增": "Added",
   "修改": "Changed",
   "移动": "Moved",
+  "修改并移动": "Changed and moved",
   "事件规则": "Event rules",
   "收起变更": "Hide changes",
   "变更详情": "Review changes",

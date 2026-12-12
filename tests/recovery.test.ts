@@ -397,6 +397,41 @@ test("changing a rule during compact stops the pending continuation", async t =>
   assert.equal((await store.read(session.id))?.phase, "paused");
   assert.equal(session.sent.length, 1);
 });
+for (const change of ["display fields", "continuation prompt"] as const) {
+  test(`legacy recovery without a rule hash checks a change to the ${change}`, async t => {
+    const { controller, session, store, settings } = await setup(t);
+    const write = store.write.bind(store);
+    store.write = record => {
+      delete record.ruleConfigHash;
+      return write(record);
+    };
+    const send = session.send.bind(session);
+    session.send = async (text, id) => {
+      await send(text, id);
+      if (text !== "/compact") return;
+      const rule = settings.rules[0];
+      if (change === "display fields") {
+        settings.rules[0] = { ...rule, displayName: "Renamed rule", description: "Updated description" };
+      } else {
+        settings.rules[0] = { ...rule, actions: rule.actions.map(action =>
+          action.type === "continue" ? { ...action, prompt: "Different prompt" } : action) };
+      }
+    };
+
+    controller.turn(session.event(), session); await controller.waitIdle();
+
+    const record = await store.read(session.id);
+    assert.equal(record?.ruleConfigHash, undefined);
+    if (change === "display fields") {
+      assert.deepEqual(session.sent.map(message => message.text), ["/compact", RESUME_PROMPT]);
+      assert.equal(record?.phase, "recovered");
+    } else {
+      assert.deepEqual(session.sent.map(message => message.text), ["/compact"]);
+      assert.equal(record?.phase, "paused");
+      assert.match(record.reason, /恢复规则发生变化/);
+    }
+  });
+}
 for (const phase of ["compact_dispatching", "resume_dispatching"] as const) {
   test(`new input during ${phase} settings check prevents dispatch`, async t => {
     let injected = false;

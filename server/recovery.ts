@@ -25,9 +25,12 @@ export function stable(value: unknown): string {
 export function sessionConfigHash(agent: PaseoAgent) {
   return hash(stable([agent.provider, agent.cwd, agent.model, agent.currentModeId, agent.thinkingOptionId, agent.options, agent.persistence]));
 }
-export function ruleVersion(rule: { actionListId?: string; displayName?: string; description?: string }, actionLists: ActionList[]) {
+function ruleBehavior(rule: { displayName?: string; description?: string }) {
   const { displayName, description, ...behavior } = rule;
-  return hash(stable([behavior, boundList(rule, actionLists)]));
+  return behavior;
+}
+export function ruleVersion(rule: { actionListId?: string; displayName?: string; description?: string }, actionLists: ActionList[]) {
+  return hash(stable([ruleBehavior(rule), boundList(rule, actionLists)]));
 }
 export function matchRecoveryRule(
   rules: RecoveryRule[], provider: string, error: RuleError | readonly RuleError[], workspaceId?: string | null, facts?: Facts,
@@ -279,7 +282,9 @@ export async function runRecovery(
     const settings = await readSettings();
     if (!settings.enabled) throw new Stop("paused", "自动恢复已关闭");
     const currentRule = settings.rules.find(value => value.id === rule.id);
-    if (!currentRule || !currentRule.enabled || (record.ruleConfigHash ? ruleVersion(currentRule, settings.actionLists) !== record.ruleConfigHash : stable(currentRule) !== stable(rule))) {
+    if (!currentRule?.enabled || (record.ruleConfigHash
+      ? ruleVersion(currentRule, settings.actionLists) !== record.ruleConfigHash
+      : stable(ruleBehavior(currentRule)) !== stable(ruleBehavior(rule)))) {
       throw new Stop("paused", "恢复规则发生变化，已停止后续自动动作");
     }
     if (signal.aborted) throw new Stop("paused", "自动恢复已取消");

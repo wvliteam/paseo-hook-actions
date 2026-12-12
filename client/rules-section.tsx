@@ -149,6 +149,12 @@ export function RulesSection({
       if (next.has(id)) next.delete(id); else next.add(id);
       select(next);
     }} />;
+  const ruleTitle = (rule: RecoveryRule | HookRule, index: number) =>
+    <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14, lineHeight: 20 }}>
+      {rule.displayName || rule.id || tx("规则 ") + (index + 1)}
+    </Text>;
+  const secondaryId = (rule: RecoveryRule | HookRule) => !!rule.displayName &&
+    <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{rule.id}</Text>;
   const totalRules = rulesDraft.length + hookRules.length;
   const atHookLimit = hookRules.length >= MAX_HOOK_RULES;
   const showFailureGroup = timingCategory === "all" || timingCategory === "failed";
@@ -331,10 +337,10 @@ export function RulesSection({
                           <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
                             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{index + 1}</Text>
                           </View>
-                          <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14, lineHeight: 20 }}>{rule.displayName || rule.id || tx("规则 ") + (index + 1)}</Text>
+                          {ruleTitle(rule, index)}
                         </View>
                         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingLeft: 29 }}>
-                          {!!rule.displayName && <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{rule.id}</Text>}
+                          {secondaryId(rule)}
                           {timingBadge(tx("轮次失败后"))}
                           <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{tx("会话引擎：")}{ruleProviderSummary(rule, providerLabels)}</Text>
                         </View>
@@ -382,10 +388,10 @@ export function RulesSection({
                         <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
                           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{index + 1}</Text>
                         </View>
-                        <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14 }}>{rule.displayName || rule.id || tx("规则 ") + (index + 1)}</Text>
+                        {ruleTitle(rule, index)}
                       </View>
                       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingLeft: 29 }}>
-                        {!!rule.displayName && <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{rule.id}</Text>}
+                        {secondaryId(rule)}
                         {timingBadge(tx("轮次失败后"))}
                         <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("会话引擎：")}{ruleProviderSummary(rule, providerLabels)}</Text>
                       </View>
@@ -436,10 +442,10 @@ export function RulesSection({
                           <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
                             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{index + 1}</Text>
                           </View>
-                          <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14, lineHeight: 20 }}>{rule.displayName || rule.id || tx("规则 ") + (index + 1)}</Text>
+                          {ruleTitle(rule, index)}
                         </View>
                         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingLeft: 29 }}>
-                          {!!rule.displayName && <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{rule.id}</Text>}
+                          {secondaryId(rule)}
                           {timingBadge(tx(eventNames[rule.event]))}
                           <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{tx("会话引擎：")}{hookProviderText(rule)}</Text>
                         </View>
@@ -491,10 +497,10 @@ export function RulesSection({
                         <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
                           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{index + 1}</Text>
                         </View>
-                        <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14 }}>{rule.displayName || rule.id || tx("规则 ") + (index + 1)}</Text>
+                        {ruleTitle(rule, index)}
                       </View>
                       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingLeft: 29 }}>
-                        {!!rule.displayName && <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{rule.id}</Text>}
+                        {secondaryId(rule)}
                         {timingBadge(tx(eventNames[rule.event]))}
                         <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("会话引擎：")}{hookProviderText(rule)}</Text>
                       </View>

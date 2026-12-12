@@ -23,10 +23,16 @@ export function useRuleDraft() {
     current: snapshot({ rules: [], hookRules: [], actionLists: [], targets: [] }), past: [], future: [],
   }));
   const resetDraft = (values: RecoverySettings) => setState({ current: snapshot(values), past: [], future: [] });
-  const clearHistory = () => setState(previous => ({ current: previous.current, past: [], future: [] }));
+  const clearHistory = () => setState(previous => ({
+    current: { ...previous.current, deletedRules: [], deletedHookRules: [] }, past: [], future: [],
+  }));
   const applyDraft = (patch: Partial<Snapshot>, imported = false, newBase?: RecoverySettings) => {
     setState(previous => {
       const current = newBase ? snapshot(newBase) : previous.current;
+      // A no-op save or replacement must not discard redo or pending single-item restores.
+      const unchanged = <T,>(next: T | undefined, before: T) =>
+        next === undefined || next === before || JSON.stringify(next) === JSON.stringify(before);
+      if (!newBase && unchanged(patch.rules, current.rules) && unchanged(patch.extras, current.extras)) return previous;
       const past = newBase ? [] : previous.past.slice(1 - limit);
       return { current: { ...current, ...patch }, past: [...past, { snapshot: current, imported }], future: [] };
     });
@@ -41,6 +47,6 @@ export function useRuleDraft() {
   const dismiss = (key: "deletedRules" | "deletedHookRules") => setState(previous => ({
     ...previous, current: { ...previous.current, [key]: previous.current[key].slice(0, -1) },
   }));
-  return { ...state.current, resetDraft, clearHistory, applyDraft, travel, dismiss,
+  return { ...state.current, resetDraft, clearHistory, applyDraft, undo: () => travel("past"), redo: () => travel("future"), dismiss,
     canUndo: !!state.past.length, canRedo: !!state.future.length, lastImport: state.past.at(-1)?.imported };
 }
