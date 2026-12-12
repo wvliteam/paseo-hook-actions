@@ -1,15 +1,19 @@
+import { copyToClipboard } from "./rule-files";
 import { useI18n } from "./i18n";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { ActionButton } from "./hook-settings";
-import { classifyExecutionRecord, matchesExecutionFilter, permissionHistory, submissionLabels, type ExecutionStateFilter } from "./status-classification";
-import { accentTextColor, isHovered, SkeletonLines, StatusPill, useDelayedFlag, withAlpha } from "./ui-primitives";
+import { classifyExecutionRecord, permissionHistory, submissionLabels } from "./status-classification";
+import { HistoryControls } from "./history-controls";
+import { failureCategory, failureLabels } from "./history-diagnostics";
+import type { HistoryFilter } from "../shared/history-filter";
+import { isHovered, SkeletonLines, StatusPill, useDelayedFlag, withAlpha } from "./ui-primitives";
 import { eventNames } from "../shared/event-catalog";
 import type { Execution } from "../shared/hook-actions";
 import type { UiLocale } from "../shared/i18n";
 import { useAgent, useRpc, type PluginAgentPanelProps, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon, SettingsCard, SettingsSection, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { cancelRpc, historyPageRpc, inspectRpc, phaseLabels, releaseRpc, retryRpc, STATUS_KEY, statusSchema, type HistoryPage, type HookExecutionStatus, type Phase, type RecoveryStatus } from "../shared/contracts";
 
 const ACTIVE_PHASES = new Set<Phase>([
@@ -34,17 +38,6 @@ function formatUpdatedAt(timestamp: number): string {
   if (Number.isNaN(date.getTime())) return "";
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-}
-
-async function copyToClipboard(text: string): Promise<boolean> {
-  try {
-    const clip = (globalThis as { navigator?: { clipboard?: { writeText?(value: string): Promise<void> } } }).navigator?.clipboard;
-    if (clip?.writeText) {
-      await clip.writeText(text);
-      return true;
-    }
-  } catch { /* fallback below */ }
-  return false;
 }
 
 function HookExecutionStatusView({ data, theme }: { data: HookExecutionStatus; theme: PluginAgentPanelProps["theme"] }) {
@@ -128,52 +121,6 @@ function CompactActionBtn({
       }}
     >
       <Text style={{ color: isWarning ? colors.statusWarning : colors.foreground, fontSize: 12.5, fontWeight: isWarning ? "600" : "500" }}>
-        {label}
-      </Text>
-    </Pressable>
-  );
-}
-
-function FilterChip({
-  label,
-  selected,
-  theme,
-  onPress,
-}: {
-  label: string;
-  selected: boolean;
-  theme: PluginAgentPanelProps["theme"];
-  onPress(): void;
-}) {
-  const colors = theme.colors;
-  const activeText = accentTextColor(theme);
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ selected }}
-      {...(Platform.OS === "web" ? { "aria-pressed": selected } : {})}
-      onPress={onPress}
-      style={state => {
-        const hovered = isHovered(state);
-        return {
-          minHeight: 30,
-          justifyContent: "center",
-          paddingHorizontal: 10,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: selected ? withAlpha(colors.accent, 0.45) : colors.border,
-          backgroundColor: state.pressed
-            ? colors.surface2
-            : selected
-              ? withAlpha(colors.accent, 0.12)
-              : hovered
-                ? colors.surface1
-                : colors.surface0,
-        };
-      }}
-    >
-      <Text style={{ color: selected ? activeText : colors.foregroundMuted, fontSize: 12, fontWeight: selected ? "600" : "500" }}>
         {label}
       </Text>
     </Pressable>
@@ -363,6 +310,7 @@ function formatExecutionRawDetails(row: Execution, tx: (s: string, params?: Reco
       (i + 1) + ". " + step.type,
       step.stepId,
       step.completion,
+      step.durationMs !== undefined && tx("耗时 {{p0}} 毫秒", { p0: step.durationMs }),
       step.submission && tx(submissionLabels[step.submission]),
       step.state,
       step.observation?.turnId && tx("轮次 ") + step.observation.turnId,
@@ -378,44 +326,32 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
   const toast = useToast();
   const load = useRpc(historyPageRpc);
   const queryClient = useQueryClient();
-  const queryKey = ["paseo-hook-actions", "hooks-history", agentId] as const;
+  const [filter, setFilter] = useState<HistoryFilter>({});
+  const filtered = Object.values(filter).some(value => value !== undefined);
+  const queryKey = ["paseo-hook-actions", "hooks-history", agentId, filter] as const;
   const [expanded, setExpanded] = useState<string | null>(null);
-  const [filter, setFilter] = useState<string>("all");
-  const [stateFilter, setStateFilter] = useState<ExecutionStateFilter>("all");
+  const request = { agentId, limit: 20, filter: filtered ? filter : undefined };
   const historyQuery = useInfiniteQuery({
     queryKey,
-    queryFn: ({ pageParam }) => load({ agentId, limit: 20, cursor: pageParam }),
+    queryFn: ({ pageParam }) => load({ ...request, cursor: pageParam }),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last: HistoryPage) => last.nextCursor ?? undefined,
     retry: false,
     refetchOnWindowFocus: false,
   });
   const rebuild = useMutation({
-    onMutate: () => queryClient.cancelQueries({ queryKey }),
-    mutationFn: () => load({ agentId, limit: 20, rebuild: true }),
-    onSuccess: page => queryClient.setQueryData<InfiniteData<HistoryPage, string | undefined>>(queryKey, { pages: [page], pageParams: [undefined] }),
+    onMutate: ({ key }) => queryClient.cancelQueries({ queryKey: key, exact: true }),
+    mutationFn: ({ input }: { key: typeof queryKey; input: typeof request }) => load({ ...input, rebuild: true }),
+    onSuccess: (page, { key }) => queryClient.setQueryData<InfiniteData<HistoryPage, string | undefined>>(key, { pages: [page], pageParams: [undefined] }),
   });
   const rows = historyQuery.data?.pages.flatMap(page => page.records) ?? [];
+  const partial = !!historyQuery.data?.pages.some(page => page.partial);
   const error = rebuild.isError ? tx("无法重新读取原始记录") : historyQuery.isError ? tx("无法读取执行历史")
-    : historyQuery.data?.pages.some(page => page.partial) ? tx("部分记录暂时无法读取，已暂停分页。请刷新记录后重试。") : "";
+    : partial ? tx("部分记录暂时无法读取，已暂停分页。请刷新记录后重试。") : "";
   const loading = historyQuery.isPending;
   const refreshing = (historyQuery.isFetching && !historyQuery.isPending) || rebuild.isPending;
-  const activeFilter = filter === "all" || rows.some(row => row.event === filter) ? filter : "all";
-  useEffect(() => {
-    if (filter !== "all" && rows.length && !rows.some(row => row.event === filter)) setFilter("all");
-  }, [filter, rows]);
   const showSkeleton = useDelayedFlag(loading && !rows.length && !error, 300, 500, !!error);
   const holdingSkeleton = showSkeleton && !error;
-  const visible = rows.filter(r => (activeFilter === "all" || r.event === activeFilter) && matchesExecutionFilter(r, stateFilter));
-  const stateFilters: Array<{ value: ExecutionStateFilter; label: string }> = [
-    { value: "all", label: tx("全部状态") },
-    { value: "confirmed", label: tx("已完成") },
-    { value: "settled", label: tx("已解除/已结束") },
-    { value: "failed", label: tx("失败") },
-    { value: "uncertain", label: tx("待核对/进行中") },
-    { value: "skipped", label: tx("已跳过/取消") },
-  ];
-
   const colors = theme.colors;
 
   return (
@@ -427,58 +363,40 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
             label={refreshing ? tx("刷新中…") : tx("刷新记录")}
             disabled={loading || refreshing}
             theme={theme}
-            onPress={() => void historyQuery.refetch()}
+            onPress={() => { rebuild.reset(); void historyQuery.refetch(); }}
           />
           <CompactActionBtn
             label={rebuild.isPending ? tx("重新读取中…") : tx("重新读取原始记录")}
             disabled={loading || refreshing}
             theme={theme}
-            onPress={() => rebuild.mutate()}
+            onPress={() => rebuild.mutate({ input: request, key: queryKey })}
           />
         </View>
       }
     >
       <SettingsCard>
         <View style={{ padding: 12, gap: 10 }} aria-busy={loading || refreshing || holdingSkeleton || undefined}>
-          <View style={{ gap: 6 }}>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              {["all", ...new Set(rows.map(r => r.event))].map(f => (
-                <FilterChip
-                  key={f}
-                  selected={activeFilter === f}
-                  label={(f === "all" ? tx("全部") : tx(eventNames[f as Execution["event"]])) ?? f}
-                  theme={theme}
-                  onPress={() => setFilter(f)}
-                />
-              ))}
-            </View>
-            {rows.length > 0 && (
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                {stateFilters.map(item => (
-                  <FilterChip
-                    key={item.value}
-                    selected={stateFilter === item.value}
-                    label={item.label}
-                    theme={theme}
-                    onPress={() => setStateFilter(item.value)}
-                  />
-                ))}
-              </View>
-            )}
-          </View>
+          <HistoryControls rows={rows} theme={theme} filter={filter} partial={!!error}
+            hasMore={historyQuery.hasNextPage} loading={loading || refreshing} change={next => {
+              setExpanded(null);
+              rebuild.reset();
+              setFilter(next);
+            }} />
 
           {!!error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12 }}>{error}</Text>}
           {holdingSkeleton && <SkeletonLines theme={theme} rows={2} />}
           {!holdingSkeleton && loading && !rows.length && !error && <View style={{ minHeight: 38 }} />}
 
           <View style={{ gap: 8 }}>
-            {visible.map(row => {
+            {rows.map(row => {
               const tone = executionBadgeTone(row, colors);
               const isOpen = expanded === row.id;
+              const failure = failureCategory(row);
               const rawDetails = isOpen ? formatExecutionRawDetails(row, tx, locale) : "";
               const metaItems = [
                 { k: tx("触发时机"), v: tx(eventNames[row.event]) ?? row.event },
                 { k: tx("来源"), v: row.source },
+                ...(failure ? [{ k: tx("失败分类"), v: tx(failureLabels[failure]) }] : []),
                 ...(row.contract?.provider ? [{ k: tx("会话引擎"), v: row.contract.provider }] : []),
                 ...(row.contract?.workspaceId ? [{ k: tx("工作区"), v: row.contract.workspaceId }] : []),
                 ...((row.prompt?.observedTurnId || row.cursor?.observedTurnId) ? [{ k: tx("已观察轮次"), v: row.prompt?.observedTurnId ?? row.cursor?.observedTurnId ?? "" }] : []),
@@ -544,6 +462,9 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
                             <View key={`${step.stepId ?? step.type}-${i}`} style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingHorizontal: 9, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
                               <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{i + 1}</Text>
                               <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>{step.type}</Text>
+                              {step.durationMs !== undefined && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontVariant: ["tabular-nums"] }}>
+                                {tx("耗时 {{p0}} 毫秒", { p0: step.durationMs })}
+                              </Text>}
                               {!!step.stepId && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>· {step.stepId}</Text>}
                               {!!step.state && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>· {step.state}</Text>}
                               {!!step.submission && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>· {tx(submissionLabels[step.submission])}</Text>}
@@ -571,9 +492,9 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
             })}
           </View>
 
-          {!loading && !error && !visible.length && (
+          {!loading && !error && !rows.length && (
             <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>
-              {rows.length ? tx("没有符合当前筛选条件的执行记录") : tx("暂无执行记录")}
+              {filtered ? tx("没有符合当前筛选条件的执行记录") : tx("暂无执行记录")}
             </Text>
           )}
           {historyQuery.hasNextPage && (

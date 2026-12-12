@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { ActionTemplate } from "../shared/action-templates";
+import { permissionBinding } from "../shared/event-catalog";
+import { actionChainIssue, hookMatches, renderActions, type HookConfig, type HookRule, type Target } from "../shared/hook-actions";
+import { explainRuleSample } from "../shared/rule-explanation";
+import { evaluateRecoveryRule, type RecoveryRule, type RuleSample } from "../shared/rules";
+
+const sample: RuleSample = { provider: "codex", workspaceId: "sample-workspace", error: { message: "Timeout UPSTREAM_CODE." } };
+const hook = (id: string, patch: Partial<HookRule> = {}): HookRule => ({
+  id, enabled: true, event: "completed", providers: ["*"], actions: [{ type: "note", text: id }], ...patch,
+});
+const failure = (id: string, patch: Partial<RecoveryRule> = {}): RecoveryRule => ({
+  id, enabled: true, providers: ["*"], trigger: { errorCodes: ["UPSTREAM_CODE"], messageContains: ["timeout"] },
+  actions: [{ type: "note", text: id }], ...patch,
+});
+const config = (patch: Partial<HookConfig> = {}): HookConfig => ({ rules: [], hookRules: [], actionLists: [], ...patch });
+
+test("failure previews follow runtime order and preserve legacy error-code and scoped matching", () => {
+  const conditionRule = failure("grouped", { providers: ["other"], conditions: [[
+    { field: "error.code", op: "in", value: ["UPSTREAM_CODE", "RETRY_CODE"] },
+  ]] });
+  const rules = [
+    failure("disabled", { enabled: false }),
+    failure("workspace-skip", { workspaceIds: ["different"] }),
+    conditionRule,
+    failure("legacy"),
+    failure("legacy-code-miss", { trigger: { errorCodes: ["MISSING_CODE"], messageContains: ["timeout"] } }),
+    failure("legacy-text-miss", { trigger: { errorCodes: ["UPSTREAM_CODE"], messageContains: ["unexpected"] } }),
+  ];
+  const result = explainRuleSample(config({ rules }), [], "failed", sample);
+  const runtime = rules.find(rule => evaluateRecoveryRule(rule, sample.provider, [sample.error], sample.workspaceId, result.facts).matches);
+  assert.equal(runtime?.id, "grouped");
+  assert.equal(result.matchCount, 2);
+  assert.deepEqual(result.firing, [{ id: "grouped", actions: conditionRule.actions }]);
+  assert.deepEqual(result.rows.map(row => row.status), ["skipped", "skipped", "first", "shadowed", "skipped", "skipped"]);
+  assert.deepEqual(result.rows[3], {
+    id: "legacy", displayName: undefined, status: "shadowed", winnerId: "grouped", reason: "Provider 和旧版错误条件通过",
+  });
+  assert.deepEqual(result.rows.slice(4).map(row => row.status === "skipped" && row.legacyMismatch), ["code", "message"]);
+});
+
+test("a failed group identifies its first unmet condition using the failure matcher", () => {
+  const rule = failure("grouped", { conditions: [[
+    { field: "error.code", op: "equal", value: "UPSTREAM_CODE" },
+    { field: "agent.title", op: "exists", value: null },
+    { field: "provider", op: "equal", value: "unmatched" },
+  ], [
+    { field: "error.message", op: "contains", value: "connection" },
+    { field: "agent.title", op: "exists", value: null },
+  ]] });
+  const row = explainRuleSample(config({ rules: [rule] }), [], "failed", sample).rows[0];
+  assert.equal(row.status, "skipped");
+  if (row.status !== "skipped") return;
+  assert.deepEqual(row.conditionFailures?.map(({ group, position, predicate, reason }) => [group, position, predicate.field, reason]), [
+    [1, 2, "agent.title", "missing"], [2, 1, "error.message", "comparison"],
+  ]);
+});
+
+test("legacy error-code inequality explains evidence inferred from the error text", () => {
+  const rule = failure("excludes", { conditions: [[{ field: "error.code", op: "not_equal", value: "UPSTREAM_CODE" }]] });
+  const document = config({ rules: [rule] });
+  const withToken = explainRuleSample(document, [], "failed", sample);
+  assert.equal(withToken.facts["error.code"], undefined);
+  const row = withToken.rows[0];
+  assert.equal(row.status, "skipped");
+  assert.equal(row.status === "skipped" && row.conditionFailures?.[0].reason, "error-code-evidence");
+
+  const withoutToken = explainRuleSample(document, [], "failed", { ...sample, error: { message: "Timeout NOT_UPSTREAM_CODE." } });
+  const missing = withoutToken.rows[0];
+  assert.equal(missing.status === "skipped" && missing.conditionFailures?.[0].reason, "missing");
+});
+
+test("normal event previews select one matching rule and explain failed comparisons or unavailable fields by OR group", () => {
+  const rowA = hook("no-group", { tests: [[
+    { field: "workspace.id", op: "equal", value: sample.workspaceId! },
+    { field: "metadata.custom.number.complexity", op: "gte", value: 3 },
+  ], [
+    { field: "request.command", op: "exists", value: null },
+  ]] });
+  const hookRules = [hook("unrelated", { event: "canceled" }), rowA, hook("chosen"), hook("also-matches")];
+  const extra = { "metadata.custom.number.complexity": "invalid" };
+  const result = explainRuleSample(config({ hookRules }), [], "completed", sample, extra);
+  assert.equal(result.independent, false);
+  assert.equal(result.matchCount, 2);
+  assert.equal(result.firing[0].id, hookRules.find(rule =>
+    hookMatches(rule, "completed", sample.provider, sample.workspaceId, result.facts))?.id);
+  assert.deepEqual(result.rows.map(row => row.status), ["skipped", "skipped", "first", "shadowed"]);
+  const unmet = result.rows[1];
+  assert.equal(unmet.status, "skipped");
+  if (unmet.status !== "skipped") return;
+  assert.deepEqual(unmet.conditionFailures?.map(({ group, position, reason }) => [group, position, reason]), [
+    [1, 2, "invalid"], [2, 1, "unavailable"],
+  ]);
+});
+
+for (const event of ["slowRequest", "slowTurn"] as const) {
+  test(`${event} previews evaluate each escalation independently`, () => {
+    const hookRules = [3, 7, 20].map(minutes => hook(`due-${minutes}`, {
+      event,
+      tests: [[{ field: "wait.minutes", op: "gte", value: minutes }]],
+    }));
+    const result = explainRuleSample(config({ hookRules }), [], event, sample, { "wait.minutes": 7 });
+    assert.equal(result.independent, true);
+    assert.equal(result.matchCount, 2);
+    assert.deepEqual(result.rows.map(row => row.status), ["due", "due", "skipped"]);
+    assert.deepEqual(result.firing.map(rule => rule.id), ["due-3", "due-7"]);
+  });
+
+  test(`${event} skips background sessions even if the rule conditions match`, () => {
+    const rule = hook("background", { event, tests: [[
+      { field: "wait.minutes", op: "gte", value: 5 },
+      { field: "agent.background", op: "equal", value: true },
+    ]] });
+    const result = explainRuleSample(config({ hookRules: [rule] }), [], event, sample, {
+      "wait.minutes": 5, "agent.background": true,
+    });
+    assert.equal(hookMatches(rule, event, sample.provider, sample.workspaceId, result.facts), true);
+    assert.equal(result.matchCount, 0);
+    assert.deepEqual(result.firing, []);
+    assert.equal(result.rows[0].status === "skipped" && result.rows[0].reason, "后台会话跳过超时提醒");
+  });
+}
+
+test("broken action references stay visible and cannot shadow an eligible rule", () => {
+  const document = config({
+    actionLists: [{ id: "unlinked", name: "Unlinked", revision: 1, actions: [{ type: "note", text: "snapshot", shortcutId: "deleted" }] }],
+    hookRules: [
+      hook("missing-list", { actionListId: "removed-chain", actions: [] }),
+      hook("missing-action", { actionListId: "unlinked", actions: [] }),
+      hook("missing-target", { actions: [{ type: "notify", target: "gone", text: "hello" }] }),
+      hook("eligible"),
+    ],
+  });
+  const result = explainRuleSample(document, [], "completed", sample);
+  assert.deepEqual(result.rows.filter(row => row.status === "invalid").map(row => row.issue), [
+    { kind: "shared-list", id: "removed-chain" },
+    { kind: "named-action", actionListId: "unlinked", shortcutId: "deleted", reason: "动作已删除或不可用" },
+    { kind: "target", id: "gone" },
+  ]);
+  assert.equal(result.matchCount, 1);
+  assert.deepEqual(result.firing.map(rule => rule.id), ["eligible"]);
+});
+
+test("preview and chain validation require both the registered target ID and its kind", () => {
+  const rule = hook("notify", { actions: [{ type: "notify", target: "service", text: "Ready" }] });
+  const mcp: Target = { id: "service", kind: "mcp", url: "https://example.test" };
+  assert.equal(actionChainIssue("completed", rule.actions, undefined, [mcp]), "请选择已登记的目标");
+  const mismatched = explainRuleSample(config({ hookRules: [rule], targets: [mcp] }), [], "completed", sample).rows[0];
+  assert.deepEqual(mismatched.status === "invalid" && mismatched.issue, { kind: "target", id: "service" });
+
+  const webhook: Target = { ...mcp, kind: "webhook" };
+  assert.equal(actionChainIssue("completed", rule.actions, undefined, [webhook]), undefined);
+  assert.equal(explainRuleSample(config({ hookRules: [rule], targets: [webhook] }), [], "completed", sample).rows[0].status, "first");
+});
+
+test("bound actions and their parameter fields come from the latest named action definition", () => {
+  const fieldId = "metadata.custom.string.owner";
+  const action = { type: "note" as const, text: "old message", shortcutId: "owner-note" };
+  const document = config({ rules: [failure("named", { actionListId: "chain", actions: [] })],
+    actionLists: [{ id: "chain", name: "Chain", revision: 1, actions: [action] }] });
+  const template: ActionTemplate = {
+    id: "owner-note", name: "Owner",
+    action: { type: "note", text: "new message", params: { text: { kind: "field", fieldId } } },
+  };
+  const result = explainRuleSample(document, [template], "failed", sample, { [fieldId]: "from sample" });
+  assert.equal(result.rows[0].status, "first");
+  assert.ok(result.customFields.includes(fieldId));
+  const rendered = renderActions(result.firing[0].actions, result.facts, "failed");
+  assert.equal(rendered[0].type === "note" && rendered[0].text, "from sample");
+  assert.equal(document.actionLists[0].actions[0], action);
+  assert.equal(action.text, "old message");
+});
+
+test("permission matching sees the resolved action and respects request guard failures", () => {
+  const document = config({ hookRules: [
+    hook("guarded", { event: "permission", actions: [{ type: "note", text: "old", shortcutId: "respond" }] }),
+    hook("note", { event: "permission" }),
+  ] });
+  const templates = [{ id: "respond", name: "Respond", action: { type: "permission" as const, decision: "deny" as const } }];
+  const skipped = explainRuleSample(document, templates, "permission", sample, { "request.kind": "other" });
+  assert.deepEqual(skipped.rows[0], {
+    id: "guarded", displayName: undefined, status: "skipped", reason: permissionBinding.description,
+  });
+  const tool = explainRuleSample(document, templates, "permission", sample, { "request.kind": "tool" });
+  assert.deepEqual(tool.rows.map(row => row.status), ["first", "shadowed"]);
+  assert.equal(tool.firing[0].actions[0].type, "permission");
+});

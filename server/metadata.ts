@@ -2,11 +2,11 @@ import type { JsonValue } from "./sdk-types";
 import type { HookAction } from "../shared/hook-actions";
 import { metadataJsonValue, metadataKeySchema } from "../shared/metadata";
 import { bounded } from "./recovery";
-import { DeliveryUncertain, type Session } from "./types";
+import { ActionFailed, DeliveryUncertain, type Session } from "./types";
 
 export async function writeMetadata(session: Session, action: Extract<HookAction, { type: "metadata.set" }>,
   signal: AbortSignal, workspaceId: string | null | undefined): Promise<string> {
-  if (!session.setMetadata) throw new Error("当前宿主不支持写入会话元数据");
+  if (!session.setMetadata) throw new ActionFailed("当前宿主不支持写入会话元数据");
   const patch: Record<string, JsonValue> = {};
   for (const [key, spec] of Object.entries(action.patch)) {
     metadataKeySchema.parse(key);
@@ -22,7 +22,7 @@ export async function writeMetadata(session: Session, action: Extract<HookAction
     await bounded(session.setMetadata(patch), new AbortController().signal);
   } catch (error) {
     if (error instanceof Error && /update the host to use metadata|setAgentMetadata rejected/i.test(error.message)) {
-      throw new Error(error.message.startsWith("Update") ? "当前宿主不支持写入会话元数据" : "宿主已拒绝元数据更新");
+      throw new ActionFailed(error.message.startsWith("Update") ? "当前宿主不支持写入会话元数据" : "宿主已拒绝元数据更新");
     }
     throw new DeliveryUncertain("元数据提交结果待确认");
   }

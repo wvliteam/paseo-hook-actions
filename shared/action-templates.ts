@@ -8,6 +8,19 @@ import { shortcutIdFor, shortcutIdSchema } from "./shortcut-id";
 export { shortcutIdFor, newShortcutId } from "./shortcut-id";
 import { actionChainIssue, hookActionSchema, hookActionSchemaFor, supportsAction, type HookAction, type HookConfig, type Target } from "./hook-actions";
 
+type ExecutableConfig = Pick<HookConfig, "rules" | "hookRules" | "actionLists"> & { enabled: boolean };
+
+export function executableRules(config: ExecutableConfig) {
+  return config.enabled ? [...config.rules, ...config.hookRules].filter(rule => rule.enabled) : [];
+}
+
+/** Only dependencies consumed by enabled rules can make automatic execution unsafe. */
+export function hasShortcutReference(config: ExecutableConfig): boolean {
+  const lists = new Map(config.actionLists.map(list => [list.id, list]));
+  return executableRules(config).some(rule =>
+    (lists.get(rule.actionListId ?? "")?.actions ?? rule.actions).some(action => Boolean(action.shortcutId)));
+}
+
 export const templateTimings: ("failed" | HookEvent)[] = ["failed", ...hookEvents];
 
 const templateSchema = z.object({

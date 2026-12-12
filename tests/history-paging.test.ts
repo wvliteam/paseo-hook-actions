@@ -8,6 +8,7 @@ import test from "node:test";
 import type { PluginHookAgent } from "@getpaseo/plugin/server";
 import { historyPageRpc, settingsSchema } from "../shared/contracts";
 import type { Execution } from "../shared/hook-actions";
+import type { HistoryFilter } from "../shared/history-filter";
 import { DedupLedgerError, HookRunner } from "../server/hook-runner";
 import { HistoryLedger } from "../server/history-ledger";
 import { HistoryReader } from "../server/history-reader";
@@ -37,11 +38,12 @@ test("paging retries transient reads, flags persistent gaps and resumes from the
   });
   try {
     for (let i = 1; i <= 4; i++) await writeAtomic(join(i % 2 ? history : runs, i + ".json"), record(String(i), i));
-    const first = await create().page(agent, { limit: 2 });
+    const filter = { ruleId: "completed", state: "uncertain" } satisfies HistoryFilter;
+    const first = await create().page(agent, { limit: 2, filter });
     assert.deepEqual(first.records.map(r => r.id), ["4", "3"]);
     assert.equal(attempts, 2);
     assert.ok(first.nextCursor);
-    const options = { limit: 2, cursor: first.nextCursor };
+    const options = { limit: 2, cursor: first.nextCursor, filter };
     fault = "2.json";
     failures = Infinity;
     attempts = 0;
@@ -51,7 +53,7 @@ test("paging retries transient reads, flags persistent gaps and resumes from the
     assert.equal(historyPageRpc.output.parse(partial).partial, true);
     assert.equal(partial.nextCursor, null);
     assert.deepEqual(partial.records.map(r => r.id), ["1"]);
-    const cold = await reader.page(agent, { limit: 1, rebuild: true });
+    const cold = await reader.page(agent, { limit: 1, rebuild: true, filter });
     assert.equal(cold.partial, true);
     assert.equal(cold.nextCursor, null);
     failures = 0;
@@ -242,6 +244,107 @@ test("history keyset pages reach every protected record beyond 200 without shift
     assert.equal(historyPageRpc.input.safeParse({ agentId: id, cursor: first.nextCursor, limit: 200 }).success, true);
     assert.equal(historyPageRpc.input.safeParse({ agentId: id, limit: 201 }).success, false);
   } finally { await runner.stop(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("history filters before pagination across both journals and preserve the same-time key order", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-history-filter-"));
+  const id = "filtered-agent";
+  const roots = [join(directory, "hooks", hash(id), "runs"), join(directory, "history", hash(id))];
+  const reader = new HistoryReader(new Store(directory), new AbortController().signal, new Set());
+  const upper = 1700000000000;
+  const lower = upper - 2;
+  const filter = { ruleId: "rule", event: "completed", state: "settled", from: lower, to: upper } satisfies HistoryFilter;
+  const accepted = {
+    ruleId: "rule", state: "confirmed",
+    steps: [{ stepId: "notify", type: "notify", completion: "accepted", submission: "accepted", state: "已接收" }],
+  } satisfies Partial<Execution>;
+  const write = (source: number, name: string, at: number, details: Partial<Execution>) =>
+    writeAtomic(join(roots[source], name + ".json"), { ...record(name, at), ...details });
+  try {
+    // The initial unfiltered page consists entirely of recent records outside the requested window.
+    for (let i = 1; i <= 45; i++) await write(i % 2, `recent-${i}`, upper + i, { ruleId: "rule", state: "settled", updatedAt: upper });
+    await write(0, "z-first", upper, { ...accepted, updatedAt: upper + 500 });
+    await write(1, "a-second", upper, accepted);
+    await write(1, "third", lower, { ruleId: "rule", state: "settled" });
+    await write(0, "outside-time", lower - 1, { ruleId: "rule", state: "settled", updatedAt: lower });
+    await write(0, "different-rule", upper, { ruleId: "rule-extra", state: "settled" });
+    await write(0, "different-event", upper, { ruleId: "rule", state: "settled", event: "failed" });
+    await write(1, "different-state", upper, { ruleId: "rule", state: "confirmed" });
+    await write(0, "pending", lower, { ruleId: "rule", state: "pending" });
+    await write(0, "canceled", lower, { ruleId: "rule", state: "canceled" });
+    const unfiltered = await reader.page(id, { limit: 2 });
+    assert.deepEqual(unfiltered.records.map(row => row.id), ["recent-45", "recent-44"]);
+    assert.ok(unfiltered.nextCursor);
+
+    const [first, uncertain, skipped] = await Promise.all([
+      reader.page(id, { limit: 1, filter }),
+      reader.page(id, { filter: { state: "uncertain", to: upper } }),
+      reader.page(id, { filter: { state: "skipped" } }),
+    ]);
+    assert.deepEqual(first.records.map(row => row.id), ["z-first"]);
+    assert.deepEqual(uncertain.records.map(row => row.id), ["pending"]);
+    assert.deepEqual(skipped.records.map(row => row.id), ["canceled"]);
+    assert.ok(first.nextCursor);
+    const last = await reader.page(id, { limit: 2, cursor: first.nextCursor, filter });
+    assert.deepEqual(last.records.map(row => row.id), ["a-second", "third"]);
+    assert.equal(last.nextCursor, null);
+    await assert.rejects(reader.page(id, { cursor: first.nextCursor, filter: { ...filter, state: "confirmed" } }), /游标无效/);
+    assert.deepEqual(await reader.page(id, { limit: 2, filter: { state: "all" } }), unfiltered);
+    const legacyCursor = await reader.page(id, { limit: 1, cursor: unfiltered.nextCursor, filter: {} });
+    assert.deepEqual(legacyCursor.records.map(row => row.id), ["recent-43"]);
+    assert.deepEqual((await reader.page(id, { filter: { from: upper, to: lower } })).records, []);
+
+    assert.deepEqual(historyPageRpc.input.parse({ agentId: id, filter }).filter, filter);
+    assert.equal(historyPageRpc.input.safeParse({ agentId: id, filter: { state: "pending" } }).success, false);
+    assert.equal(historyPageRpc.input.safeParse({ agentId: id, filter: { from: Infinity } }).success, false);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("cold history filtering skips verified non-matches and backfills facets from legacy indexes", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-history-filter-index-"));
+  const store = new Store(directory);
+  const id = "indexed-agent";
+  const runs = join(directory, "hooks", hash(id), "runs");
+  const lifetime = new AbortController().signal;
+  const readLog: string[] = [];
+  const create = () => new HistoryReader(store, lifetime, new Set(), async path => {
+    readLog.push(path);
+    return JSON.parse(await readFile(path, "utf8"));
+  });
+  const matchingPath = join(runs, "old-match.json");
+  const changedPath = join(runs, "row-25.json");
+  const filter = { ruleId: "rule", event: "failed", state: "failed" } satisfies HistoryFilter;
+  try {
+    for (let i = 1; i <= 35; i++) {
+      await writeAtomic(join(runs, `row-${i}.json`), { ...record(String(i), i), ruleId: "rule", event: "failed" });
+    }
+    await writeAtomic(matchingPath, { ...record("old-match", 0), ...filter });
+    const original = create();
+    assert.deepEqual((await original.page(id, { limit: 1 })).records.map(row => row.id), ["35"]);
+    assert.equal(readLog.length, 36);
+
+    readLog.length = 0;
+    const cold = await create().page(id, { limit: 1, filter });
+    assert.deepEqual(cold.records.map(row => row.id), ["old-match"]);
+    assert.equal(cold.nextCursor, null);
+    assert.deepEqual(readLog, [matchingPath]);
+
+    const indexPath = original.historyIndexPath(runs);
+    const legacy = JSON.parse(await readFile(indexPath, "utf8"));
+    for (const entry of Object.values(legacy.entries) as { facets?: unknown }[]) delete entry.facets;
+    legacy.checksum = hash(JSON.stringify(legacy.entries));
+    await writeAtomic(indexPath, legacy);
+    readLog.length = 0;
+    const legacyRead = await create().page(id, { limit: 1, filter });
+    assert.deepEqual(legacyRead, cold);
+    assert.equal(readLog.length, 36, "older metadata must fall back to reading rows");
+    readLog.length = 0;
+    await writeAtomic(changedPath, { ...record("changed", 25), ...filter });
+    const changed = await create().page(id, { limit: 1, filter });
+    assert.deepEqual(changed.records.map(row => row.id), ["changed"]);
+    assert.ok(changed.nextCursor);
+    assert.deepEqual(readLog.sort(), [changedPath, matchingPath].sort());
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
 test("history index checksum rebuilds accidental semantic damage and explicit rebuild ignores even a recomputed checksum", async () => {

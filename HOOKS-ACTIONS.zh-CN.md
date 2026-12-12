@@ -14,7 +14,7 @@
 | 共享动作链 | 创建、编辑、删除有序步骤；失败规则与事件规则可绑定同一链 | 应用动作链到草稿后保存规则；修改增加修订号 |
 | 管理通知目标和 MCP 服务 | 登记目标标识、种类及连接参数；Webhook 可发送草稿测试通知 | 保存后供动作引用；测试会直接发送当前草稿，不保存目标 |
 | 其他事件规则 | 编辑、复制、搜索与筛选其余 16 个 Hook 时机的事件规则；只读展示成功后提示次数上限 | 应用到草稿后保存 |
-| 预览匹配 | 模拟事件字段，快速选择工作区，展开更多字段，预览匹配及参数解析 | 仅预览，不发送动作 |
+| 预览匹配 | 按样例解释匹配、前序遮挡和独立到期，检查失效引用并预览动作参数 | 仅预览，不发送动作 |
 
 规则步骤可选已保存的快捷动作、适用的系统预设或自定义内联动作。系统预设包括压缩上下文、继续任务、事件备注、启动说明、会话信息工具和拒绝权限请求。内联步骤可用「编辑参数」就地修改；已保存动作可通过「转为内联编辑」复制当前参数，独立修改而不影响动作库及其他引用。菜单按 Hook、参数引用字段、目标有效性和步骤位置筛选动作。
 
@@ -369,7 +369,7 @@ headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。�
 | 连接校验、迁移与测试结果隔离 | shared/targets.ts、shared/contracts.ts、client/target-connection-editor.tsx、client/webhook-test-guard.ts |
 | 启动、普通 Hook、通知预算 | server/hook-runner.ts |
 | 历史分页、缓存、维护与防重账本 | server/history-reader.ts、server/history-maintenance.ts、server/history-ledger.ts |
-| 历史分类与筛选 | client/status-classification.ts、client/status.tsx |
+| 历史分类与筛选 | shared/execution-classification.ts、shared/history-filter.ts、client/history-controls.tsx、client/status.tsx |
 | 超时、权限、工具失败、上下文越线 | server/event-runtime.ts |
 | 投递及连接解析 | server/feedback.ts、server/targets.ts |
 | 链约束及模型执行 | shared/action-bindings.ts、server/success-chain.ts、server/recovery.ts |

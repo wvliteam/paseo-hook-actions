@@ -745,7 +745,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
       <TargetsModal state={targetEdit} error={builtin(targetError || "")} disabled={settings.saving} theme={theme} compact={layout.compact}
         change={targets => { setTargetError(""); setTargetEdit(current => current && { ...current, targets }); }} close={() => setTargetEdit(null)} save={() => void saveTargets()} />
-      <DraftPreviewModal open={dryOpen} config={execution.values} sample={sample} change={setSample} onOpenChange={setDryOpen} theme={theme} compact={layout.compact} />
+      <DraftPreviewModal open={dryOpen} libraryReady={library.status === "ready"} config={config} templates={templates} sample={sample} change={setSample} onOpenChange={setDryOpen} theme={theme} compact={layout.compact} />
       {importExportOpen && draftBase && <RuleImportExportModal
         open
         rules={rulesDraft}

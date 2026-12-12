@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { createBuiltinTools } from "./builtin-tools";
-import { stepIdentity, type RecoveryRule } from "../shared/rules";
+import { isCompactAction, stepIdentity, type RecoveryRule } from "../shared/rules";
 import { isRequestLaneEvent, type HookEvent, type Facts } from "../shared/event-catalog";
 import type { HookAction } from "../shared/hook-actions";
 import { executionSchema, eventFields, boundList, hookActions, hookMatches, renderActions, type Execution, type PermissionResult } from "../shared/hook-actions";
@@ -21,12 +21,13 @@ import { hookExecutionStatusForRecord, publishHookExecutionSafely } from "./pase
 import type { Page, Session, TurnEvent } from "./types";
 
 import { isCompletePage, PromptTracker, messageIds, readJson } from "./prompt-tracker";
-import { DeliveryUncertain } from "./types";
+import { ActionFailed, DeliveryUncertain } from "./types";
 import { mcpConnection } from "./targets";
+import { startStepTimer } from "./step-duration";
 
 type HookRuleIdentity = { id: string; actionListId?: string };
 type Perform = (action: HookAction, id: string, config: RecoverySettings, signal: AbortSignal,
-      beforePermission: (attempt: PermissionResult) => Promise<void>) => Promise<string | { state: Execution["state"]; reason: string }>;
+      beforePermission: (attempt: PermissionResult) => Promise<void>, startSubmissionTimer: () => () => void) => Promise<string | { state: Execution["state"]; reason: string }>;
 
 type Receipt = { user: true; turn?: string; issuedAt?: number } | { execution: string } | { recovery: true };
 const modelLane = (agent: string) => JSON.stringify(["success", agent]);
@@ -129,7 +130,7 @@ export class HookRunner {
     this.historyMaintenance.startMaintenance(intervalMs, initialDelayMs, onMaintenance);
   }
   history(agent: string, limit = 20) { return this.historyReader.history(agent, limit); }
-  historyPage(agent: string, options: { limit?: number; cursor?: string; rebuild?: boolean } = {}) {
+  historyPage(agent: string, options?: Parameters<HistoryReader["page"]>[1]) {
     return this.historyReader.page(agent, options);
   }
   private async origin(agent: string, turn: string | null, page: Page) {
@@ -154,6 +155,7 @@ export class HookRunner {
   async turn(event: TurnEvent, session: Session, append: (id: string, text: string) => Promise<void>): Promise<boolean> {
     const agent = event.agent.id;
     if (this.abort.signal.aborted || event.agent.background) return false;
+    const terminal = event.turnId ? { turnId: event.turnId, kind: event.outcome.kind, observedAt: Date.now() } : undefined;
     return this.runForAgent(agent, signal => this.serial(modelLane(agent), async () => {
       const config = await this.settings().catch(() => undefined);
       const select = (s: RecoverySettings) => s.hookRules.find(r => hookMatches(r, "completed", event.agent.provider, event.agent.workspaceId, { ...eventFields(event.agent), "turn.id": event.turnId, "outcome.kind": event.outcome.kind }, s.actionLists));
@@ -165,7 +167,6 @@ export class HookRunner {
       if (!model.pending && !model.attempts.length && !rule && event.outcome.kind === "completed") return false;
       const page = await this.read(session.page()).catch(() => undefined);
       const origin = page && await this.origin(agent, event.turnId, page);
-      const terminal = event.turnId ? { turnId: event.turnId, kind: event.outcome.kind } : undefined;
       const pending = await this.prompts.reconcile(session, model, page, terminal,
         origin && "user" in origin.receipt ? { seq: origin.input.seqEnd, issuedAt: origin.receipt.issuedAt } : undefined);
       if (pending?.prompt?.observedTurnId && pending.prompt.observedTurnId === event.turnId) return true;
@@ -289,6 +290,7 @@ export class HookRunner {
     record.deliveryId = record.steps[0]?.deliveryId;
     const save = async () => { record.updatedAt = Date.now(); await writeAtomic(path, record); this.publishExecutionStatus(session, record); };
     let activeStep: Execution["steps"][number] | undefined;
+    let finishStep: ReturnType<typeof startStepTimer> | undefined;
     try {
       const invalidChain = chainIssue(record.event, actions);
       if (invalidChain) throw new Error(invalidChain);
@@ -311,17 +313,20 @@ export class HookRunner {
           throw new Error("已停止尚未提交的自动动作");
         }
         activeStep = step;
+        finishStep = action.type === "permission" || isCompactAction(action) ? undefined : startStepTimer(step);
         const result = await perform(action, step.deliveryId!, current, signal, async attempt => {
           if (!record.permission) throw new Error("缺少权限请求");
           record.permission.attempted = attempt;
           record.permission.submission = "unknown";
           await save();
-        });
+        }, () => startStepTimer(step));
+        finishStep?.();
         if (record.permission?.attempted && typeof result !== "string") {
           record.permission.submission = result.state === "pending" ? "accepted" : "not_sent";
         }
         record.reason = step.state = typeof result === "string" ? result : result.reason;
         record.state = typeof result === "string" ? "confirmed" : result.state;
+        if (record.state === "failed") step.failed = true;
         if (record.state === "confirmed" || record.permission?.submission === "accepted") step.submission = "accepted";
         if (record.state !== "confirmed") break;
         activeStep = undefined;
@@ -330,11 +335,13 @@ export class HookRunner {
         }
       }
     } catch (error) {
+      finishStep?.();
       record.state = error instanceof DeliveryUncertain ? "pending" : signal.aborted ? "canceled" : "failed";
       record.reason = error instanceof Error ? error.message : "动作执行失败";
       if (activeStep) {
         activeStep.state = record.reason;
         if (error instanceof DeliveryUncertain) activeStep.submission = "unknown";
+        if (record.state === "failed" && error instanceof ActionFailed) activeStep.failed = true;
       }
     }
     await save();
@@ -413,12 +420,14 @@ export class HookRunner {
     const path = this.path(request.agentId, id);
     const save = async () => { record.updatedAt = Date.now(); await writeAtomic(path, record); this.publishExecutionStatus(session, record); };
     let result = request;
+    let finishStep: ReturnType<typeof startStepTimer> | undefined;
     try {
       await save();
       const rendered = renderActions(actions, facts, event);
       const invalidChain = chainIssue(event, rendered);
       if (invalidChain) throw new Error(invalidChain);
       for (const [i, action] of rendered.entries()) {
+        finishStep = startStepTimer(record.steps[i]);
         switch (action.type) {
           case "instruction": result = { ...result, appendSystemPrompt: [...new Set([...(result.appendSystemPrompt ?? []), action.text])] }; break;
           case "env": result = { ...result, env: { ...result.env, [action.key]: action.value } }; break;
@@ -435,12 +444,14 @@ export class HookRunner {
           }
           default: throw new Error("启动事件的动作无效");
         }
+        finishStep();
         record.steps[i].state = "已加入请求";
         if (i + 1 < rendered.length) record.reason = "等待下一步";
         await save();
       }
       record.state = "confirmed"; record.reason = "已加入本次启动请求";
     } catch (e) {
+      finishStep?.();
       record.state = "skipped"; record.reason = (e as Error).message;
       for (const step of record.steps) step.state = "未应用";
       result = request;

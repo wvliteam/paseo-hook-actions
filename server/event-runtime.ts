@@ -450,7 +450,7 @@ export class EventRuntime {
   private dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, facts: Facts, signal?: AbortSignal, ruleId?: string, initialRequestVersion?: string) {
     if (signal?.aborted) return Promise.resolve();
     let noteOrdinal = 0;
-    return this.runner.dispatch(event, agent, identity, facts, async (action, delivery, config, signal, beforePermission) => {
+    return this.runner.dispatch(event, agent, identity, facts, async (action, delivery, config, signal, beforePermission, startSubmissionTimer) => {
       const sdk = this.api!.agents.ref(agent.id);
       if (isSessionUpdate(action)) return performSessionUpdate(action, {
         session: sessionFor(this.api!, agent.id), delivery, config, signal, event, agentId: agent.id,
@@ -504,7 +504,10 @@ export class EventRuntime {
           if (signal.aborted || invalidated || !settings || permissionRuleVersion(settings, latest.target, { ...requestFacts(latest.request), "agent.parentAgentId": agent.parentAgentId }) !== ruleVersion) {
             return skipped("请求或规则已变更");
           }
-          await bounded(sdk.respondToPermission({ requestId: identity, response }), signal).catch(() => { throw new DeliveryUncertain("权限应答结果待确认"); });
+          const finish = startSubmissionTimer();
+          try {
+            await bounded(sdk.respondToPermission({ requestId: identity, response }), signal).catch(() => { throw new DeliveryUncertain("权限应答结果待确认"); });
+          } finally { finish(); }
           return { state: "pending", reason: "权限应答已提交" };
         } finally {
           this.permissionGuards.delete(lane);
@@ -520,7 +523,7 @@ export class EventRuntime {
           const next = await this.settings();
           const current = next.hookRules.find(r => hookMatches(r, event, now.provider, now.workspaceId, { ...eventFields(now), "context.percent": 100 * used / max }, next.actionLists));
           return !!winner && !!current && next.enabled && ruleVersion(winner, config.actionLists) === ruleVersion(current, next.actionLists);
-        });
+        }, startSubmissionTimer);
         return "上下文已压缩";
       }
       throw new Error("此事件不支持该动作");

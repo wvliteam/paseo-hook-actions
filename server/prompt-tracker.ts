@@ -7,9 +7,10 @@ import { assertIdle, bounded, latestInput } from "./recovery";
 import { hash, writeAtomic } from "./store";
 import type { Entry, Page, Session, TurnEvent } from "./types";
 import { hookExecutionStatusForRecord, publishHookExecutionSafely } from "./paseo-session";
+import { recordPromptDuration } from "./step-duration";
 
 export type Model = { agentId?: string; pending: string | null; attempts: { at: number; rule: string; execution?: string; stepId?: string }[] };
-type Outcome = { turnId: string; kind: TurnEvent["outcome"]["kind"] };
+type Outcome = { turnId: string; kind: TurnEvent["outcome"]["kind"]; observedAt?: number };
 type Watched = { id: string; delivery?: string; close(): void; ready: Promise<unknown> };
 export async function readJson(path: string): Promise<unknown> {
   try { return JSON.parse(await readFile(path, "utf8")); }
@@ -95,7 +96,7 @@ export class PromptTracker {
         const event = live.event;
         if (event.type === "timeline" && delivery && messageIds(event).includes(delivery)) update();
         else if ((event.type === "turn_completed" || event.type === "turn_failed" || event.type === "turn_canceled") && event.turnId) {
-          update({ turnId: event.turnId, kind: event.type === "turn_completed" ? "completed" : event.type === "turn_failed" ? "failed" : "canceled" });
+          update({ turnId: event.turnId, kind: event.type === "turn_completed" ? "completed" : event.type === "turn_failed" ? "failed" : "canceled", observedAt: Date.now() });
         }
       });
     } catch { /* The lifecycle hook and deadline still reconcile the record. */ }
@@ -172,7 +173,8 @@ export class PromptTracker {
     if (Date.now() >= evidence.deadlineAt && row.state === "pending") {
       this.cancelNext(agent);
       row.state = "uncertain";
-      row.reason = activeStep(row).state = "成功提示观察已超时，提交结果待核对";
+      row.reason = step.state = "成功提示观察已超时，提交结果待核对";
+      recordPromptDuration(row, step, evidence.deadlineAt);
     }
     if (JSON.stringify([row.prompt, row.state]) !== previous) {
       await this.save(agent, row);
@@ -186,8 +188,12 @@ export class PromptTracker {
   async finish(session: Session, agent: string, model: Model, row: Execution, terminal: Outcome) {
     this.close(agent, row.id);
     const step = activeStep(row);
+    if (terminal.observedAt !== undefined && step.completion !== "accepted") {
+      recordPromptDuration(row, step, terminal.observedAt);
+    }
     step.observation = { ...step.observation, epoch: row.prompt?.epoch, baselineSeq: row.prompt?.baselineSeq,
       turnId: terminal.turnId, outcome: terminal.kind };
+    if (terminal.kind === "failed") step.failed = true;
     const hasNext = row.steps.indexOf(step) + 1 < row.steps.length;
     const next = this.nextSteps.get(agent);
     row.state = terminal.kind === "completed" ? "confirmed" : terminal.kind === "failed" ? "failed" : "canceled";
@@ -221,8 +227,10 @@ export class PromptTracker {
       if (action === "cancel") {
         this.cancelNext(agent);
         this.close(agent, row.id);
+        const step = activeStep(row);
         row.state = "uncertain";
-        row.reason = activeStep(row).state = "成功提示观察已取消，提交结果待核对";
+        row.reason = step.state = "成功提示观察已取消，提交结果待核对";
+        if (step.durationMs === undefined) recordPromptDuration(row, step);
         await this.save(agent, row);
         this.publishExecutionStatus(session, row);
       } else if (typeof action === "object") {

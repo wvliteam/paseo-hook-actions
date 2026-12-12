@@ -19,3 +19,4 @@ export interface Session {
 }
 
 export class DeliveryUncertain extends Error {}
+export class ActionFailed extends Error {}

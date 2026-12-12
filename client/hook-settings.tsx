@@ -3,10 +3,10 @@ import { useEffect, useRef, useState } from "react";
 import { useWorkspaces, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
 import { ConditionGroups, RuleCard, RuleForm, RuleInput } from "./rule-form";
-import { SegmentedControl, StatusPill, UiButton } from "./ui-primitives";
+import { SegmentedControl, UiButton } from "./ui-primitives";
 import { RuleSelect } from "./rule-select";
-import { isCompactAction, newStepId, explainRecoveryRules, type RuleSample } from "../shared/rules";
-import { customFieldKeysFromConfig, eventFields, failureFields, hookActions, hookMatches, hookSkipReason, renderActions, resolveFailure, newHookAction, type Target, type HookAction, type HookConfig, type HookRule } from "../shared/hook-actions";
+import { isCompactAction, newStepId, type RuleSample } from "../shared/rules";
+import { renderActions, newHookAction, type Target, type HookAction, type HookConfig, type HookRule } from "../shared/hook-actions";
 import { parseProviderScope } from "./hook-editor-state";
 
 import { isPresence, permissionBinding, timings, hookEvents, eventActions, defaultTests, fieldForKey, fieldKeys, operators, type Predicate, type HookEvent, type Facts } from "../shared/event-catalog";
@@ -21,9 +21,10 @@ import type { ActionTemplate } from "../shared/action-templates";
 import { EventFieldPicker } from "./event-field-picker";
 import { TargetConnectionEditor } from "./target-connection-editor";
 import { ActionListBinding } from "./action-list-binding";
-import { PERMISSION_FIELDS_VERSION } from "../shared/event-projection";
 import { canonicalType, needsWorkspace, isModelAction } from "../shared/action-bindings";
 import { enumChoice, fieldChoice, operatorChoice, timingChoice } from "./select-copy";
+import { explainRuleSample } from "../shared/rule-explanation";
+import { RulePreviewResults } from "./rule-explanation";
 
 type Theme = PluginSurfaceProps["theme"];
 export function ActionButton(props: { label: string; onPress(): void; theme: Theme; disabled?: boolean; selected?: boolean }) {
@@ -47,7 +48,9 @@ const PRIMARY_DRY_RUN_FIELDS = new Set([
   "wait.minutes", "context.percent", "tool.failures", "cancel.reason", "recovery.reason", "archive.time",
 ]);
 
-export function DryRun({ config, sample, change, theme }: { config: HookConfig; sample: RuleSample; change(s: RuleSample): void; theme: Theme }) {
+export function DryRun({ config, templates = [], sample, change, theme }: {
+  config: HookConfig; templates?: ActionTemplate[]; sample: RuleSample; change(s: RuleSample): void; theme: Theme;
+}) {
   const { tx, locale, builtin } = useI18n();
   const [event, setEvent] = useState<"failed" | HookEvent>("failed");
   const [extra, setExtra] = useState<Facts>({});
@@ -62,29 +65,21 @@ export function DryRun({ config, sample, change, theme }: { config: HookConfig; 
     else next[key] = field.numeric ? Number(input) : sampleText(input, field.nullable);
     setExtra(next);
   };
-  const facts = { ...eventFields(sample), "$requestFieldsVersion": PERMISSION_FIELDS_VERSION, ...(["completed", "failed", "canceled"].includes(event) ? { "outcome.kind": event } : {}), ...extra };
   const failed = event === "failed";
-  const result = failed ? explainRecoveryRules(config.rules, sample, { ...failureFields(sample), ...extra }) : undefined;
-  const multiFire = event === "slowTurn" || event === "slowRequest";
-  const matchedHooks = failed ? [] : config.hookRules.filter(rule => hookMatches(rule, event, sample.provider, sample.workspaceId, facts, config.actionLists));
-  const firingHooks = multiFire ? matchedHooks : matchedHooks.slice(0, 1);
-  let preview: string[] = [];
-  try {
-    const display = (a: HookAction) => "prompt" in a ? a.prompt : "text" in a ? a.text : isCompactAction(a) ? "/compact" : JSON.stringify(actionPreview(a));
-    if (failed) {
-      const actions = result?.winner ? resolveFailure(result.winner, config.actionLists).actions : [];
-      const rendered = renderActions(actions, { ...failureFields(sample), ...extra }, event);
-      preview = rendered.map((action, i) => `${i + 1}. ${display(action) !== display(actions[i]) ? display(actions[i]) + " → " : ""}${display(action)}`);
-    } else {
-      preview = firingHooks.flatMap(rule => {
-        const actions = hookActions(rule, config.actionLists);
-        const rendered = renderActions(actions, facts, event);
-        const prefix = firingHooks.length > 1 ? `[${rule.id}] ` : "";
-        return rendered.map((action, i) => `${prefix}${i + 1}. ${display(action) !== display(actions[i]) ? display(actions[i]) + " → " : ""}${display(action)}`);
+  const result = explainRuleSample(config, templates, event, sample, extra);
+  const preview = result.firing.flatMap(({ id, actions }) => {
+    const prefix = result.firing.length > 1 ? `[${id}] ` : "";
+    try {
+      return renderActions(actions, result.facts, event).map((action, i) => {
+        const original = displayAction(actions[i]);
+        const rendered = displayAction(action);
+        return `${prefix}${i + 1}. ${original === rendered ? rendered : original + " → " + rendered}`;
       });
+    } catch (error) {
+      return [prefix + builtin(error instanceof Error ? error.message : String(error))];
     }
-  } catch (e) { preview = [(e as Error).message]; }
-  const extraKeys = [...new Set([...fieldKeys(event), ...customFieldKeysFromConfig(config)])]
+  });
+  const extraKeys = [...new Set([...fieldKeys(event), ...result.customFields])]
     .filter(k => !["provider", "workspace.id", "agent.title", "outcome.kind", "error.code", "outcome.error.code", "error.message"].includes(k));
   const primaryExtraKeys = extraKeys.filter(k => PRIMARY_DRY_RUN_FIELDS.has(k) || k.startsWith("metadata.custom."));
   const secondaryExtraKeys = extraKeys.filter(k => !PRIMARY_DRY_RUN_FIELDS.has(k) && !k.startsWith("metadata.custom."));
@@ -98,7 +93,10 @@ export function DryRun({ config, sample, change, theme }: { config: HookConfig; 
   };
   return <View style={{ gap: 8 }}>
     <TimingPicker label={tx("预览时机")} value={event} choices={["failed", ...hookEvents]} theme={theme} change={v => { setEvent(v); setExtra({}); setShowMoreFields(false); }} />
-    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("仅预览匹配结果和参数，不执行动作。字段留空表示未提供；输入")}{'""'} {tx("表示空字符串，可为空的字段可输入 null。")}</Text>
+    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+      {tx("仅分析当前样例的匹配结果和参数。预览期间不会执行动作。")}{" "}
+      {tx('字段留空表示未提供。输入 "" 表示空字符串，可为空的字段可输入 null。')}
+    </Text>
     <Field label={tx("会话引擎")} value={sample.provider} onChange={provider => change({ ...sample, provider })} theme={theme} />
     {workspaces.length > 0 && <RuleSelect label={tx("快速选择工作区")} value={workspaces.some(w => w.id === sample.workspaceId) ? (sample.workspaceId ?? "") : ""}
       options={[{ value: "", label: tx("不限 / 手动填写工作区 ID") }, ...workspaces.map(w => ({ value: w.id, label: w.id }))]} theme={theme}
@@ -112,38 +110,7 @@ export function DryRun({ config, sample, change, theme }: { config: HookConfig; 
       <ActionButton theme={theme} label={showMoreFields ? tx("收起更多事件字段") : tx("展开更多事件字段（{{p0}}）", { p0: secondaryExtraKeys.length })} onPress={() => setShowMoreFields(v => !v)} />
     </View>}
     {showMoreFields && secondaryExtraKeys.map(renderExtraField)}
-    <RuleCard theme={theme}>
-      <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>{tx("规则评估结果")}</Text>
-      {failed ? (
-        result?.rows.length ? result.rows.map(row => {
-          const hit = result.winner?.id === row.id;
-          return (
-            <View key={row.id} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6, paddingTop: 4 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 140 }}>
-                <StatusPill label={builtin(row.outcome || "")} color={hit ? theme.colors.statusSuccess : theme.colors.foregroundMuted} muted={!hit} theme={theme} />
-                <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: hit ? "600" : "500" }}>{row.id}</Text>
-              </View>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{builtin(row.reason || "")}</Text>
-            </View>
-          );
-        }) : <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("暂无失败规则")}</Text>
-      ) : (
-        config.hookRules.length ? config.hookRules.map(rule => {
-          const skip = hookSkipReason(rule, event, sample.provider, sample.workspaceId, facts, config.actionLists);
-          const fired = !skip && firingHooks.includes(rule);
-          const statusLabel = skip ?? (fired ? (multiFire ? tx("到期触发") : tx("首条命中")) : tx("匹配，优先级较低"));
-          const toneColor = fired ? theme.colors.statusSuccess : !skip ? theme.colors.statusWarning : theme.colors.foregroundMuted;
-          return (
-            <View key={rule.id} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6, paddingTop: 4 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 140 }}>
-                <StatusPill label={statusLabel} color={toneColor} muted={!!skip} theme={theme} />
-                <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: fired ? "600" : "500" }}>{rule.id}</Text>
-              </View>
-            </View>
-          );
-        }) : <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("暂无事件规则")}</Text>
-      )}
-    </RuleCard>
+    <RulePreviewResults result={result} event={event} theme={theme} />
     <View style={{ gap: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontWeight: "600" }}>{tx("渲染后动作预览")}</Text>
       <Text selectable style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}>{preview.join("\n") || tx("无匹配动作")}</Text>
@@ -152,7 +119,12 @@ export function DryRun({ config, sample, change, theme }: { config: HookConfig; 
   </View>;
 }
 
-function actionPreview(a: HookAction) { return a.type === "env" ? { type: a.type, key: a.key } : a; }
+function displayAction(action: HookAction) {
+  if ("prompt" in action) return action.prompt;
+  if ("text" in action) return action.text;
+  if (isCompactAction(action)) return "/compact";
+  return JSON.stringify(action.type === "env" ? { type: action.type, key: action.key } : action);
+}
 
 // Lifecycle names and qualifiers follow https://paseo.sh/docs/plugins/hooks.
 // The five plugin-derived events use their existing rule IDs.

@@ -3,7 +3,7 @@ import type { RecoverySettings, WebhookTestResult } from "../shared/contracts";
 import type { HookEvent } from "../shared/event-catalog";
 import type { HookAction, Target } from "../shared/hook-actions";
 import { isFeedback } from "../shared/rules";
-import { DeliveryUncertain, type Session } from "./types";
+import { ActionFailed, DeliveryUncertain, type Session } from "./types";
 import { bounded } from "./recovery";
 import { writeMetadata } from "./metadata";
 import { webhookRequest } from "./targets";
@@ -117,8 +117,8 @@ export async function deliverFeedback(action: Feedback, delivery: string, config
     return "备注已写入";
   }
   const target = config.targets.find(t => t.kind === "webhook" && t.id === action.target);
-  if (!target) throw new Error("通知目标不存在");
-  if (!target.url) throw new Error("通知目标缺少 URL");
+  if (!target) throw new ActionFailed("通知目标不存在");
+  if (!target.url) throw new ActionFailed("通知目标缺少 URL");
   const envelope = { text: action.text, event, agentId, deliveryId: delivery };
   const request = webhookRequest(target, envelope);
   const abort = new AbortController();
@@ -130,8 +130,8 @@ export async function deliverFeedback(action: Feedback, delivery: string, config
     const response = await fetch(target.url, { ...request, signal: abort.signal, redirect: "manual" })
       .catch(() => { throw new DeliveryUncertain("通知送达结果待确认"); });
     await response.body?.cancel().catch(() => {});
-    if (response.status >= 300 && response.status < 400) throw new Error("通知目标返回重定向 HTTP " + response.status + "（不支持自动跳转）");
-    if (!response.ok) throw new Error("通知目标返回 HTTP " + response.status);
+    if (response.status >= 300 && response.status < 400) throw new ActionFailed("通知目标返回重定向 HTTP " + response.status + "（不支持自动跳转）");
+    if (!response.ok) throw new ActionFailed("通知目标返回 HTTP " + response.status);
     return "通知已投递";
   } finally { clearTimeout(timeout); signal.removeEventListener("abort", stop); }
 }
@@ -147,7 +147,6 @@ export async function performSessionUpdate(
     agentId: string;
     workspaceId: string | null;
     append: (id: string, text: string) => Promise<void>;
-    reserveNotify?: (limit: number) => Promise<boolean>;
     unsupportedMessage?: string;
   },
 ): Promise<string> {
@@ -156,8 +155,5 @@ export async function performSessionUpdate(
     return writeMetadata(options.session, action, options.signal, options.workspaceId);
   }
   if (!isFeedback(action)) throw new Error(options.unsupportedMessage ?? "不支持的会话更新动作");
-  if (action.type === "notify" && action.maxPerHour !== undefined && options.reserveNotify) {
-    if (!await options.reserveNotify(action.maxPerHour)) throw new Error(NOTIFY_QUOTA_EXCEEDED);
-  }
   return deliverFeedback(action, options.delivery, options.config, options.signal, options.event, options.agentId, options.append);
 }

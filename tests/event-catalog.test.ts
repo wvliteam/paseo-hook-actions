@@ -195,6 +195,22 @@ test("permission binding selects the same winner for preview and dispatch, inclu
   assert.equal(ended.state, "skipped");
   assert.equal(ended.revision, 7);
   assert.equal(ended.permission?.submission, "not_sent");
+  assert.equal(ended.steps[0].durationMs, undefined);
+});
+
+test("permission response duration excludes request refreshes and final resolution", async t => {
+  const f = await fixture(t, [rule("permission", { type: "permission", decision: "allow" })]);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  f.handle.refresh = async () => { now += 100; return { agent: f.snapshot }; };
+  f.handle.respondToPermission = async response => { now += 7; f.responses.push(response); };
+  await f.runtime.permission({ agent, request: f.request });
+  now += 100;
+  await f.runtime.resolved({ agent, requestId: f.request.id, resolution: { behavior: "deny" } });
+  const [row] = await f.runner.history(agent.id);
+  assert.equal(f.responses.length, 1);
+  assert.equal(row.steps[0].durationMs, 7);
+  assert.equal(row.steps[0].failed, undefined);
 });
 
 test("uncertain permission submission survives reload and a later resolution without re-sending", async t => {
@@ -203,6 +219,8 @@ test("uncertain permission submission survives reload and a later resolution wit
   await f.runtime.permission({ agent, request: f.request });
   const [pending] = await f.runner.history("a");
   assert.equal(pending.permission?.submission, "unknown");
+  assert.ok(Number.isInteger(pending.steps[0].durationMs));
+  assert.equal(pending.steps[0].failed, undefined);
   await f.runner.stop();
   const runner = new HookRunner(f.store, async () => f.config, () => false);
   t.after(() => runner.stop());
@@ -316,11 +334,30 @@ test("feedback records earlier steps and never resends an uncertain webhook afte
   const [row] = await f.runner.history(agent.id);
   assert.equal(row.state, "pending");
   assert.deepEqual(row.steps.map(s => s.state), ["备注已写入", "通知送达结果待确认", "未提交"]);
+  assert.ok(row.steps.slice(0, 2).every(step => Number.isInteger(step.durationMs) && step.durationMs! >= 0));
+  assert.equal(row.steps[2].durationMs, undefined);
+  assert.ok(row.steps.every(step => step.failed === undefined));
   assert.deepEqual(deliveries, [row.steps[1].deliveryId]);
   assert.deepEqual([...f.notes.values()], ["first"]);
   const reloaded = new HookRunner(f.store, async () => f.config, () => false);
   await reloaded.dispatch("canceled", agent, "T", {}, async () => assert.fail("reloaded event was replayed"));
   await reloaded.stop();
+});
+
+test("a rejected webhook marks only its own Hook step as failed", async t => {
+  const rejection = { ...rule("canceled"), actions: [
+    { type: "note" as const, text: "first" }, { type: "notify" as const, target: "hook", text: "second" },
+    { type: "note" as const, text: "last" },
+  ] };
+  const f = await fixture(t, [rejection]);
+  const receiver = createServer((_req, res) => res.writeHead(500).end());
+  await new Promise<void>(resolve => receiver.listen(0, "127.0.0.1", resolve));
+  t.after(() => { receiver.closeAllConnections(); receiver.close(); });
+  f.config.targets[0].url = "http://127.0.0.1:" + (receiver.address() as AddressInfo).port;
+  await f.runtime.ended({ agent, turnId: "T", outcome: { kind: "canceled", reason: "stopped" } });
+  const [row] = await f.runner.history(agent.id);
+  assert.equal(row.state, "failed");
+  assert.deepEqual(row.steps.map(step => step.failed), [undefined, true, undefined]);
 });
 
 test("coverage: permission command, path and domain remain usable after resolution", async t => {

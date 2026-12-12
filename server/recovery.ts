@@ -8,8 +8,9 @@ import { DeliveryUncertain } from "./types";
 import type { PaseoAgent } from "./sdk-types";
 import { COMPACT_ABSOLUTE_CAP_MS, type Phase, type RecoverySettings } from "../shared/contracts";
 import { hash, type Journal, type Store } from "./store";
-import type { Entry, Live, Session, TurnEvent } from "./types";
+import { ActionFailed, type Entry, type Live, type Session, type TurnEvent } from "./types";
 import { correlatedFailure } from "../shared/error";
+import { startStepTimer } from "./step-duration";
 
 export { DEFAULT_CONTINUATION_PROMPT as RESUME_PROMPT } from "../shared/rules";
 export class Stop extends Error {
@@ -98,7 +99,7 @@ export class Inbox {
   }
   compactError = false;
   foreignInput = false;
-  readonly outcomes: Array<{ turnId: string | null; outcome: TurnEvent["outcome"] }> = [];
+  readonly outcomes: Array<{ turnId: string | null; outcome: TurnEvent["outcome"]; observedAt: number }> = [];
   private waiters = new Set<() => void>();
   constructor(
     readonly record: Pick<Journal, "epoch" | "baselineSeq" | "failedTurnId" | "compactMessageId" | "resumeMessageId" | "resumeSentAt" | "resumeTurnId" | "resumeUserSeq">,
@@ -118,7 +119,7 @@ export class Inbox {
   }
   turn(event: TurnEvent) {
     if (!this.armed || (event.turnId && event.turnId === this.record.failedTurnId)) return;
-    this.outcomes.push({ turnId: event.turnId, outcome: event.outcome });
+    this.outcomes.push({ turnId: event.turnId, outcome: event.outcome, observedAt: performance.now() });
     if (this.outcomes.length > 64) this.lost = true;
     if (this.rule.actions.some(isCompactAction) && !this.record.resumeSentAt && event.outcome.kind !== "completed") this.compactError = true;
     this.changed();
@@ -133,7 +134,7 @@ export class Inbox {
         : e.type === "turn_canceled" ? { kind: "canceled", reason: e.reason } : { kind: "completed" };
       // The normalized lifecycle hook supplies the authoritative turn id.
       if (this.rule.actions.some(isCompactAction) && !this.record.resumeSentAt && outcome.kind !== "completed") this.compactError = true;
-      if (e.turnId) this.outcomes.push({ turnId: e.turnId, outcome });
+      if (e.turnId) this.outcomes.push({ turnId: e.turnId, outcome, observedAt: performance.now() });
       this.changed();
     }
     if (this.record.resumeSentAt && e.type === "turn_started" && e.turnId && !this.record.resumeTurnId) {
@@ -215,7 +216,7 @@ export function timelineScanner(session: Session, inbox: Inbox, signal: AbortSig
 export async function executeCompact(session: Session, messageId: string, settings: RecoverySettings, signal: AbortSignal,
   inbox: Inbox, pollMs: number, fence: () => Promise<PaseoAgent>, steps: {
     prepare: () => Promise<void>;
-    submitting?: () => void;
+    submitting?: () => (() => void) | undefined;
     accepted?: () => Promise<void>;
     settling?: () => Promise<void>;
     absoluteCapMs?: number;
@@ -228,38 +229,40 @@ export async function executeCompact(session: Session, messageId: string, settin
   inbox.guard();
   if (signal.aborted) throw new Stop("paused", "自动压缩已取消");
   inbox.beginCompact();
-  steps.submitting?.();
-  await bounded(session.send("/compact", messageId), signal);
-  await steps.accepted?.();
-  const startedAt = Date.now();
-  const baseDeadline = startedAt + settings.compactTimeoutMs;
-  const absoluteDeadline = startedAt + Math.max(settings.compactTimeoutMs, steps.absoluteCapMs ?? COMPACT_ABSOLUTE_CAP_MS);
-  let settling = false;
-  while (true) {
-    await fence();
-    const ended = inbox.compactEndedAt;
-    if (ended !== null) {
-      if (!settling) { settling = true; await steps.settling?.(); }
-      if (Date.now() - ended >= settings.settleWindowMs) {
-        assertIdle(await fence());
-        inbox.guard();
-        return;
+  const finish = steps.submitting?.();
+  try {
+    await bounded(session.send("/compact", messageId), signal);
+    await steps.accepted?.();
+    const startedAt = Date.now();
+    const baseDeadline = startedAt + settings.compactTimeoutMs;
+    const absoluteDeadline = startedAt + Math.max(settings.compactTimeoutMs, steps.absoluteCapMs ?? COMPACT_ABSOLUTE_CAP_MS);
+    let settling = false;
+    while (true) {
+      await fence();
+      const ended = inbox.compactEndedAt;
+      if (ended !== null) {
+        if (!settling) { settling = true; await steps.settling?.(); }
+        if (Date.now() - ended >= settings.settleWindowMs) {
+          assertIdle(await fence());
+          inbox.guard();
+          return;
+        }
       }
+      const now = Date.now();
+      const activeDeadline = inbox.compactStartedAt !== null || ended !== null ? absoluteDeadline : baseDeadline;
+      const remaining = activeDeadline - now;
+      if (remaining <= 0) {
+        throw new Stop(
+          "uncertain",
+          inbox.compactStartedAt !== null && ended === null
+            ? "压缩已开始但超过最长等待上限仍未完成，已暂停自动续执行"
+            : "未在限定时间内确认压缩结束，已暂停自动续执行",
+        );
+      }
+      const untilSettled = ended === null ? remaining : Math.max(1, ended + settings.settleWindowMs - now);
+      await inbox.waitForChange(Math.min(pollMs, remaining, untilSettled), signal);
     }
-    const now = Date.now();
-    const activeDeadline = inbox.compactStartedAt !== null || ended !== null ? absoluteDeadline : baseDeadline;
-    const remaining = activeDeadline - now;
-    if (remaining <= 0) {
-      throw new Stop(
-        "uncertain",
-        inbox.compactStartedAt !== null && ended === null
-          ? "压缩已开始但超过最长等待上限仍未完成，已暂停自动续执行"
-          : "未在限定时间内确认压缩结束，已暂停自动续执行",
-      );
-    }
-    const untilSettled = ended === null ? remaining : Math.max(1, ended + settings.settleWindowMs - now);
-    await inbox.waitForChange(Math.min(pollMs, remaining, untilSettled), signal);
-  }
+  } finally { finish?.(); }
 }
 
 export async function runRecovery(
@@ -270,6 +273,7 @@ export async function runRecovery(
   const pollMs = options.pollMs ?? 500;
   const scan = timelineScanner(session, inbox, signal);
   let unsubscribe: (() => void) | undefined;
+  let finishStep: ReturnType<typeof startStepTimer> | undefined;
   const step = async (phase: Phase, reason = "") => {
     record.phase = phase; record.reason = reason; record.updatedAt = Date.now();
     await store.write(record);
@@ -340,6 +344,7 @@ export async function runRecovery(
     assertIdle(await fence());
     const settings = await readSettings();
     for (const [actionIndex, action] of rule.actions.entries()) {
+      finishStep = undefined;
       if (isSessionUpdate(action)) {
         const agent = await fence();
         const current = await checkSettings();
@@ -352,14 +357,17 @@ export async function runRecovery(
         try {
           await fence();
           if (signal.aborted) throw new Stop("paused", "自动恢复已取消");
+          finishStep = startStepTimer(status);
           await performSessionUpdate(action, {
             session, delivery, config: current, signal, event: "failed", agentId: session.id,
             workspaceId: agent.workspaceId ?? null, append: (id, text) => session.appendNote(id, text),
           });
+          finishStep();
         } catch (error) {
           if (status) {
             status.state = error instanceof Error ? error.message : "反馈失败";
             if (!(error instanceof DeliveryUncertain)) delete status.submission;
+            if (error instanceof ActionFailed) status.failed = true;
           }
           if (error instanceof DeliveryUncertain) throw new Stop("uncertain", error.message);
           throw error;
@@ -389,6 +397,7 @@ export async function runRecovery(
               await step("compact_dispatching");
               await prepareSend(actionIndex, record.compactMessageId);
             },
+            submitting: () => startStepTimer(stepRecord),
             accepted: async () => {
               if (stepRecord) stepRecord.submission = "accepted";
               await step("compact_waiting");
@@ -408,9 +417,11 @@ export async function runRecovery(
       await checkSettings();
       inbox.guard();
       await prepareSend(actionIndex, record.resumeMessageId);
+      finishStep = startStepTimer(stepRecord);
       await read(session.send(continuation.prompt, record.resumeMessageId));
       if (stepRecord) stepRecord.submission = "accepted";
       if (continuation.completion === "accepted") {
+        finishStep();
         if (stepRecord) stepRecord.state = "SDK 已接收，未等待轮次结束";
         await step("accepted", "已达到此步骤的接收条件，轮次结果尚未确认");
         return;
@@ -421,12 +432,17 @@ export async function runRecovery(
         const agent = await fence();
         // Correlate terminal hooks with the actual submitted user row, not just the next turn.
         if (record.resumeTurnId) {
-          const outcome = inbox.outcomes.find(value => value.turnId === record.resumeTurnId)?.outcome;
-          if (outcome) {
+          const terminal = inbox.outcomes.find(value => value.turnId === record.resumeTurnId);
+          if (terminal) {
+            finishStep(terminal.observedAt);
+            const { outcome } = terminal;
             if (stepRecord) stepRecord.observation = { epoch: record.epoch, baselineSeq: record.baselineSeq,
               inputSeq: record.resumeUserSeq ?? undefined, turnId: record.resumeTurnId, outcome: outcome.kind };
             if (outcome.kind === "completed") { completed = true; break; }
-            if (record.steps) record.steps[actionIndex].state = outcome.kind === "failed" ? "失败" : "已取消";
+            if (stepRecord) {
+              stepRecord.state = outcome.kind === "failed" ? "失败" : "已取消";
+              if (outcome.kind === "failed") stepRecord.failed = true;
+            }
             if (outcome.kind === "failed" && record.resumeUserSeq !== null) {
               record.lastFailure = {
                 turnId: record.resumeTurnId, inputSeq: record.resumeUserSeq,
@@ -455,6 +471,7 @@ export async function runRecovery(
     }
     await step("recovered");
   } catch (error) {
+    finishStep?.();
     const unconfirmed = hasUnconfirmedSubmission(record);
     const abortedOrDisabled = signal.aborted || (error instanceof Stop && error.message === "自动恢复已关闭");
     const phase = error instanceof Stop

@@ -10,9 +10,13 @@ const localDocument = (globalThis as unknown as { document?: LocalDocument }).do
 export const supportsLocalFiles = !!localDocument && typeof URL !== "undefined" && typeof URL.createObjectURL === "function";
 
 export function downloadRules(json: string) {
+  downloadJson(json, "paseo-hook-actions-rules.json");
+}
+
+export function downloadJson(json: string, filename: string) {
   if (!localDocument) return;
   const link = localDocument.createElement("a");
-  link.download = "paseo-hook-actions-rules.json";
+  link.download = filename;
   const options = { type: "application/json", lastModified: Date.now() };
   link.href = URL.createObjectURL(new Blob([json], options));
   try { link.click(); }
@@ -31,4 +35,15 @@ export function pickRulesFile(receive: (text: string) => void, failed: () => voi
     catch { failed(); }
   };
   input.click();
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    const clip = (globalThis as { navigator?: { clipboard?: { writeText?(value: string): Promise<void> } } }).navigator?.clipboard;
+    if (clip?.writeText) {
+      await clip.writeText(text);
+      return true;
+    }
+  } catch { /* fallback below */ }
+  return false;
 }

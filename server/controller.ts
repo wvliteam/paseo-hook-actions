@@ -59,13 +59,13 @@ export class Controller {
     };
   }
 
-  async compact(session: Session, messageId: string, signal: AbortSignal, eligible: () => Promise<boolean>) {
+  async compact(session: Session, messageId: string, signal: AbortSignal, eligible: () => Promise<boolean>, startTimer?: () => () => void) {
     const releaseWorkflow = await this.store.claimWorkflow(session.id, "compact");
-    try { return await this.compactOwned(session, messageId, signal, eligible); }
+    try { return await this.compactOwned(session, messageId, signal, eligible, startTimer); }
     finally { await releaseWorkflow(); }
   }
 
-  private async compactOwned(session: Session, messageId: string, signal: AbortSignal, eligible: () => Promise<boolean>) {
+  private async compactOwned(session: Session, messageId: string, signal: AbortSignal, eligible: () => Promise<boolean>, startTimer?: () => () => void) {
     const settings = await this.settings();
     let releaseCapacity: (() => void) | undefined;
     let clearOnExit = false;
@@ -78,7 +78,7 @@ export class Controller {
         await this.store.rememberRecoveryMessage(session.id, messageId);
         await this.store.writeThreshold(session.id, { messageId, epoch: baseline.epoch, baselineSeq: baseline.baselineSeq, startedAt: Date.now() });
         clearOnExit = true;
-      }, inbox => this.thresholdInboxes.set(session.id, inbox), this.compactAbsoluteCapMs);
+      }, inbox => this.thresholdInboxes.set(session.id, inbox), this.compactAbsoluteCapMs, startTimer);
     } catch (error) {
       // An ambiguous SDK submission keeps ownership after the in-process worker exits.
       if (error instanceof DeliveryUncertain) clearOnExit = false;

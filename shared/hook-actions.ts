@@ -207,6 +207,12 @@ export function hookMatches(rule: HookRule, event: HookRule["event"], provider: 
   return !hookSkipReason(rule, event, provider, workspace, facts, lists);
 }
 
+export function missingActionTargetId(action: HookAction, targets: readonly Target[]): string | undefined {
+  if (action.type !== "notify" && action.type !== "mcp") return;
+  const kind = action.type === "notify" ? "webhook" : "mcp";
+  if (!targets.some(target => target.id === action.target && target.kind === kind)) return action.target;
+}
+
 export function actionChainIssue(event: HookEvent | "failed", actions: HookAction[], workspaces: string[] | undefined,
   targets: Target[], resolved = false): string | undefined {
   const issue = chainIssue(event, actions);
@@ -218,8 +224,7 @@ export function actionChainIssue(event: HookEvent | "failed", actions: HookActio
     if (key) startupKeys.add(key);
     if (needsWorkspace(event, action) && !workspaces?.length) return "请指定适用工作区";
     // Persisted named steps can outlive their old target. Check the live definition during resolution.
-    if ((resolved || !action.shortcutId) && (action.type === "notify" || action.type === "mcp") &&
-        !targets.some(t => t.id === action.target && t.kind === (action.type === "notify" ? "webhook" : "mcp"))) return "请选择已登记的目标";
+    if ((resolved || !action.shortcutId) && missingActionTargetId(action, targets) !== undefined) return "请选择已登记的目标";
     if (action.type === "permission" && action.decision === "option" && !action.option?.trim()) return "请填写请求选项 ID";
     const parameter = actionParameterIssue(action, event);
     if (parameter) return parameter;
@@ -275,6 +280,8 @@ export type PermissionResult = z.infer<typeof permissionResult>;
 export const executionStepSchema = z.object({
   stepId: stepIdSchema, type: z.string(), completion: completionSchema.optional(), state: z.string(), deliveryId: z.string().optional(),
   submission: z.enum(["unknown", "accepted"]).optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  failed: z.boolean().optional(),
   observation: z.object({ epoch: z.string().optional(), baselineSeq: z.number().optional(), inputSeq: z.number().optional(),
     turnId: z.string().optional(), outcome: z.enum(["completed", "failed", "canceled"]).optional() }).optional(),
 });
@@ -289,7 +296,8 @@ export const executionSchema = z.object({
   prompt: z.object({
     deadlineAt: z.number(), epoch: z.string().optional(), baselineSeq: z.number().optional(),
     observedTurnId: z.string().optional(), laterUserTurnId: z.string().optional(), laterUserEpoch: z.string().optional(),
-    outcomes: z.array(z.object({ turnId: z.string(), kind: z.enum(["completed", "failed", "canceled"]) })).max(8).optional(),
+    submittedAt: z.number().optional(),
+    outcomes: z.array(z.object({ turnId: z.string(), kind: z.enum(["completed", "failed", "canceled"]), observedAt: z.number().optional() })).max(8).optional(),
   }).optional(),
   state: z.enum(["skipped", "pending", "uncertain", "confirmed", "failed", "canceled", "settled"]), reason: z.string(),
   updatedAt: z.number(), startedAt: z.number(), deliveryId: z.string().optional(),

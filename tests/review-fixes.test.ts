@@ -15,7 +15,7 @@ import { Controller } from "../server/controller";
 import { deliverFeedback } from "../server/feedback";
 import { HookRunner } from "../server/hook-runner";
 import { hash, Store } from "../server/store";
-import type { Session, TurnEvent } from "../server/types";
+import { ActionFailed, type Session, type TurnEvent } from "../server/types";
 
 test("Q1: fieldForKey does not mutate exported fields or pollute fieldKeys/eventFields", () => {
   const customKey = "metadata.custom.string.review_q1_isolated";
@@ -138,7 +138,7 @@ test("P4: 3xx webhook redirect is treated as definite failure rather than Delive
         async () => {},
       ),
       (error: Error) => {
-        assert.equal(error.constructor.name, "Error");
+        assert.ok(error instanceof ActionFailed);
         assert.match(error.message, /302/);
         return true;
       },

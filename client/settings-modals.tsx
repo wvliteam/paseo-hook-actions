@@ -3,7 +3,7 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useRef, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
-import type { ActionTemplate } from "../shared/action-templates";
+import { hasShortcutReference, type ActionTemplate } from "../shared/action-templates";
 import type { RecoverySettings } from "../shared/contracts";
 import type { ActionList, HookConfig, HookRule, Target } from "../shared/hook-actions";
 import type { RecoveryRule, RuleSample } from "../shared/rules";
@@ -11,7 +11,7 @@ import { DryRun, TargetEditor } from "./hook-settings";
 import { RuleFooter } from "./rule-form";
 import { exportRulesConfigJson, importChanges, parseImportedRulesConfig, type ExportableRulesBundle, type ImportMode } from "./rule-import-export";
 import { RuleEditorScroll } from "./rule-select";
-import { downloadRules, pickRulesFile, supportsLocalFiles } from "./rule-files";
+import { copyToClipboard, downloadRules, pickRulesFile, supportsLocalFiles } from "./rule-files";
 import { UiButton, AlertBanner, isHovered, primaryButtonFill, SegmentedControl } from "./ui-primitives";
 
 type Theme = PluginSurfaceProps["theme"];
@@ -30,13 +30,20 @@ export function TargetsModal({ state, error, disabled, theme, compact, change, c
   </Modal>;
 }
 
-export function DraftPreviewModal({ open, config, sample, theme, compact, change, onOpenChange }: {
-  open: boolean; config: HookConfig; sample: RuleSample; theme: Theme; compact: boolean; change(sample: RuleSample): void; onOpenChange(open: boolean): void;
+export function DraftPreviewModal({ open, config, libraryReady, templates = [], sample, theme, compact, change, onOpenChange }: {
+  open: boolean; config: HookConfig; libraryReady: boolean; templates?: ActionTemplate[]; sample: RuleSample; theme: Theme; compact: boolean;
+  change(sample: RuleSample): void; onOpenChange(open: boolean): void;
 }) {
-  const { tx, locale, builtin } = useI18n();
+  const { tx } = useI18n();
   return <Modal title={tx("草稿预览匹配")} open={open} onOpenChange={onOpenChange}>
     <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
-      <RuleEditorScroll theme={theme} compact={compact}><DryRun config={config} sample={sample} change={change} theme={theme} /></RuleEditorScroll>
+      <RuleEditorScroll theme={theme} compact={compact}>
+        {!libraryReady && hasShortcutReference({ ...config, enabled: true }) ?
+          <AlertBanner tone="warning" theme={theme}>
+            {tx("动作库暂不可用。启用的规则依赖已保存动作，请在动作库恢复后重新预览。")}
+          </AlertBanner> :
+          <DryRun config={config} templates={templates} sample={sample} change={change} theme={theme} />}
+      </RuleEditorScroll>
     </Modal.Content>
   </Modal>;
 }
@@ -114,15 +121,9 @@ export function RuleImportExportModal({
   const primaryFill = primaryButtonFill(theme);
 
   const handleCopy = async () => {
-    try {
-      const clip = (globalThis as { navigator?: { clipboard?: { writeText?(value: string): Promise<void> } } }).navigator?.clipboard;
-      if (clip?.writeText) {
-        await clip.writeText(exportedJson);
-        toast.show(tx("已复制规则 JSON"), { variant: "success" });
-        return;
-      }
-    } catch { /* fallback */ }
-    toast.show(tx("当前环境不支持自动复制，请手动选择复制"), { variant: "info" });
+    const copied = await copyToClipboard(exportedJson);
+    toast.show(copied ? tx("已复制规则 JSON") : tx("当前环境不支持自动复制，请手动选择复制"),
+      { variant: copied ? "success" : "info" });
   };
 
   const result = importText.trim() ? parseImportedRulesConfig(importText, {

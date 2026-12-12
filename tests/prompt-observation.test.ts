@@ -37,6 +37,18 @@ async function setup(t: TestContext) {
   return { dir, config, get controller() { return controller; }, snapshot, sent, listeners, session, input, user, turn, reload };
 }
 
+test("a notification blocked by its hourly limit in a model chain has no action duration", async t => {
+  const f = await setup(t);
+  f.config.hookRules[0].actions.unshift({ type: "notify", target: "ops", text: "ready", maxPerHour: 1 });
+  assert.equal(await f.controller.hooks.reserveNotification("a", "next", 1), true);
+  await f.user("source");
+  const [record] = await f.controller.hooks.history("a");
+  assert.match(record.reason, /每小时上限/);
+  assert.equal(record.state, "skipped");
+  assert.ok(record.steps.every(step => step.durationMs === undefined && step.failed === undefined));
+  assert.deepEqual(f.sent, []);
+});
+
 test("lost prompt acknowledgement expires without replay; release needs matching evidence and the selected execution", async t => {
   const f = await setup(t);
   f.config.resumeObservationTimeoutMs = 15;
@@ -74,6 +86,25 @@ test("a correlated live terminal settles a prompt with a lost SDK reply and no l
   assert.equal(f.listeners.size, 0);
 });
 
+test("prompt duration uses the first terminal observation when the input is correlated after reload", async t => {
+  const f = await setup(t);
+  await f.user("source");
+  await f.turn("owned");
+  const read = async () => (await f.controller.hooks.history("a")).find(row => row.turnId === "source")!;
+  const pending = await read();
+  assert.equal(pending.state, "pending");
+  const submittedAt = pending.prompt?.submittedAt;
+  const observedAt = pending.prompt?.outcomes?.find(outcome => outcome.turnId === "owned")?.observedAt;
+  assert.ok(submittedAt !== undefined && observedAt !== undefined);
+
+  await f.reload();
+  f.input(f.sent[0], "owned");
+  await f.turn("owned");
+  const settled = await read();
+  assert.equal(settled.state, "confirmed");
+  assert.equal(settled.steps[0].durationMs, observedAt - submittedAt);
+});
+
 test("restart and manual cancel preserve prompt ownership, and a late correlated lifecycle still settles it", async t => {
   const f = await setup(t);
   await f.user("source");
@@ -82,10 +113,25 @@ test("restart and manual cancel preserve prompt ownership, and a late correlated
   await f.controller.cancel("a", f.session);
   const status = await f.controller.inspect("a", f.session);
   assert.equal(status.phase, "uncertain");
+  assert.ok(Number.isInteger((await f.controller.hooks.history("a"))[0].steps[0].durationMs));
   f.snapshot.activeTurn = { turnId: "owned", startedAt: null };
   await assert.rejects(() => f.controller.releaseWorkflow(f.session, status.incidentId));
   await f.turn("owned", "canceled");
-  assert.equal((await f.controller.hooks.history("a"))[0].state, "canceled");
+  const [canceled] = await f.controller.hooks.history("a");
+  assert.equal(canceled.state, "canceled");
+  assert.equal(canceled.steps[0].failed, undefined);
+  assert.equal(f.sent.length, 1);
+});
+
+test("a failed correlated prompt marks the failed step and leaves its successor unstarted", async t => {
+  const f = await setup(t);
+  f.config.hookRules[0].actions.push({ type: "continue", prompt: "never sent" });
+  await f.user("source");
+  f.input(f.sent[0], "owned");
+  await f.turn("owned", "failed");
+  const [row] = await f.controller.hooks.history("a");
+  assert.equal(row.state, "failed");
+  assert.deepEqual(row.steps.map(step => step.failed), [true, undefined]);
   assert.equal(f.sent.length, 1);
 });
 
@@ -103,7 +149,9 @@ test("on restart a pre-upgrade pending journal is matched to its daemon agent wi
   assert.equal((await f.controller.hooks.history("a"))[0].state, "uncertain");
   f.input(f.sent[0], "owned");
   await f.turn("owned");
-  assert.equal((await f.controller.hooks.history("a"))[0].state, "confirmed");
+  const [settled] = await f.controller.hooks.history("a");
+  assert.equal(settled.state, "confirmed");
+  assert.equal(settled.steps[0].durationMs, undefined);
   assert.equal(f.sent.length, 1);
 });
 
@@ -129,20 +177,38 @@ test("success chain waits for its own terminal turn, accepts its final prompt an
   ];
   const notes: string[] = [];
   f.session.appendNote = async (_id, text) => { notes.push(text); };
-  f.session.send = async (_text, id) => { f.sent.push(id); f.input(id, "auto-" + f.sent.length); };
+  let sdkDelayMs = 0;
+  f.session.send = async (_text, id) => {
+    f.sent.push(id); f.input(id, "auto-" + f.sent.length);
+    if (f.sent.length === 2) {
+      const sentAt = Date.now();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      sdkDelayMs = Date.now() - sentAt;
+    }
+  };
   await f.user("source");
   assert.equal(f.sent.length, 1);
+  const [pending] = await f.controller.hooks.history("a");
+  assert.deepEqual(pending.steps.map(step => step.durationMs), [undefined, undefined, undefined]);
+  const waitingAt = Date.now();
   await f.turn("unrelated");
   assert.equal(f.sent.length, 1);
   assert.deepEqual(notes, []);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const terminalAt = Date.now();
   await f.turn("auto-1");
   assert.deepEqual(notes, ["after first"]);
   assert.equal(f.sent.length, 2);
+  const accepted = (await f.controller.hooks.history("a")).find(r => r.turnId === "source")?.steps[2].durationMs;
+  assert.ok(accepted !== undefined && accepted >= sdkDelayMs);
   assert.equal(await f.turn("auto-1"), true);
   assert.equal(await f.turn("auto-2"), true);
   const row = (await f.controller.hooks.history("a")).find(r => r.turnId === "source")!;
   assert.equal(row.state, "confirmed");
   assert.equal(row.steps[0].state, "自动轮次已完成");
+  assert.ok(row.steps[0].durationMs !== undefined && row.steps[0].durationMs >= terminalAt - waitingAt);
+  assert.ok(Number.isInteger(row.steps[1].durationMs));
+  assert.equal(row.steps[2].durationMs, accepted);
   assert.equal(row.steps[2].state, "SDK 已接收，未等待轮次结束");
   assert.equal(row.steps[2].submission, "accepted");
   assert.equal(await f.controller.hooks.prompts.pending("a"), undefined);
@@ -201,6 +267,24 @@ test("a completed user turn may compact before sending one model prompt", async 
   assert.deepEqual(commands, ["/compact", "resume"], row.reason);
   assert.equal(row.state, "confirmed");
   assert.deepEqual(row.steps.map(step => step.submission), ["accepted", "accepted"]);
+  assert.ok(row.steps.every(step => Number.isInteger(step.durationMs) && step.durationMs! >= 0));
+});
+
+test("a compact action with no command records no submission duration", async t => {
+  const f = await setup(t);
+  f.config.hookRules[0].actions = [{ type: "compact" }];
+  f.session.commands = async () => false;
+  await f.user("source");
+  const deadline = Date.now() + 3000;
+  let [row] = await f.controller.hooks.history("a");
+  while (row.state === "pending" && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 3));
+    [row] = await f.controller.hooks.history("a");
+  }
+  assert.match(row.reason, /未提供 compact 命令/);
+  assert.equal(row.steps[0].durationMs, undefined);
+  assert.equal(row.steps[0].failed, undefined);
+  assert.deepEqual(f.sent, []);
 });
 
 for (const enabled of [true, false]) test(`accepted followup failures after a reload remain automatic with plugin enabled=${enabled}`, async t => {

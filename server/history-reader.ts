@@ -2,6 +2,10 @@ import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { executionSchema, type Execution } from "../shared/hook-actions";
+import {
+  historyFacets, historyFacetsSchema, matchesHistoryFacets, matchesHistoryTime,
+  type HistoryFacets, type HistoryFilter,
+} from "../shared/history-filter";
 import type { HistoryPage } from "../shared/contracts";
 import { hash, Store, writeAtomic } from "./store";
 import { readJson } from "./prompt-tracker";
@@ -23,6 +27,7 @@ type HistoryIndexEntry = FileFingerprint & {
   valid: boolean;
   startedAt?: number;
   updatedAt?: number;
+  facets?: HistoryFacets;
 };
 
 type CachedRecordEntry = {
@@ -31,6 +36,7 @@ type CachedRecordEntry = {
   startedAt?: number;
   updatedAt?: number;
   record: Execution | null;
+  facets?: HistoryFacets;
 };
 
 type RecordCandidate = {
@@ -54,6 +60,7 @@ const historyIndexEntrySchema = z.object({
   valid: z.boolean(),
   startedAt: z.number().finite().optional(),
   updatedAt: z.number().finite().optional(),
+  facets: historyFacetsSchema.optional(),
 });
 
 const historyIndexFileSchema = z.object({
@@ -61,10 +68,21 @@ const historyIndexFileSchema = z.object({
   entries: z.record(z.string().min(1), historyIndexEntrySchema),
   checksum: z.string().regex(/^[a-f0-9]{64}$/),
 });
-const cursorSchema = z.object({ version: z.literal(1), agentHash: z.string(), startedAt: z.number().finite(), key: z.string() });
+const cursorSchema = z.object({
+  version: z.literal(1), agentHash: z.string(), startedAt: z.number().finite(), key: z.string(),
+  filterKey: z.string().optional(),
+});
 type PagePosition = { startedAt: number; key: string };
 type HistoryRow = PagePosition & { record: Execution };
 type PageRead = { partial: boolean };
+type RecordsOptions = {
+  limit?: number;
+  source?: string;
+  after?: PagePosition;
+  rebuild?: boolean;
+  page?: PageRead;
+  filter?: HistoryFilter;
+};
 
 // Only retry I/O failures. Deleted files and invalid JSON have distinct semantics.
 async function retryRead<T>(read: () => Promise<T>): Promise<T> {
@@ -80,7 +98,7 @@ const comparePosition = (a: PagePosition, b: PagePosition) => b.startedAt - a.st
 function cacheEntry(fingerprint: FileFingerprint, outcome: RecordReadOutcome): CachedRecordEntry | undefined {
   if (outcome.status === "valid") {
     const { record } = outcome;
-    return { fingerprint, valid: true, startedAt: record.startedAt, updatedAt: record.updatedAt, record };
+    return { fingerprint, valid: true, startedAt: record.startedAt, updatedAt: record.updatedAt, record, facets: historyFacets(record) };
   }
   return outcome.status === "invalid" ? { fingerprint, valid: false, record: null } : undefined;
 }
@@ -186,6 +204,7 @@ export class HistoryReader {
       if (entry.valid) {
         diskEntry.startedAt = entry.startedAt;
         diskEntry.updatedAt = entry.updatedAt;
+        diskEntry.facets = entry.facets;
       }
       entries[file] = diskEntry;
     }
@@ -198,21 +217,21 @@ export class HistoryReader {
     }
   }
   /** Reads up to `limit` newest valid execution records using a two-tier stat-verified cache and external disk index. */
-  private async records(directory: string, limit = 20, source = "", after?: PagePosition, rebuild = false,
-    page: PageRead = { partial: false }): Promise<HistoryRow[]> {
+  private async records(directory: string, options: RecordsOptions = {}): Promise<HistoryRow[]> {
     const group = this.activeReads.get(directory) ?? { readers: 0 };
     this.activeReads.set(directory, group);
     group.readers++;
     try {
-      return await this.readRecords(directory, limit, source, after, rebuild, group, page);
+      return await this.readRecords(directory, group, options);
     } finally {
       group.readers--;
       if (group.readers === 0 && this.activeReads.get(directory) === group) this.activeReads.delete(directory);
     }
   }
 
-  private async readRecords(directory: string, max: number, source: string, after: PagePosition | undefined,
-    rebuild: boolean, readGroup: { readers: number }, page: PageRead): Promise<HistoryRow[]> {
+  private async readRecords(directory: string, readGroup: { readers: number }, {
+    limit: max = 20, source = "", after, rebuild = false, page = { partial: false }, filter,
+  }: RecordsOptions): Promise<HistoryRow[]> {
     let allFiles: string[];
     try {
       allFiles = await retryRead(() => readdir(directory));
@@ -249,6 +268,7 @@ export class HistoryReader {
             startedAt: entry.startedAt,
             updatedAt: entry.updatedAt,
             record: null,
+            facets: entry.facets,
           });
         }
         if (currentGroup === readGroup) this.setRecordCache(directory, memMap);
@@ -334,12 +354,17 @@ export class HistoryReader {
       while (index < candidates.length && recent.length + toFetch.length < max && toFetch.length < HISTORY_READ_BATCH_SIZE) {
         const candidate = candidates[index++];
         if (after && comparePosition(position(candidate), after) <= 0) continue;
+        if (filter && !matchesHistoryTime(candidate.startedAt, filter)) continue;
         const entry = memMap.get(candidate.file);
-        if (entry?.valid && entry.record && sameFingerprint(entry.fingerprint, candidate.fingerprint)) {
-          recent.push({ ...position(candidate), record: entry.record });
-        } else {
-          toFetch.push(candidate);
+        if (entry?.valid && sameFingerprint(entry.fingerprint, candidate.fingerprint)) {
+          // Old indexes can lack facets. Read the candidate to resolve those filters.
+          if (filter && entry.facets && !matchesHistoryFacets(entry.facets, filter)) continue;
+          if (entry.record) {
+            recent.push({ ...position(candidate), record: entry.record });
+            continue;
+          }
         }
+        toFetch.push(candidate);
       }
       if (!toFetch.length) continue;
       const fetched = await Promise.all(toFetch.map(async candidate => ({
@@ -352,11 +377,13 @@ export class HistoryReader {
         const next = cacheEntry(candidate.fingerprint, outcome);
         if (next) {
           memMap.set(candidate.file, next);
-          if (!prev || prev.valid !== next.valid || prev.startedAt !== next.startedAt || prev.updatedAt !== next.updatedAt) dirty = true;
+          if (!prev || prev.valid !== next.valid || prev.startedAt !== next.startedAt || prev.updatedAt !== next.updatedAt ||
+            (next.facets && !prev.facets)) dirty = true;
         } else if (outcome.status === "enoent" && memMap.delete(candidate.file)) dirty = true;
         if (outcome.status === "valid") {
           const { record } = outcome;
           const row = { ...position({ file: candidate.file, startedAt: record.startedAt }), record };
+          if (filter && (!matchesHistoryTime(row.startedAt, filter) || !matchesHistoryFacets(historyFacets(record), filter))) continue;
           if (!after || comparePosition(row, after) > 0) recent.push(row);
         }
       }
@@ -373,22 +400,25 @@ export class HistoryReader {
   async history(agent: string, limit = 20) {
     const max = this.clampHistoryLimit(limit);
     const [hooks, recovery] = await Promise.all([
-      this.records(join(this.store.directory, "hooks", hash(agent), "runs"), max),
-      this.records(join(this.store.directory, "history", hash(agent)), max),
+      this.records(join(this.store.directory, "hooks", hash(agent), "runs"), { limit: max }),
+      this.records(join(this.store.directory, "history", hash(agent)), { limit: max }),
     ]);
     return [...hooks, ...recovery]
       .sort((a, b) => b.startedAt - a.startedAt || b.record.updatedAt - a.record.updatedAt)
       .slice(0, max).map(row => row.record);
   }
   /** Keyset pagination: status/updatedAt changes never move a record across a page boundary. */
-  async page(agent: string, options: { limit?: number; cursor?: string; rebuild?: boolean } = {}): Promise<HistoryPage> {
+  async page(agent: string, options: { limit?: number; cursor?: string; rebuild?: boolean; filter?: HistoryFilter } = {}): Promise<HistoryPage> {
     const max = this.clampHistoryLimit(options.limit);
     const agentHash = hash(agent);
+    const { ruleId, event, state, from, to } = options.filter ?? {};
+    const filterJson = JSON.stringify({ ruleId, event, state: state === "all" ? undefined : state, from, to });
+    const filterKey = filterJson === "{}" ? undefined : hash(filterJson);
     let after: PagePosition | undefined;
     if (options.cursor) {
       try {
         const parsed = cursorSchema.parse(JSON.parse(Buffer.from(options.cursor, "base64url").toString("utf8")));
-        if (parsed.agentHash !== agentHash) throw new Error();
+        if (parsed.agentHash !== agentHash || parsed.filterKey !== filterKey) throw new Error();
         after = parsed;
       } catch { throw new Error("历史分页游标无效，请刷新记录"); }
     }
@@ -401,13 +431,21 @@ export class HistoryReader {
     }
     // An unreadable file may sort before any returned row. Never advance past that gap.
     const read = { partial: false };
-    const rows = (await Promise.all(directories.map((directory, i) => this.records(directory, max + 1, `${i}/`, after, options.rebuild, read)))).flat().sort(comparePosition);
+    const reads = directories.map((directory, i) => this.records(directory, {
+      limit: max + 1,
+      source: `${i}/`,
+      after,
+      rebuild: options.rebuild,
+      page: read,
+      filter: filterKey ? options.filter : undefined,
+    }));
+    const rows = (await Promise.all(reads)).flat().sort(comparePosition);
     const page = rows.slice(0, max);
     if (read.partial) return { records: page.map(row => row.record), nextCursor: null, partial: true };
     const last = page[page.length - 1];
     return {
       records: page.map(row => row.record),
-      nextCursor: rows.length > max && last ? Buffer.from(JSON.stringify({ version: 1, agentHash, startedAt: last.startedAt, key: last.key })).toString("base64url") : null,
+      nextCursor: rows.length > max && last ? Buffer.from(JSON.stringify({ version: 1, agentHash, startedAt: last.startedAt, key: last.key, filterKey })).toString("base64url") : null,
     };
   }
 }

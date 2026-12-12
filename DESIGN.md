@@ -21,6 +21,9 @@
 | `index.client.tsx`、`client/` | 设置屏（`settings.tsx`）、独立执行保护表单（`execution-guards.tsx`）、弹窗（`settings-modals.tsx`）、共享动作链管理与绑定、规则/条件/动作/目标编辑器、选项与悬浮说明、排序、Agent 面板与时间线渲染 |
 | `client/host-i18n.tsx`、`client/i18n.tsx`、`shared/i18n*.ts` | 使用固定 SDK 0.17.4 的语言订阅和注册消息引用，为各 surface 提供独立语言上下文；显示标签翻译与用户参数分开组合 |
 | `client/settings-draft.ts`、`client/hook-editor-state.ts`、`client/status-classification.ts`、`client/webhook-test-guard.ts` | 表单草稿协调、规则筛选/复制与动作解绑、历史结果分类、Webhook 测试配置签名与迟到响应隔离 |
+| `shared/rule-explanation.ts`、`client/rule-explanation.tsx` | 基于当前样例解释共享匹配器的结果，保留失效引用以供排查，区分首条命中与独立到期 |
+| `shared/execution-classification.ts`、`shared/history-filter.ts`、`server/step-duration.ts` | 复用执行状态分类，按开始时间和筛选条件分页，按现有写入边界保存步骤耗时 |
+| `client/history-controls.tsx`、`client/history-diagnostics.ts` | 本地时间范围解析、筛选与诊断摘要的字段白名单 |
 | `preview/`、`tests/` | 独立 H5 设置预览（不打包进插件）；单元测试、浏览器回归、无 `node_modules` 干净安装测试（`tests/install-smoke.ts`）与隔离 daemon 冒烟测试（`tests/daemon-smoke.ts`、`tests/fake-codex.mjs`） |
 
 ## 2. 默认失败恢复流程与状态机
@@ -80,7 +83,7 @@
 - **保存边界**：弹窗「应用到草稿」不持久化，最终「保存规则」才写入。内联步骤保留稳定 `stepId`；从已保存动作转为内联时深拷贝当前参数并移除引用，不改动作库。规则副本默认停用，ID 避开两类规则及保留的高版本条目。失败规则与事件规则的撤销删除均按当前两类规则和保留 ID 检查冲突；冲突时保留撤销项。筛选仅改变可见列表，排序位置始终基于完整列表；有筛选时禁用拖动，仍可轻点或用键盘选择位置。
 - **设置协调**：压缩等待与高级执行保护分别维护草稿和保存基线。高级参数按字段比较本地、基线与远端：未改字段接收远端，远端追平本地时清除未保存标记，仅同字段发生不同修改时保留冲突。「采用最新值」只替换冲突字段，保存使用当前修订和合并后的其他值。
 - **Webhook 测试**：`targets.test-webhook` 与正式投递共用七种方法及 JSON/文本/表单正文构造，GET/HEAD 无正文；环境变量、Header、幂等键及拒绝 3xx 的语义一致。返回状态码、耗时和固定分类的网络错误，不回显连接凭据。客户端配置签名包含正文格式并区分空正文、JSON `null` 与无效 JSON；配置变化和新请求会使旧结果或迟到响应失效。设置存储 v9 迁移对旧目标 Header 按大小写不敏感的最后项覆盖语义归一化，再执行重复名称校验。
-- **展示语义**：历史面板区分真正完成、SDK 已接收、人工解除、结果未知及请求已结束，并按该分类筛选；`settled` 不直接等同动作成功。预览匹配只运行共享匹配与参数解析，常用字段优先，其他事件字段折叠并提供工作区快速选择。
+- **展示语义**：历史面板区分真正完成、SDK 已接收、人工解除、结果未知及请求已结束，并按该分类筛选。`settled` 不直接等同动作成功。筛选先于分页，游标绑定会话、筛选条件与稳定排序位置。旧版无筛选游标继续可用。历史索引可附带规则标识、事件和状态分类，缺少这些字段时从原记录读取并补齐。预览匹配只运行共享匹配与参数解析，常用字段优先，其他事件字段折叠并提供工作区快速选择。
 
 ### v0.1.8 的一致性约束
 

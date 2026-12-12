@@ -3,6 +3,7 @@ import { z } from "zod";
 import { DEFINITION_VERSION, definitionVersion, versionedCatalog } from "./catalog-version";
 import { migrateLegacyParameters } from "./value-spec";
 import { DEFAULT_RECOVERY_RULES, recoveryRulesSchema } from "./rules";
+import { historyFilterSchema } from "./history-filter";
 
 import { actionListSchema, hookRuleSchema, targetSchema, executionSchema, validateBindings } from "./hook-actions";
 
@@ -163,6 +164,7 @@ export const historyPageRpc = defineRpc({
     limit: z.number().int().min(1).max(200).optional(),
     cursor: z.string().min(1).max(2048).optional(),
     rebuild: z.boolean().optional(),
+    filter: historyFilterSchema.optional(),
   }),
   output: historyPageSchema,
 });

@@ -1,3 +1,4 @@
+import { matchesHistoryFilter } from "../../../shared/history-filter";
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -9,11 +10,13 @@ const callRpc = input => new Promise((resolve, reject) => requests.push({ input,
 const readHistory = async () => host.history;
 const readHistoryPage = async (input = {}) => {
   host.historyCalls.push(input);
+  if (host.rebuildError && input.rebuild) throw new Error("fixture: rebuild failed");
+  const rows = host.history.filter(row => matchesHistoryFilter(row, input.filter));
   const start = input.rebuild ? 0 : Number(input.cursor ?? 0);
   const limit = input.limit ?? 20;
   const end = start + limit;
-  if (host.partial) return { records: host.history.slice(start, end), nextCursor: null, partial: true };
-  return { records: host.history.slice(start, end), nextCursor: end < host.history.length ? String(end) : null };
+  if (host.partial) return { records: rows.slice(start, end), nextCursor: null, partial: true };
+  return { records: rows.slice(start, end), nextCursor: end < rows.length ? String(end) : null };
 };
 export const useRpc = contract => contract.name === "hooks.history" ? readHistory : contract.name === "hooks.history-page" ? readHistoryPage : callRpc;
 export const useWorkspaces = () => [];

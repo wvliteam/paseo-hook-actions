@@ -83,6 +83,8 @@ test("creation instructions are scoped to interactive creation and never queue a
   const result = await runner.open(request);
   assert.deepEqual(result?.appendSystemPrompt, ["existing", "Hello task"]);
   assert.deepEqual((await runner.open(result!))?.appendSystemPrompt, result?.appendSystemPrompt);
+  const [execution] = await runner.history("a");
+  assert.ok(Number.isInteger(execution.steps[0].durationMs) && execution.steps[0].durationMs! >= 0);
   for (const patch of [{ reason: "resume" }, { reason: "import" }, { purpose: "history" }, { workspaceId: "B" }, { background: true }] as const)
     assert.equal(await runner.open({ ...request, ...patch }), undefined);
 });

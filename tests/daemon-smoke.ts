@@ -11,7 +11,7 @@ import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { createPaseoApi } from "@getpaseo/client";
 import type { Execution } from "../shared/hook-actions";
 import { CUSTOM_METADATA_PREFIX, CUSTOM_STATUS_KEY } from "../shared/plugin-id";
-import { PLUGIN_ID, STATUS_KEY, settingsSchema } from "../shared/contracts";
+import { PLUGIN_ID, STATUS_KEY, settingsSchema, type HistoryPage } from "../shared/contracts";
 import { actionTemplates } from "../shared/action-templates";
 
 const home = await mkdtemp(join(tmpdir(), "paseo-recovery-daemon-"));
@@ -153,6 +153,16 @@ try {
   ]);
   assert.equal(chain.steps[1].observation?.outcome, "completed");
   assert.equal(chain.steps[2].observation?.outcome, undefined);
+  const filter = { ruleId: "success-chain", event: "completed", from: chain.startedAt, to: chain.startedAt };
+  const filteredHistory = (state: string) => daemon.invokePluginRpc(PLUGIN_ID, "hooks.history-page", {
+    agentId: agent.id, filter: { ...filter, state }, limit: 1,
+  }) as Promise<HistoryPage>;
+  const accepted = await filteredHistory("settled");
+  assert.deepEqual(accepted.records.map(row => row.id), [chain.id]);
+  assert.equal(accepted.nextCursor, null);
+  assert.ok(accepted.records[0].steps.every(step => step.durationMs !== undefined && step.durationMs >= 0));
+  assert.deepEqual((await filteredHistory("confirmed")).records, []);
+  console.log("PASS: paged RPC filters by rule, event, inclusive start time and acceptance status with step timings");
   let commands: string[] = [];
   for (let i = 0; i < 40; i++) {
     commands = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line).method).slice(finalMethods.length)

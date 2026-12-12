@@ -1,6 +1,6 @@
 import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginSettingsState } from "@getpaseo/plugin/server";
-import { actionTemplates, resolveShortcutSettings, viewTemplates, type ActionTemplate } from "../shared/action-templates";
+import { actionTemplates, executableRules, hasShortcutReference, resolveShortcutSettings, viewTemplates, type ActionTemplate } from "../shared/action-templates";
 import { preferences, viewRecovery, type RecoverySettings } from "../shared/contracts";
 
 export type SettingsReadState =
@@ -16,18 +16,7 @@ export interface SettingsSource<State> {
   subscribe(listener: (state: State) => void | Promise<void>): PluginCleanup;
 }
 
-type ExecutableConfig = Pick<RecoverySettings, "enabled" | "rules" | "hookRules" | "actionLists">;
-
-function executableRules(config: ExecutableConfig) {
-  return config.enabled ? [...config.rules, ...config.hookRules].filter(rule => rule.enabled) : [];
-}
-
-/** Only dependencies consumed by enabled rules can make automatic execution unsafe. */
-export function hasShortcutReference(config: ExecutableConfig): boolean {
-  const lists = new Map(config.actionLists.map(list => [list.id, list]));
-  return executableRules(config).some(rule =>
-    (lists.get(rule.actionListId ?? "")?.actions ?? rule.actions).some(action => Boolean(action.shortcutId)));
-}
+export { hasShortcutReference } from "../shared/action-templates";
 
 /**
  * Coordinates recovery settings and the action template library so unavailable or non-ready library

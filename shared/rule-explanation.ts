@@ -1,0 +1,139 @@
+import { resolveShortcutSettings, type ActionTemplate } from "./action-templates";
+import { matchConditions } from "./conditions";
+import { conditionValueIssue, readField, testPredicate, type Facts, type HookEvent, type Predicate } from "./event-catalog";
+import { PERMISSION_FIELDS_VERSION } from "./event-projection";
+import { errorCodes } from "./error";
+import {
+  actionChainIssue, customFieldKeysFromConfig, eventFields, failureFields, hookActions, hookSkipReason, missingActionTargetId,
+  resolveFailure, type HookAction, type HookConfig, type HookRule,
+} from "./hook-actions";
+import { evaluateRecoveryRule, matchesRuleError, type RecoveryRule, type RuleSample } from "./rules";
+
+export type PreviewTiming = HookEvent | "failed";
+type PreviewRule = RecoveryRule | HookRule;
+type ConditionFailure = {
+  group: number;
+  position: number;
+  predicate: Predicate;
+  reason: "comparison" | "missing" | "unavailable" | "invalid" | "invalid-condition" | "error-code-evidence";
+};
+type PreviewIssue =
+  | { kind: "named-action"; shortcutId: string; actionListId?: string; reason: string }
+  | { kind: "shared-list"; id: string }
+  | { kind: "target"; id: string }
+  | { kind: "action-config"; reason: string };
+type RuleEvaluation = { reason?: string; conditionFailures?: ConditionFailure[]; legacyMismatch?: "code" | "message" };
+type PreviewRuleIdentity = Pick<PreviewRule, "id" | "displayName">;
+export type RulePreviewRow = PreviewRuleIdentity & (
+  | ({ status: "skipped" } & RuleEvaluation)
+  | { status: "invalid"; issue: PreviewIssue }
+  | { status: "first" | "due"; reason?: string }
+  | { status: "shadowed"; winnerId: string; reason?: string }
+);
+
+// The runtime matcher decides eligibility. Inspect the first failed comparison
+// in each OR group using the same predicate evaluator.
+function firstFailures(groups: Predicate[][], matches: (test: Predicate) => boolean, facts: Facts, event: PreviewTiming, failureText?: string) {
+  return groups.flatMap((group, groupIndex): ConditionFailure[] => {
+    const index = group.findIndex(test => !matches(test));
+    if (index === -1) return [];
+    const predicate = group[index];
+    const legacy = event === "failed" && ["provider", "error.code", "error.message"].includes(predicate.field);
+    const field = readField(event, predicate.field, facts);
+    // Test the error text alone through the same matcher that checks whole code tokens.
+    if (failureText !== undefined && predicate.field === "error.code" && predicate.op === "not_equal" &&
+        matchConditions([[{ ...predicate, op: "equal" }]], "", failureText, [])) {
+      return [{ group: groupIndex + 1, position: index + 1, predicate, reason: "error-code-evidence" }];
+    }
+    const reason = !legacy && conditionValueIssue(predicate) ? "invalid-condition" :
+      field.status === "value" ? "comparison" : field.status;
+    return [{ group: groupIndex + 1, position: index + 1, predicate, reason }];
+  });
+}
+
+function evaluateFailure(rule: RecoveryRule, sample: RuleSample, facts: Facts): RuleEvaluation & { matches: boolean } {
+  const result = evaluateRecoveryRule(rule, sample.provider, [sample.error], sample.workspaceId, facts);
+  if (result.reason === "没有条件组通过" && rule.conditions) {
+    const codes = [...errorCodes(sample.error)];
+    return { ...result, conditionFailures: firstFailures(rule.conditions,
+      test => matchConditions([[test]], sample.provider, sample.error.message, codes, facts), facts, "failed", sample.error.message) };
+  }
+  if (result.reason === "错误码或文本条件不匹配") {
+    const codesOnly = { ...rule, trigger: { ...rule.trigger, messageContains: [] } };
+    return { ...result, legacyMismatch: matchesRuleError(codesOnly, sample.error) ? "message" : "code" };
+  }
+  return result;
+}
+
+function evaluateHook(rule: HookRule, sample: RuleSample, facts: Facts, lists: HookConfig["actionLists"]): RuleEvaluation & { matches: boolean } {
+  const { provider, workspaceId } = sample;
+  const reason = hookSkipReason(rule, rule.event, provider, workspaceId, facts, lists);
+  if (reason && reason !== "条件未命中") return { matches: false, reason };
+  const values = { ...facts, provider, "workspace.id": workspaceId };
+  const matches = (test: Predicate) => testPredicate(test, values, rule.event);
+  if (reason) return { matches: false, reason, conditionFailures: firstFailures(rule.tests ?? [], matches, values, rule.event) };
+  const groupIndex = rule.tests?.findIndex(group => group.every(matches)) ?? -1;
+  return { matches: true, reason: groupIndex >= 0 ? `条件组 ${groupIndex + 1} 通过` : undefined };
+}
+
+function previewActions(rule: PreviewRule, config: HookConfig): { actions: HookAction[] } | { issue: PreviewIssue } {
+  if (rule.actionListId && !config.actionLists.some(list => list.id === rule.actionListId)) {
+    return { issue: { kind: "shared-list", id: rule.actionListId } };
+  }
+  const event = "event" in rule ? rule.event : "failed";
+  let actions: HookAction[];
+  try {
+    actions = "event" in rule ? hookActions(rule, config.actionLists) : resolveFailure(rule, config.actionLists).actions;
+  } catch {
+    return { issue: { kind: "action-config", reason: "共享动作链与失败规则不兼容" } };
+  }
+  const targets = config.targets ?? [];
+  for (const action of actions) {
+    const id = missingActionTargetId(action, targets);
+    if (id !== undefined) return { issue: { kind: "target", id } };
+  }
+  const reason = actions.length ? actionChainIssue(event, actions, rule.workspaceIds, targets, true) : "至少需要一个动作";
+  return reason ? { issue: { kind: "action-config", reason } } : { actions };
+}
+
+export function explainRuleSample(config: HookConfig, templates: readonly ActionTemplate[], event: PreviewTiming, sample: RuleSample, extra: Facts = {}) {
+  const { values, issues } = resolveShortcutSettings(config, templates);
+  const candidates = event === "failed" ? config.rules : config.hookRules;
+  const resolvedRules = new Map((event === "failed" ? values.rules : values.hookRules).map(rule => [rule.id, rule]));
+  const issuesByRule = new Map(issues.filter(issue => issue.ruleId).map(issue => [issue.ruleId, issue]));
+  const independent = event === "slowTurn" || event === "slowRequest";
+  const facts: Facts = event === "failed" ? { ...failureFields(sample), ...extra } : {
+    ...eventFields(sample),
+    "$requestFieldsVersion": PERMISSION_FIELDS_VERSION,
+    ...(event === "completed" || event === "canceled" ? { "outcome.kind": event } : {}),
+    ...extra,
+  };
+  const background = readField(event, "agent.background", facts);
+  const backgroundTimeout = independent && background.status === "value" && background.value === true;
+  const firing: { id: string; actions: HookAction[] }[] = [];
+  let matchCount = 0;
+  const rows = candidates.map((original): RulePreviewRow => {
+    const { id, displayName } = original;
+    const identity = { id, displayName };
+    if (!original.enabled) return { ...identity, status: "skipped", reason: "已停用" };
+    if ("event" in original && original.event !== event) return { ...identity, status: "skipped", reason: "事件不匹配" };
+    if (backgroundTimeout) return { ...identity, status: "skipped", reason: "后台会话跳过超时提醒" };
+    const binding = issuesByRule.get(id);
+    if (binding) {
+      const { shortcutId, actionListId, reason } = binding;
+      return { ...identity, status: "invalid", issue: { kind: "named-action", shortcutId, actionListId, reason } };
+    }
+    const rule = resolvedRules.get(id) ?? original;
+    const preview = previewActions(rule, values);
+    if ("issue" in preview) return { ...identity, status: "invalid", issue: preview.issue };
+    const { matches, ...evaluation } = "event" in rule ? evaluateHook(rule, sample, facts, values.actionLists) : evaluateFailure(rule, sample, facts);
+    if (!matches) return { ...identity, ...evaluation, status: "skipped" };
+    matchCount++;
+    const winner = firing[0];
+    if (!independent && winner) return { ...identity, status: "shadowed", winnerId: winner.id, reason: evaluation.reason };
+    firing.push({ id, actions: preview.actions });
+    return { ...identity, status: independent ? "due" : "first", reason: evaluation.reason };
+  });
+  const customFields = [...new Set([...customFieldKeysFromConfig(config), ...customFieldKeysFromConfig(values)])];
+  return { rows, firing, matchCount, independent, facts, customFields };
+}

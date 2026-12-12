@@ -2,13 +2,14 @@ import { completionFor } from "../shared/action-bindings";
 import type { RecoverySettings } from "../shared/contracts";
 import { type Execution, type HookAction } from "../shared/hook-actions";
 import { isCompactAction, isSessionUpdate } from "../shared/rules";
-import { performSessionUpdate } from "./feedback";
+import { NOTIFY_QUOTA_EXCEEDED, performSessionUpdate } from "./feedback";
 import { isCompletePage, messageIds, type Model, PromptTracker } from "./prompt-tracker";
 import { assertIdle, assertUsable, bounded, latestInput, sessionConfigHash } from "./recovery";
 import type { Store } from "./store";
-import { DeliveryUncertain, type Session } from "./types";
+import { ActionFailed, DeliveryUncertain, type Session } from "./types";
+import { recordPromptDuration, startStepTimer } from "./step-duration";
 
-export type OwnedCompact = (session: Session, delivery: string, signal: AbortSignal, eligible: () => Promise<boolean>) => Promise<void>;
+export type OwnedCompact = (session: Session, delivery: string, signal: AbortSignal, eligible: () => Promise<boolean>, startTimer?: () => () => void) => Promise<void>;
 
 type SuccessContext = {
   session: Session;
@@ -53,11 +54,14 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
   let release = owned;
   let keepPending = false;
   let step = row.steps[index];
+  let finishStep: ReturnType<typeof startStepTimer> | undefined;
   const stop = async (error: unknown) => {
+    finishStep?.();
     row.state = error instanceof DeliveryUncertain ? "uncertain" : signal.aborted ? "canceled" : "skipped";
     row.reason = error instanceof Error ? error.message : "成功规则执行中止";
     if (error instanceof DeliveryUncertain) step.submission = "unknown";
     else delete step.submission;
+    if (error instanceof ActionFailed) step.failed = true;
     step.state = error instanceof DeliveryUncertain ? row.reason : "未提交";
     tracker.cancelNext(agent);
     await c.save(row);
@@ -71,6 +75,7 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
     for (; index < c.actions.length; index++) {
       const action = c.actions[index];
       step = row.steps[index];
+      finishStep = undefined;
       const delivery = "hook-" + row.id + "-" + step.stepId;
       step.deliveryId = row.deliveryId = delivery;
       delete row.prompt;
@@ -108,6 +113,7 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
           tracker.continueAfter(agent, delivery, (m, r) => c.runForAgent(s => runSuccessChain(c, m, r, next, s)));
         }
         keepPending = true;
+        row.prompt.submittedAt = Date.now();
         try { await bounded(session.send(action.prompt, delivery), signal, Math.min(15000, current.resumeObservationTimeoutMs)); }
         catch { row.reason = step.state = "提交结果待确认"; await c.save(row); return; }
         step.submission = "accepted";
@@ -115,6 +121,7 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
           row.reason = step.state = "已提交，等待轮次结果";
           await c.save(row); return;
         }
+        recordPromptDuration(row, step);
         keepPending = false; tracker.close(agent, row.id);
         step.state = "SDK 已接收，未等待轮次结束";
       } else if (isCompactAction(action)) {
@@ -131,7 +138,7 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
               step.observation = { epoch: page.epoch, baselineSeq: page.window.maxSeq };
               step.submission = "unknown"; await c.save(row);
               return !activeSignal.aborted && !!await c.current();
-            });
+            }, () => startStepTimer(step));
             step.submission = "accepted"; step.state = row.reason = "压缩已完成";
             row.state = index + 1 === c.actions.length ? "confirmed" : "pending";
             await c.save(row);
@@ -148,10 +155,15 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
         }));
         return;
       } else if (isSessionUpdate(action)) {
+        if (action.type === "notify" && action.maxPerHour !== undefined && !await c.reserveNotify(action.maxPerHour)) {
+          throw new Error(NOTIFY_QUOTA_EXCEEDED);
+        }
+        finishStep = startStepTimer(step);
         step.state = await performSessionUpdate(action, {
           session, delivery, config: current, signal, event: "completed", agentId: agent,
-          workspaceId: c.workspace, append: c.append, reserveNotify: c.reserveNotify,
+          workspaceId: c.workspace, append: c.append,
         });
+        finishStep();
         step.submission = "accepted";
       } else throw new Error("成功事件的动作无效");
 

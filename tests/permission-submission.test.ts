@@ -52,7 +52,7 @@ for (const change of ["disable and re-enable", "unrelated rule"] as const) {
     const f = await fixture(t, { hookRules: [rule("permission", { type: "permission", decision: "allow" })] });
     const dispatch = f.runner.dispatch.bind(f.runner);
     f.runner.dispatch = (event, target, identity, facts, perform) => dispatch(event, target, identity, facts,
-      (action, delivery, config, signal, beforePermission) => perform(action, delivery, config, signal, async attempt => {
+      (action, delivery, config, signal, beforePermission, startSubmissionTimer) => perform(action, delivery, config, signal, async attempt => {
         await beforePermission(attempt);
         f.onNextSettingsRead(() => {
           if (change === "disable and re-enable") {
@@ -64,11 +64,13 @@ for (const change of ["disable and re-enable", "unrelated rule"] as const) {
           }
           f.runtime.settingsChanged(f.config);
         });
-      }));
+      }, startSubmissionTimer));
     await f.runtime.permission({ agent, request: f.request });
     const [record] = await f.runner.history(agent.id);
     assert.equal(f.responses.length, change === "unrelated rule" ? 1 : 0);
     assert.equal(record.permission?.submission, change === "unrelated rule" ? "accepted" : "not_sent");
+    if (change === "unrelated rule") assert.ok(Number.isInteger(record.steps[0].durationMs));
+    else assert.equal(record.steps[0].durationMs, undefined);
   });
 }
 
@@ -77,18 +79,20 @@ test("a final resolution arriving during permission checks stops the automatic r
   const dispatch = f.runner.dispatch.bind(f.runner);
   let resolution: Promise<void> | undefined;
   f.runner.dispatch = (event, target, identity, facts, perform) => dispatch(event, target, identity, facts,
-    (action, delivery, config, signal, beforePermission) => perform(action, delivery, config, signal, async attempt => {
+    (action, delivery, config, signal, beforePermission, startSubmissionTimer) => perform(action, delivery, config, signal, async attempt => {
       await beforePermission(attempt);
       f.onNextSettingsRead(() => {
         resolution = f.runtime.resolved({ agent, requestId: identity, resolution: { behavior: "deny" } });
       });
-    }));
+    }, startSubmissionTimer));
   await f.runtime.permission({ agent, request: f.request });
   await resolution;
   assert.deepEqual(f.responses, []);
   const [record] = await f.runner.history(agent.id);
   assert.equal(record.permission?.submission, "not_sent");
   assert.equal(record.permission?.final?.behavior, "deny");
+  assert.equal(record.steps[0].durationMs, undefined);
+  assert.equal(record.steps[0].failed, undefined);
 });
 
 test("compact alias waits for an idle workflow before consuming a context crossing", async t => {
@@ -113,19 +117,21 @@ for (const change of ["rule", "global", "request", "workspace", "option"] as con
     const f = await fixture(t, { hookRules: [rule("permission", { type: "permission", decision: "option", option: "once" })] });
     const dispatch = f.runner.dispatch.bind(f.runner);
     f.runner.dispatch = (event, target, identity, facts, perform) => dispatch(event, target, identity, facts,
-      (action, delivery, config, signal, beforePermission) => perform(action, delivery, config, signal, async attempt => {
+      (action, delivery, config, signal, beforePermission, startSubmissionTimer) => perform(action, delivery, config, signal, async attempt => {
         await beforePermission(attempt);
         if (change === "rule") f.config.hookRules[0].enabled = false;
         if (change === "global") f.config.enabled = false;
         if (change === "request") f.snapshot.pendingPermissions = [];
         if (change === "workspace") f.snapshot.workspaceId = "other";
         if (change === "option") f.snapshot.pendingPermissions = [{ ...f.request, actions: [] }];
-      }));
+      }, startSubmissionTimer));
     await f.runtime.permission({ agent, request: f.request });
     assert.equal(f.responses.length, 0, "changed request or configuration must not submit approval");
     const [record] = await f.runner.history(agent.id);
     assert.equal(record.state, "skipped");
     assert.equal(record.permission?.submission, "not_sent");
+    assert.equal(record.steps[0].durationMs, undefined);
+    assert.equal(record.steps[0].failed, undefined);
   });
 }
 

@@ -1,5 +1,6 @@
 async page => {
   const preview = page.url();
+  const viewport = page.viewportSize();
   const settingsModule = await page.evaluate(() => performance.getEntriesByType("resource").find(entry => new URL(entry.name).pathname.endsWith("/client/settings.tsx"))?.name);
   if (!settingsModule) throw new Error("Open the settings preview first");
   const fixture = new URL("../tests/browser/fixtures/status-host.jsx", settingsModule).href;
@@ -49,14 +50,81 @@ async page => {
     await page.getByText(/Paging is paused/).waitFor({ timeout: 5000 });
     check(await button("Load more records").count() === 0, "partial history must not advance");
     check(await button(/rule-0 ·/).count() === 1, "readable records should remain visible");
+    await button("Export diagnostics").click();
+    const partialJson = await page.getByRole("textbox", { name: "Diagnostic JSON" }).inputValue();
+    check(JSON.parse(partialJson).partial === true, "missing partial export warning");
+    await button("Hide diagnostics").click();
     await page.evaluate(() => { window.host.partial = false; });
     await button("Refresh records").click();
     await button("Load more records").waitFor({ timeout: 5000 });
     check(await page.getByText(/Paging is paused/).count() === 0, "warning persisted after successful refresh");
+    await page.evaluate(() => { window.host.rebuildError = true; });
+    await button("Reload original record").click();
+    await page.getByText("Could not reload the original record").waitFor({ timeout: 5000 });
+    await page.evaluate(() => { window.host.rebuildError = false; });
+    await button("Refresh records").click();
+    await page.getByText("Could not reload the original record").waitFor({ state: "hidden", timeout: 5000 });
+    await button("Export diagnostics").click();
+    const refreshed = JSON.parse(await page.getByRole("textbox", { name: "Diagnostic JSON" }).inputValue());
+    check(!refreshed.partial, "rebuild error persisted after successful refresh");
+    await button("Hide diagnostics").click();
     results.push({name:"历史缺页保留可读记录，刷新成功后恢复翻页",status:"passed"});
+    await page.setViewportSize({ width: 380, height: 820 });
+    await page.evaluate(() => {
+      const target = window.host.history.at(-1);
+      Object.assign(target, { state: "failed", event: "toolFailed", reason: "private-provider-text",
+        steps: [{ type: "notify", state: "private-provider-text", stepId: "private-step-id", failed: true, durationMs: 125 }] });
+    });
+    const input = name => page.getByRole("textbox", { name, exact: true });
+    await button("More filters").click();
+    await button("Tool call failed").click();
+    await button(/rule-224 ·/).waitFor({timeout:5000});
+    await button("Failed").click();
+    await input("Rule ID").fill("rule-224");
+    await input("Start time").fill("2025-02-30");
+    await button("Apply filters").click();
+    await page.getByText(/Enter a valid date/).waitFor({timeout:5000});
+    await input("Start time").fill("2025-02-01");
+    await input("End time").fill("2025-01-01");
+    await button("Apply filters").click();
+    await page.getByText(/Start time must/).waitFor({timeout:5000});
+    await input("Start time").fill("");
+    await button("Apply filters").click();
+    await page.waitForFunction(() => window.host.historyCalls.some(c => !c.cursor && c.filter?.ruleId === "rule-224" &&
+      c.filter.event === "toolFailed" && c.filter.state === "failed" && c.filter.to === new Date(2025, 0, 2).getTime() - 1));
+    await button(/rule-224 ·/).click();
+    await page.getByText("Duration 125 ms").waitFor({timeout:5000});
+    await page.getByText("Notification failed", {exact:true}).waitFor({timeout:5000});
+    await button("Reload original record").click();
+    await page.waitForFunction(() => window.host.historyCalls.some(c => c.rebuild && c.filter?.ruleId === "rule-224"));
+    await button("Export diagnostics").click();
+    const json = await input("Diagnostic JSON").inputValue();
+    await page.evaluate(() => Object.defineProperty(navigator, "clipboard", {
+      configurable: true, value: { writeText: async value => { window.copiedDiagnostics = value; } },
+    }));
+    await button("Copy JSON").click();
+    check(await page.evaluate(() => window.copiedDiagnostics) === json, "copy must use the visible summary");
+    const [download] = await Promise.all([page.waitForEvent("download"), button("Download JSON").click()]);
+    check(download.suggestedFilename() === "paseo-hook-actions-diagnostics.json", "diagnostic filename mismatch");
+    const summary = JSON.parse(json);
+    check(summary.records.length === 1 && summary.records[0].ruleId === "rule-224" &&
+      summary.records[0].steps[0].durationMs === 125 && !json.includes("private-"), "diagnostic scope or field projection failed");
+    results.push({name:"窄屏组合检索未加载的历史、日期校验、步骤耗时、失败分类和诊断导出",status:"passed"});
+    await input("Rule ID").fill("rule-22");
+    await button("Apply filters").click();
+    await page.getByText("No execution records match the filters").waitFor({timeout:5000});
+    check(!await button(/rule-224 ·/).count(), "exact ID filter showed stale records");
+    await button("Clear filters").click();
+    await button(/rule-0 ·/).waitFor({timeout:5000});
+    await button("Load more records").waitFor({timeout:5000});
+    await button("Export diagnostics").click();
+    const loaded = JSON.parse(await input("Diagnostic JSON").inputValue());
+    check(loaded.hasMore && loaded.records.length === 20, "loaded export must disclose remaining pages");
+    results.push({name:"空结果可恢复，未加载的分页不会混入诊断摘要",status:"passed"});
     success = true;
     return results;
   } finally {
+    if (viewport) await page.setViewportSize(viewport);
     await page.unroute(adapters);
     await page.unroute(harness);
     if (success) await page.goto(preview);

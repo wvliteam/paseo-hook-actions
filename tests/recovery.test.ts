@@ -335,7 +335,11 @@ test("a failed action prevents later actions in a chain", async t => {
   session.mode = "repeated-limit";
   controller.turn(session.event(), session); await controller.waitIdle();
   assert.deepEqual(session.sent.map(message => message.text), ["First"]);
-  assert.equal((await store.read(session.id))?.phase, "tripped");
+  const record = await store.read(session.id);
+  assert.equal(record?.phase, "tripped");
+  assert.ok(Number.isInteger(record?.steps?.[0].durationMs));
+  assert.equal(record?.steps?.[1].durationMs, undefined);
+  assert.deepEqual(record?.steps?.map(step => step.failed), [true, undefined]);
 });
 test("inspecting existing status does not publish another timeline update", async t => {
   const { controller, session } = await setup(t);
@@ -580,7 +584,10 @@ test("rule matching falls back to the snapshot error when the hook only has the 
 test("no compact command means no send", async t => {
   const { store, controller, session } = await setup(t); session.compactAvailable = false;
   controller.turn(session.event(), session); await controller.waitIdle();
-  assert.equal(session.sent.length, 0); assert.equal((await store.read(session.id))?.phase, "paused");
+  const record = await store.read(session.id);
+  assert.equal(session.sent.length, 0); assert.equal(record?.phase, "paused");
+  assert.equal(record?.steps?.[0].durationMs, undefined);
+  assert.equal(record?.steps?.[0].failed, undefined);
 });
 for (const scope of ["disabled", "background", "other-provider", "other-error"]) {
   test(`scope ${scope}: no send`, async t => {
@@ -830,6 +837,7 @@ test("a failure rule with a final accepted prompt records SDK receipt without de
   const [run] = await controller.hooks.history(session.id);
   assert.equal(run.steps[0].submission, "accepted");
   assert.equal(run.steps[0].completion, "accepted");
+  assert.ok(Number.isInteger(run.steps[0].durationMs));
   assert.equal(run.steps[0].observation?.outcome, undefined);
   await assert.rejects(controller.retry(session), /已接收/);
   controller.turn(session.event(), session);
@@ -856,7 +864,12 @@ test("coverage: failure feedback and recovery execute in one durable ordered cha
   controller.turn(session.event(),session);await controller.waitIdle();
   assert.deepEqual(session.notes.map(n=>n.text),["before","after"]);
   assert.deepEqual(session.sent.map(s=>s.text),["/compact","continue"]);
-  assert.equal((await store.read(session.id))?.phase,"recovered");
+  const record = await store.read(session.id);
+  assert.equal(record?.phase,"recovered");
+  const [archived] = await controller.hooks.history(session.id);
+  assert.equal(archived.steps.length, 4);
+  assert.ok(archived.steps.every(step => Number.isInteger(step.durationMs) && step.durationMs! >= 0));
+  assert.deepEqual(archived.steps.map(step => step.durationMs), record.steps?.map(step => step.durationMs));
 });
 
 test("coverage: feedback expansion does not enable untrusted success model follow-ups",async t=>{
@@ -874,6 +887,25 @@ test("coverage: uncertain feedback blocks the rest of a mixed recovery chain and
  controller.turn(session.event(),session);await controller.waitIdle();
  assert.equal(calls,1);assert.equal(session.sent.length,0);
  const row=await store.read(session.id);assert.equal(row?.phase,"uncertain");assert.equal(row?.steps?.[0].submission,"unknown");
+ assert.equal(row?.steps?.[0].failed, undefined);
+});
+
+test("recovery history preserves a known Webhook failure alongside the workflow summary", async t => {
+  const { createServer } = await import("node:http");
+  const receiver = createServer((_req, res) => res.writeHead(500).end());
+  await new Promise<void>(resolve => receiver.listen(0, "127.0.0.1", resolve));
+  t.after(() => { receiver.closeAllConnections(); receiver.close(); });
+  const targets = [{ id: "notify", kind: "webhook" as const, url: "http://127.0.0.1:" + (receiver.address() as import("node:net").AddressInfo).port }];
+  const rules = [{ ...DEFAULT_RECOVERY_RULES[0], actions: [{ type: "notify" as const, target: "notify", text: "before" }, { type: "continue" as const, prompt: "go" }] }];
+  const { session, controller } = await setup(t, { rules, targets });
+  controller.turn(session.event(), session);
+  await controller.waitIdle();
+  const [archived] = await controller.hooks.history(session.id);
+  assert.equal(archived.state, "failed");
+  assert.match(archived.steps[0].state, /HTTP 500/);
+  assert.notEqual(archived.reason, archived.steps[0].state);
+  assert.deepEqual(archived.steps.map(step => step.failed), [true, undefined]);
+  assert.equal(session.sent.length, 0);
 });
 
 test("coverage: real webhook notifications bracket recovery and retain per-step receipts",async t=>{
