@@ -396,7 +396,8 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
     onSuccess: page => queryClient.setQueryData<InfiniteData<HistoryPage, string | undefined>>(queryKey, { pages: [page], pageParams: [undefined] }),
   });
   const rows = historyQuery.data?.pages.flatMap(page => page.records) ?? [];
-  const error = rebuild.isError ? tx("无法重新读取原始记录") : historyQuery.isError ? tx("无法读取执行历史") : "";
+  const error = rebuild.isError ? tx("无法重新读取原始记录") : historyQuery.isError ? tx("无法读取执行历史")
+    : historyQuery.data?.pages.some(page => page.partial) ? tx("部分记录暂时无法读取，已暂停分页。请刷新记录后重试。") : "";
   const loading = historyQuery.isPending;
   const refreshing = (historyQuery.isFetching && !historyQuery.isPending) || rebuild.isPending;
   const activeFilter = filter === "all" || rows.some(row => row.event === filter) ? filter : "all";

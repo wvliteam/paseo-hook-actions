@@ -12,6 +12,7 @@ const readHistoryPage = async (input = {}) => {
   const start = input.rebuild ? 0 : Number(input.cursor ?? 0);
   const limit = input.limit ?? 20;
   const end = start + limit;
+  if (host.partial) return { records: host.history.slice(start, end), nextCursor: null, partial: true };
   return { records: host.history.slice(start, end), nextCursor: end < host.history.length ? String(end) : null };
 };
 export const useRpc = contract => contract.name === "hooks.history" ? readHistory : contract.name === "hooks.history-page" ? readHistoryPage : callRpc;

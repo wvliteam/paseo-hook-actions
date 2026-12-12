@@ -42,14 +42,14 @@ npm run preview:h5 -- --port 4179
 BROWSER_TEST_URL=http://127.0.0.1:4179 npm run test:browser
 ```
 
-The 11 suites contain 56 cases:
+The 12 suites contain 67 cases.
 
 | Suite | Cases | Coverage |
 | --- | ---: | --- |
 | `review-findings-regression` | 7 | Filtered priority selection, reserved copied IDs, advanced settings merges and conflicts |
 | `webhook-body-signature` | 6 | Omitted/null/invalid JSON bodies and late test responses |
 | `settings-i18n` | 3 | English settings, one guard editor, chain drafts preserved across language changes |
-| `history-paging` | 3 | More than 200 records, language/filter preservation, reload original records |
+| `history-paging` | 4 | More than 200 records, language/filter preservation, reload original records, partial-page recovery |
 | `conditions-webhook` | 2 | New condition operators, seven HTTP methods and body formats |
 | `action-lists` | 5 | Create, bind, revise, unbind and protect shared action chains |
 | `i18n-source` | 7 | User/provider text and built-in labels distinguished by source |
@@ -57,6 +57,7 @@ The 11 suites contain 56 cases:
 | `i18n-types` | 3 | Action badges, open type menus and descriptions during language changes |
 | `i18n-transient` | 7 | Validation, Webhook diagnostics and recovery errors during language changes |
 | `i18n-boundaries` | 5 | Revision conflicts, save errors, explicit labels and recovery action branches |
+| `unified-rules-and-tabs` | 10 | Tabs and filters, creation and revision conflicts, draft changes, import validation, replacement and undo |
 
 The runner creates its own browser session, runs suites sequentially because they share a page, and closes only that session in `finally`. It checks CLI errors, result format, expected case counts and every case status; a failed assertion or incomplete result makes the command exit nonzero. Each run writes raw command logs, `results.json` and `junit.xml` to `test-results/browser/`, replacing the previous run's files for the selected suites. Archive that directory before rerunning if evidence must be retained. Avoid concurrent runs in the same checkout because they share the report directory.
 

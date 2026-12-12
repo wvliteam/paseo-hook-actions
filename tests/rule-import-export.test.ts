@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { exportRulesConfigJson, parseImportedRulesConfig } from "../client/rule-import-export";
+import { exportRulesConfigJson, parseImportedRulesConfig, importChanges } from "../client/rule-import-export";
 import { settingsSchema } from "../shared/contracts";
+import { validateRuleSettings } from "../client/shortcut-settings";
 import type { ActionList, HookRule } from "../shared/hook-actions";
 import { builtinMessage } from "../shared/i18n";
 import type { RecoveryRule } from "../shared/rules";
@@ -42,6 +43,48 @@ test("exportRulesConfigJson exports rules and actionLists without targets or cre
   assert.equal(parsed.hookRules.length, 1);
   assert.equal(parsed.actionLists.length, 1);
   assert.equal("targets" in parsed, false);
+});
+
+test("replace accepts only complete v1 bundles, including explicit empty exports", () => {
+  const base = settingsSchema.parse({ rules: [sampleRule("old")] });
+  const options = {
+    currentRules: base.rules, currentHookRules: [sampleHook("old-hook")], currentActionLists: [sampleList("old-list")],
+    mode: "replace" as const, validation: { baseSettings: base, savedSettings: base, templates: [], targets: [] },
+  };
+  const valid = JSON.parse(exportRulesConfigJson({ rules: [], hookRules: [sampleHook("new")], actionLists: [] }));
+  for (const patch of [{ version: 999 }, { version: "1" }, { version: undefined }, { format: undefined },
+    { rules: undefined }, { hookRules: undefined }, { actionLists: undefined }, { extra: [] }]) {
+    const result = parseImportedRulesConfig(JSON.stringify({ ...valid, ...patch }), options);
+    assert.equal(result.ok, false, Object.keys(patch).join());
+    if (!result.ok) assert.doesNotMatch(builtinMessage(result.error, "en"), /[\u3400-\u9fff]/u);
+  }
+  const merge = { ...options, mode: "merge" as const };
+  assert.equal(parseImportedRulesConfig(JSON.stringify({ ...valid, version: 2 }), merge).ok, false);
+  assert.equal(parseImportedRulesConfig(JSON.stringify({ hookRules: valid.hookRules }), merge).ok, true);
+  const empty = { rules: [], hookRules: [], actionLists: [] };
+  const result = parseImportedRulesConfig(exportRulesConfigJson(empty), options);
+  assert.ok(result.ok);
+  assert.deepEqual([result.rules, result.hookRules, result.actionLists], [[], [], []]);
+});
+
+test("replacement and final save preserve chains used by unavailable rules", () => {
+  const base = settingsSchema.parse({ rules: [], actionLists: [sampleList("protected")] });
+  const validation = { baseSettings: base, savedSettings: base, templates: [], targets: [], protectedActionListIds: ["protected"] };
+  for (const actionLists of [[], [{ ...sampleList("protected"), name: "changed" }], base.actionLists]) {
+    const text = exportRulesConfigJson({ rules: [], hookRules: [sampleHook("new")], actionLists });
+    const result = parseImportedRulesConfig(text, {
+      currentRules: [], currentHookRules: [], currentActionLists: base.actionLists, mode: "replace", validation,
+    });
+    assert.equal(result.ok, actionLists === base.actionLists);
+    const saved = validateRuleSettings({ ...base, actionLists }, [], base, [], validation.protectedActionListIds);
+    assert.equal(!!saved.values, result.ok);
+  }
+});
+
+test("import counts distinguish changed, added and removed entries across collections", () => {
+  const before = { rules: [sampleRule("a"), sampleRule("b")], hookRules: [sampleHook("old")], actionLists: [sampleList("list")] };
+  const after = { rules: [sampleRule("b"), sampleRule("a")], hookRules: [sampleHook("new")], actionLists: [{ ...sampleList("list"), name: "edited" }] };
+  assert.deepEqual(importChanges(before, after), { added: 1, changed: 3, removed: 1 });
 });
 
 test("parseImportedRulesConfig merges and replaces valid bundles", () => {

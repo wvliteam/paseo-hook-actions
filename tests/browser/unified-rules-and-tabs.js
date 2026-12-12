@@ -147,6 +147,82 @@ async page => {
     await button("Cancel").click();
     results.push({ name: "英文模式下规则 JSON 导入错误完整本地化", status: "passed" });
 
+    const externalUpdate = () => button("重置演示").evaluate(el => el.click());
+    const openPreset = async title => {
+      await button("新增规则").first().click();
+      await button("从场景预设填充").click();
+      await button("套用预设 " + title).click();
+    };
+    for (const [title, collection, id] of [
+      ["临时网络或限流错误续跑", "rules", "transient-error-retry"],
+      ["工具权限等待 5 分钟提醒", "hookRules", "slow-tool-request-note"],
+    ]) {
+      await seed({ rules: [], hookRules: [sampleHook("removed-externally")] });
+      await openPreset(title);
+      await externalUpdate();
+      const remote = await saved();
+      await button("添加到草稿").click();
+      await button("保存规则").click({ timeout: 5000 });
+      const updated = await saved();
+      check(updated[collection].at(-1)?.id === id, "新增项缺失");
+      check(updated.rules.slice(0, 3).map(r => r.id).join() === remote.rules.map(r => r.id).join(), "外部新增被覆盖");
+      check(!updated.hookRules.some(r => r.id === "removed-externally"), "外部删除被还原");
+    }
+    results.push({ name: "从浏览态新增两类规则均保留外部新增和删除", status: "passed" });
+
+    await seed({ rules: [], hookRules: [] });
+    await openPreset("Codex 轮次上限压缩续跑");
+    await externalUpdate();
+    await button("添加到草稿").click();
+    await page.getByText("规则标识必须唯一", { exact: false }).first().waitFor({ timeout: 5000 });
+    check((await saved()).rules.length === 3, "与外部同名项冲突时误写入");
+    await button("取消").click();
+    results.push({ name: "外部同名冲突阻止新增并保留弹窗", status: "passed" });
+
+    await seed({ rules: [sampleFailure("original")], hookRules: [] });
+    await button("编辑规则列表").click();
+    const toggle = page.getByRole("checkbox", { name: "启用规则 original" });
+    await toggle.click();
+    await toggle.click();
+    check(await button("保存规则").isDisabled(), "还原开关后不应提示未保存");
+    await toggle.click();
+    await openPreset("临时网络或限流错误续跑");
+    await externalUpdate();
+    await button("添加到草稿").click();
+    await button("切换到最新修订").waitFor({ timeout: 5000 });
+    check(await button("保存规则").isDisabled(), "已有草稿不得自动采纳新修订");
+    check(await toggle.isChecked() === false, "不得丢弃本地修改");
+    await openTab(/^动作与目标 /);
+    await button("切换到最新修订").waitFor({ timeout: 5000 });
+    check(await button("保存规则").isDisabled(), "切换分区后修订冲突必须仍可见");
+    results.push({ name: "已有草稿保持修订保护，恢复原值不计入更改", status: "passed" });
+
+    await seed({ rules: [sampleFailure("before")], hookRules: [] });
+    await button("编辑规则列表").click();
+    await button("复制规则 before").click();
+    await button("导入 / 导出").click();
+    await page.getByRole("radio", { name: "替换当前草稿", exact: true }).click();
+    const empty = JSON.stringify({ format: "paseo-hook-actions-rules", version: 1, rules: [], hookRules: [], actionLists: [] });
+    await input("导入 JSON 内容").fill(empty);
+    await page.getByText(/删除 2 项/).waitFor({ timeout: 5000 });
+    await button("导入到草稿").click();
+    await button("撤销导入").click();
+    await page.getByText("before-copy", { exact: true }).waitFor({ timeout: 5000 });
+    check((await saved()).rules.length === 1, "撤销导入只应恢复未保存的草稿");
+    await button("保存规则").click();
+    check((await saved()).rules.length === 2, "未恢复导入前的修改");
+    results.push({ name: "替换前显示删除范围，撤销导入恢复原草稿", status: "passed" });
+
+    await seed({ rules: [sampleFailure("old")], hookRules: [] });
+    await button("导入 / 导出").click();
+    await page.getByRole("radio", { name: "替换当前草稿", exact: true }).click();
+    await input("导入 JSON 内容").fill(empty);
+    await externalUpdate();
+    await button("导入到草稿").click();
+    await button("切换到最新修订").waitFor({ timeout: 5000 });
+    check(await button("保存规则").isDisabled() && (await saved()).rules.length === 3, "替换导入覆盖外部修改");
+    results.push({ name: "导入期间发生外部更新时阻止静默覆盖", status: "passed" });
+
     return results;
   } finally {
     await page.evaluate(({ keys, original }) => keys.forEach((key, i) => {

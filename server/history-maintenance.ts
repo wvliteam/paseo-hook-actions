@@ -1,5 +1,6 @@
-import { readdir, rm, stat } from "node:fs/promises";
+import { readFile, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { z } from "zod";
 import { executionSchema, type Execution } from "../shared/hook-actions";
 import { hash, Store } from "./store";
 import { readJson } from "./prompt-tracker";
@@ -20,6 +21,20 @@ const MAINTENANCE_INITIAL_DELAY_MS = 60000;
 const MAINTENANCE_LOCK_RETRY_MS = 25;
 const MAINTENANCE_LOCK_TIMEOUT_MS = 5000;
 const AGENT_HASH_DIR = /^[a-f0-9]{64}$/;
+const receiptSchema = z.union([
+  z.strictObject({ execution: z.string().min(1) }),
+  z.strictObject({ user: z.literal(true), turn: z.string().optional(), issuedAt: z.number().optional() }),
+  z.strictObject({ recovery: z.literal(true) }),
+]);
+
+// A JSON null is invalid ownership evidence, distinct from a file removed since readdir.
+async function readEntry(path: string): Promise<unknown> {
+  try { return JSON.parse(await readFile(path, "utf8")); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
 export type PruneOptions = {
   maxRecords?: number;
   retentionMs?: number;
@@ -136,9 +151,7 @@ export class HistoryMaintenance {
       await this.ledger.compactDedup(agentDir);
       await this.ledger.readAutomatic(agentDir);
 
-      const modelRaw = await readJson(join(agentDir, "model.json")).catch(() => null);
-      const pendingModelId = modelRaw && typeof modelRaw === "object" && typeof (modelRaw as { pending?: unknown }).pending === "string"
-        ? (modelRaw as { pending: string }).pending : null;
+      const pendingModelId = await this.store.pendingModel(agentHash);
 
       // Step 1: Collect live/protected execution IDs from runs/ so message pruning never drops receipts for active runs.
       const activeExecutionIds = new Set<string>(pendingModelId ? [pendingModelId] : []);
@@ -150,10 +163,18 @@ export class HistoryMaintenance {
         for (const file of files) {
           if (!file.endsWith(".json")) continue;
           const path = join(directory, file);
-          const raw = await readJson(path).catch(() => null);
-          if (!raw) continue;
+          const raw = await readEntry(path).catch(error => {
+            // Display-only recovery records never own receipts. Keep damaged files for inspection.
+            if (directory === historyDir && error instanceof SyntaxError) return undefined;
+            throw error;
+          });
+          if (raw === undefined) continue;
           const checked = executionSchema.safeParse(raw);
-          if (!checked.success) continue;
+          if (!checked.success) {
+            // Unknown hook runs may still own receipts and automatic turn markers.
+            if (directory === runsDir) throw new Error("Unrecognized hook execution; history maintenance paused");
+            continue;
+          }
           parsed.push({ path, record: checked.data });
         }
         return parsed;
@@ -170,12 +191,20 @@ export class HistoryMaintenance {
       for (const file of msgFiles) {
         if (!file.endsWith(".json")) continue;
         const path = join(messagesDir, file);
-        const [info, receipt] = await Promise.all([stat(path).catch(() => null), readJson(path).catch(() => null)]);
-        const execRef = receipt && typeof receipt === "object" && typeof (receipt as { execution?: unknown }).execution === "string"
-          ? (receipt as { execution: string }).execution : null;
+        // Stop this agent's sweep if receipt ownership or deletion cannot be confirmed.
+        const [info, receipt] = await Promise.all([
+          stat(path).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === "ENOENT") return null;
+            throw error;
+          }),
+          readEntry(path),
+        ]);
+        if (receipt === undefined) continue;
+        const owner = receiptSchema.parse(receipt);
+        const execRef = "execution" in owner ? owner.execution : null;
         const expired = !!info && info.mtimeMs < receiptCutoff;
         if (expired && (!execRef || !activeExecutionIds.has(execRef))) {
-          await rm(path, { force: true }).catch(() => {});
+          await rm(path, { force: true });
           removedMessages++;
         } else if (execRef) {
           referencedExecutionIds.add(execRef);
@@ -195,7 +224,7 @@ export class HistoryMaintenance {
           id: record.id, ruleId: record.ruleId, event: record.event, at: record.updatedAt,
         })));
         for (const entry of toPruneRuns) {
-          await rm(entry.path, { force: true }).catch(() => {});
+          await rm(entry.path, { force: true });
         }
       }
 
@@ -205,7 +234,7 @@ export class HistoryMaintenance {
       unprotectedHistory.sort((a, b) => b.record.startedAt - a.record.startedAt || b.record.updatedAt - a.record.updatedAt);
       const toPruneHistory = unprotectedHistory.filter((entry, index) => index >= maxRecords || entry.record.updatedAt < cutoff);
       for (const entry of toPruneHistory) {
-        await rm(entry.path, { force: true }).catch(() => {});
+        await rm(entry.path, { force: true });
       }
 
       // Step 5: Prune expired notify-*.json rate-limit files once strictly past the 2-hour cutoff and 1-hour window.

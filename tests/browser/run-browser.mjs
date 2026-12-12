@@ -8,7 +8,7 @@ const suites = [
   ["review-findings-regression", 7],
   ["webhook-body-signature", 6],
   ["settings-i18n", 3],
-  ["history-paging", 3],
+  ["history-paging", 4],
   ["conditions-webhook", 2],
   ["action-lists", 5],
   ["i18n-source", 7],
@@ -16,7 +16,7 @@ const suites = [
   ["i18n-types", 3],
   ["i18n-transient", 7],
   ["i18n-boundaries", 5],
-  ["unified-rules-and-tabs", 5],
+  ["unified-rules-and-tabs", 10],
 ].map(([name, count]) => ({ name, count, file: `tests/browser/${name}.js` }));
 const requested = process.argv.slice(2);
 if (requested.length === 1 && requested[0] === "--list") {

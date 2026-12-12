@@ -560,6 +560,144 @@ test("corrupted or unreadable dedup ledger stops execution and pruning before de
   }
 });
 
+test("receipt read failures preserve expired receipts and their associated executions", async t => {
+  for (const state of ["pending", "uncertain", "confirmed"] as const) {
+    await t.test(state, async () => {
+      const directory = await mkdtemp(join(tmpdir(), "paseo-receipt-read-error-"));
+      const runner = new HookRunner(new Store(directory), async () => startedConfig, () => false);
+      const originalReadFile = fsPromises.readFile;
+      try {
+        const agentId = "receipt-read-error";
+        const now = Date.now();
+        const runPath = join(directory, "hooks", hash(agentId), "runs", "execution.json");
+        const receiptPath = join(directory, "hooks", hash(agentId), "messages", "receipt.json");
+        await writeAtomic(runPath, makeExec("execution", state, now - 45 * 86400000));
+        await writeAtomic(receiptPath, { execution: "execution" });
+        const expiredAt = new Date(now - 14 * 86400000);
+        await utimes(receiptPath, expiredAt, expiredAt);
+
+        fsPromises.readFile = (async (...args: Parameters<typeof fsPromises.readFile>) => {
+          if (String(args[0]) === receiptPath) throw Object.assign(new Error("temporary receipt read failure"), { code: "EIO" });
+          return Reflect.apply(originalReadFile, fsPromises, args);
+        }) as typeof fsPromises.readFile;
+        syncBuiltinESMExports();
+        await assert.rejects(runner.pruneHistory(agentId, { now, maxRecords: 0 }), { code: "EIO" });
+        fsPromises.readFile = originalReadFile;
+        syncBuiltinESMExports();
+
+        assert.deepEqual(await readJson(receiptPath), { execution: "execution" });
+        assert.equal((await readJson(runPath) as Execution).state, state);
+      } finally {
+        fsPromises.readFile = originalReadFile;
+        syncBuiltinESMExports();
+        await runner.stop();
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("receipt deletion failure preserves its execution and a later sweep can retry", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-receipt-remove-error-"));
+  const runner = new HookRunner(new Store(directory), async () => startedConfig, () => false);
+  const originalRemove = fsPromises.rm;
+  try {
+    const agentId = "receipt-remove-error";
+    const now = Date.now();
+    const runPath = join(directory, "hooks", hash(agentId), "runs", "execution.json");
+    const receiptPath = join(directory, "hooks", hash(agentId), "messages", "receipt.json");
+    await writeAtomic(runPath, makeExec("execution", "confirmed", now - 45 * 86400000));
+    await writeAtomic(receiptPath, { execution: "execution" });
+    const expiredAt = new Date(now - 14 * 86400000);
+    await utimes(receiptPath, expiredAt, expiredAt);
+
+    fsPromises.rm = async (path, options) => {
+      if (String(path) === receiptPath) throw Object.assign(new Error("receipt is busy"), { code: "EACCES" });
+      return originalRemove(path, options);
+    };
+    syncBuiltinESMExports();
+    await assert.rejects(runner.pruneHistory(agentId, { now, maxRecords: 0 }), { code: "EACCES" });
+    assert.deepEqual(await readJson(receiptPath), { execution: "execution" });
+    assert.equal((await readJson(runPath) as Execution).state, "confirmed");
+
+    fsPromises.rm = originalRemove;
+    syncBuiltinESMExports();
+    const result = await runner.pruneHistory(agentId, { now, maxRecords: 0 });
+    assert.equal(result.messages, 1);
+    assert.equal(result.runs, 1);
+    assert.equal(await readJson(receiptPath), null);
+    assert.equal(await readJson(runPath), null);
+  } finally {
+    fsPromises.rm = originalRemove;
+    syncBuiltinESMExports();
+    await runner.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("damaged recovery display records do not block unrelated retention", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-display-repair-"));
+  const runner = new HookRunner(new Store(directory), async () => startedConfig, () => false);
+  const history = join(directory, "history", hash("display"));
+  try {
+    await writeAtomic(join(history, "old.json"), makeExec("old", "confirmed", 1));
+    await writeFile(join(history, "broken.json"), "{");
+    const result = await runner.pruneHistory("display");
+    assert.equal(result.history, 1);
+    assert.equal(await readFile(join(history, "broken.json"), "utf8"), "{");
+  } finally {
+    await runner.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("unknown run versions and malformed ownership data stop pruning before deleting receipts, isolated per agent", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-unknown-run-"));
+  const runner = new HookRunner(new Store(directory), async () => startedConfig, () => false);
+  const agent = "future";
+  const root = join(directory, "hooks", hash(agent));
+  const path = join(root, "runs", hash("x") + ".json");
+  const receipt = join(root, "messages", "receipt.json");
+  const model = join(root, "model.json");
+  const other = join(directory, "hooks", hash("other"), "runs", "y.json");
+  const known = makeExec("x", "confirmed", 1);
+  try {
+    await writeAtomic(other, makeExec("y", "confirmed", 1));
+    await writeAtomic(receipt, { execution: "x" });
+    await utimes(receipt, 1, 1);
+    await writeAtomic(path, { ...known, state: "uncertain", schemaVersion: 4 });
+    const result = await runner.pruneAllAgents();
+    assert.equal(result.runs, 1);
+    assert.equal(result.agents, 1);
+    await assert.rejects(access(other), { code: "ENOENT" });
+    await access(receipt);
+    for (const bad of [null, { ...known, state: "future" }, { ...known, schemaVersion: 4 }]) {
+      await writeAtomic(path, bad);
+      await assert.rejects(runner.pruneHistory(agent));
+      await access(receipt);
+      await access(path);
+    }
+    await writeAtomic(path, known);
+    await writeAtomic(model, { pending: 42 });
+    await assert.rejects(runner.pruneHistory(agent));
+    await access(receipt);
+    await writeAtomic(model, { pending: null });
+    await writeAtomic(receipt, { execution: 123 });
+    await utimes(receipt, 1, 1);
+    await assert.rejects(runner.pruneHistory(agent));
+    await access(receipt);
+    await access(path);
+    await writeAtomic(receipt, { execution: "x" });
+    await utimes(receipt, 1, 1);
+    const recovered = await runner.pruneHistory(agent);
+    assert.equal(recovered.messages, 1);
+    assert.equal(recovered.runs, 1);
+  } finally {
+    await runner.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("fresh execution receipt protects accepted execution from pruning, and missing record on late turn() is handled safely", async () => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-retention-receipt-"));
   try {

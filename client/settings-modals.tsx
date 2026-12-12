@@ -9,7 +9,7 @@ import type { ActionList, HookConfig, HookRule, Target } from "../shared/hook-ac
 import type { RecoveryRule, RuleSample } from "../shared/rules";
 import { DryRun, TargetEditor } from "./hook-settings";
 import { RuleFooter } from "./rule-form";
-import { exportRulesConfigJson, parseImportedRulesConfig, type ImportMode } from "./rule-import-export";
+import { exportRulesConfigJson, importChanges, parseImportedRulesConfig, type ImportMode } from "./rule-import-export";
 import { RuleEditorScroll } from "./rule-select";
 import { AlertBanner, isHovered, primaryButtonFill, SegmentedControl } from "./ui-primitives";
 
@@ -81,6 +81,7 @@ export function RuleImportExportModal({
     savedSettings: RecoverySettings;
     templates: ActionTemplate[];
     targets: Target[];
+    protectedActionListIds?: readonly string[];
   };
   disabled: boolean;
   theme: Theme;
@@ -92,8 +93,9 @@ export function RuleImportExportModal({
   const toast = useToast();
   const [importText, setImportText] = useState("");
   const [mode, setMode] = useState<ImportMode>("merge");
-  const [error, setError] = useState("");
-  const exportedJson = exportRulesConfigJson({ rules, hookRules, actionLists });
+  const [showError, setShowError] = useState(false);
+  const current = { rules, hookRules, actionLists };
+  const exportedJson = exportRulesConfigJson(current);
   const primaryFill = primaryButtonFill(theme);
 
   const handleCopy = async () => {
@@ -108,21 +110,23 @@ export function RuleImportExportModal({
     toast.show(tx("当前环境不支持自动复制，请手动选择复制"), { variant: "info" });
   };
 
+  const result = importText.trim() ? parseImportedRulesConfig(importText, {
+    currentRules: rules,
+    currentHookRules: hookRules,
+    currentActionLists: actionLists,
+    reservedRuleIds,
+    reservedActionListIds,
+    mode,
+    validation,
+  }) : null;
+  const error = showError && result && !result.ok ? result.error : "";
+  const changes = result?.ok ? importChanges(current, result) : null;
   const handleImport = () => {
-    const result = parseImportedRulesConfig(importText, {
-      currentRules: rules,
-      currentHookRules: hookRules,
-      currentActionLists: actionLists,
-      reservedRuleIds,
-      reservedActionListIds,
-      mode,
-      validation,
-    });
-    if (!result.ok) {
-      setError(result.error);
+    if (!result?.ok) {
+      setShowError(true);
       return;
     }
-    setError("");
+    setShowError(false);
     onImport({ rules: result.rules, hookRules: result.hookRules, actionLists: result.actionLists });
     setImportText("");
     onOpenChange(false);
@@ -130,7 +134,7 @@ export function RuleImportExportModal({
   };
 
   return (
-    <Modal title={tx("导入 / 导出规则 JSON")} open={open} onOpenChange={next => { if (!next) setError(""); onOpenChange(next); }}>
+    <Modal title={tx("导入 / 导出规则 JSON")} open={open} onOpenChange={onOpenChange}>
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         <RuleEditorScroll theme={theme} compact={compact}>
           <View style={{ gap: 8 }}>
@@ -164,12 +168,12 @@ export function RuleImportExportModal({
                 { value: "replace", label: tx("替换当前草稿") },
               ]}
               theme={theme}
-              onValueChange={setMode}
+              onValueChange={value => { setMode(value); setShowError(false); }}
             />
             <TextInput
               accessibilityLabel={tx("导入 JSON 内容")}
               value={importText}
-              onChangeText={value => { setError(""); setImportText(value); }}
+              onChangeText={value => { setShowError(false); setImportText(value); }}
               multiline
               placeholder={tx("粘贴导出的规则 JSON…")}
               placeholderTextColor={theme.colors.foregroundMuted}
@@ -186,6 +190,13 @@ export function RuleImportExportModal({
                 textAlignVertical: "top",
               }}
             />
+            {changes && <Text accessibilityLiveRegion="polite" style={{
+              color: changes.removed ? theme.colors.statusDanger : theme.colors.foreground, fontSize: 13, fontWeight: "600",
+            }}>
+              {tx("规则与动作链将新增 {{p0}} 项，更改 {{p1}} 项，删除 {{p2}} 项。", {
+                p0: changes.added, p1: changes.changed, p2: changes.removed,
+              })}
+            </Text>}
             {!!error && <AlertBanner tone="danger" theme={theme}>{builtin(error)}</AlertBanner>}
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
               <Pressable accessibilityRole="button" disabled={disabled} onPress={() => onOpenChange(false)}

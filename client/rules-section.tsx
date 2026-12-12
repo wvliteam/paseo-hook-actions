@@ -6,7 +6,6 @@ import type { ActionList, HookRule } from "../shared/hook-actions";
 import { ruleProviderSummary, type RecoveryRule } from "../shared/rules";
 import { hookDraftIssues } from "./hook-draft";
 import { MAX_HOOK_RULES } from "./hook-editor-state";
-import { ActionButton } from "./hook-settings";
 import { useI18n } from "./i18n";
 import { summarizeFailureCondition, summarizeHookCondition, type RuleTimingCategory } from "./rule-condition-summary";
 import { ActionStepPills, RuleEnabledControl, RuleStatusFilter } from "./rule-list-views";
@@ -35,9 +34,7 @@ export function RulesSection({
   statusFilter,
   statusCounts,
   hasFilters,
-  activeError,
   executionIssues,
-  showRevisionConflict,
   lastDeleted,
   deletedCount,
   undoHint,
@@ -71,7 +68,6 @@ export function RulesSection({
   onDeleteHookRule,
   onToggleHookRule,
   onChooseHookOrder,
-  onAdoptLatestRevision,
   onUndoDelete,
   onDismissDelete,
   onUndoHookDelete,
@@ -93,9 +89,7 @@ export function RulesSection({
   statusFilter: string;
   statusCounts: { all: number; enabled: number; disabled: number };
   hasFilters: boolean;
-  activeError: string;
   executionIssues: ExecutionIssue[];
-  showRevisionConflict: boolean;
   lastDeleted?: { rule: RecoveryRule; index: number };
   deletedCount: number;
   undoHint?: string;
@@ -129,7 +123,6 @@ export function RulesSection({
   onDeleteHookRule(index: number): void;
   onToggleHookRule(index: number): void;
   onChooseHookOrder(id: string): void;
-  onAdoptLatestRevision(): void;
   onUndoDelete(): void;
   onDismissDelete(): void;
   onUndoHookDelete(): void;
@@ -643,19 +636,6 @@ export function RulesSection({
               {tx("配置「")}{issue.ruleId || issue.actionListId}{tx("」无法执行 ·")}{builtin(issue.reason || "")}
             </AlertBanner>
           ))}
-
-          {showRevisionConflict && (
-            <AlertBanner tone="warning" theme={theme}
-              action={<ActionButton theme={theme} label={tx("切换到最新修订")} disabled={saving} onPress={onAdoptLatestRevision} />}>
-              {tx("配置已在其他位置更新，当前草稿基于旧版本。切换到最新修订后点击「保存规则」，将以当前草稿覆盖其他位置对失败规则、事件规则、共享动作链与目标的修改；若不想覆盖，请点击「取消」放弃草稿。")}
-            </AlertBanner>
-          )}
-
-          {!!activeError && (
-            <AlertBanner tone="danger" theme={theme}>
-              {tx("规则保存失败")} · {activeError}{isEditing ? ` ${tx("草稿已保留，请重试保存。")}` : ""}
-            </AlertBanner>
-          )}
 
           {lastDeleted && isEditing && (
             <View accessibilityRole="alert" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12, paddingHorizontal: 12, paddingVertical: 10, borderRadius: 9, borderWidth: 1, borderColor: withAlpha(theme.colors.accent, 0.3), backgroundColor: withAlpha(theme.colors.accent, 0.06) }}>

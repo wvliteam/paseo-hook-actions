@@ -37,7 +37,9 @@ The repository and package are named `paseo-hook-actions`, and the registry list
 
 The settings and status UI follows the host language, supporting Simplified Chinese and English; other languages fall back to English. Chinese control names below are reference labels and appear translated in an English UI.
 
-- **Settings -> Plugins -> Paseo Hook Actions -> 插件设置**: toggle **启用自动规则**, manage reusable actions under **动作管理** and webhook/MCP targets under **通知与 MCP**, edit **失败规则** and **其他事件规则** (or start from built-in rule presets in **新增规则**), and test drafts with **预览匹配** in **更多规则操作**. Drag the row grip (or activate it via tap/keyboard) in edit mode to reorder priority, then select **保存规则** to apply.
+- **Settings → Plugins → Paseo Hook Actions → 插件设置** lets you toggle **启用自动规则**. The three tabs cover rules, reusable actions and targets, and execution guards. Use **新增规则** for presets and **预览匹配** to simulate a match. Drag the row grip or use tap or keyboard controls in edit mode to reorder priority, then select **保存规则** to apply.
+- **Concurrent changes** are preserved when adding a rule directly to the latest list. A revision conflict in an existing draft or during import blocks saving until you discard the draft or explicitly adopt the latest revision. Adopting that revision and saving overwrites remote rules, chains and targets with your draft.
+- **Import / Export** transfers rules and shared chains. Replacement requires a full v1 export with all three arrays. Empty arrays clear their corresponding groups. Review the change counts before importing, then undo before the next edit or save. See the [configuration guide](RULES.md#11-多端编辑和-json-导入).
 - **Save boundaries**: the global switch takes effect immediately and is locked while a rule is being edited. Rule changes remain in a draft until **保存规则**; a failed save preserves that draft for retry. Opening a rule directly also records its original revision so external changes cannot be silently overwritten.
 - **Rule editing**: edit action parameters inline, or select **转为内联编辑** to make an independent copy of a saved action. Copying either kind of rule creates a disabled rule with a unique ID. Other event rules support search, event and enabled-state filters; tap or keyboard priority selection still includes the full list while filtered, and dragging is disabled until filters are cleared.
 - **Advanced execution guards (高级执行保护)**: configure recovery limits, concurrent compactions, continuation observation, settlement and follow-up prompt budgets. Each settings form keeps its own draft. Advanced guards merge external changes per field; **采用最新值** replaces only conflicting fields. See [the parameter reference](HOOKS-ACTIONS.zh-CN.md#11-高级执行保护) for units, ranges and defaults.
@@ -68,6 +70,8 @@ The settings and status UI follows the host language, supporting Simplified Chin
 npm run typecheck
 npm test
 npm run build:preview
+# Start npm run preview:h5 in a separate terminal before the browser suite.
+npm run test:browser
 npm run test:install
 npm run test:smoke
 ```

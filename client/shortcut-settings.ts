@@ -1,6 +1,7 @@
 import { resolveShortcutSettings, shortcutIdFor, type ActionTemplate, type ShortcutIssue } from "../shared/action-templates";
 import { settingsSchema, type RecoverySettings } from "../shared/contracts";
 import type { HookConfig } from "../shared/hook-actions";
+import { actionListCopy } from "./action-list-state";
 
 type Resolution = ReturnType<typeof resolveShortcutSettings<RecoverySettings>>;
 
@@ -48,6 +49,7 @@ export function validateRuleSettings(
   entries: ActionTemplate[],
   saved: RecoverySettings,
   reservedRuleIds: readonly string[] = [],
+  protectedActionListIds: readonly string[] = [],
 ) {
   const result = resolveShortcutSettings(config, entries);
   if (result.issues.length) {
@@ -63,6 +65,15 @@ export function validateRuleSettings(
   }
   const checked = settingsSchema.safeParse(editableValues(config, result));
   if (!checked.success) return { error: checked.error.issues.map(issue => issue.path.join(".") + " · " + issue.message).join("\n") };
+  if (protectedActionListIds.length) {
+    // Compare the same editable projection on both sides, including resolved shortcuts.
+    const previous = editableShortcutSettings(saved, entries).actionLists;
+    for (const id of protectedActionListIds) {
+      const before = previous.find(list => list.id === id);
+      const after = checked.data.actionLists.find(list => list.id === id);
+      if (JSON.stringify(before) !== JSON.stringify(after)) return { error: actionListCopy.protected };
+    }
+  }
   if (reservedRuleIds.length) {
     const reserved = new Set(reservedRuleIds);
     const conflicting = [...checked.data.rules, ...checked.data.hookRules].filter(rule => reserved.has(rule.id));

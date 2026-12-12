@@ -154,6 +154,7 @@ export const historyRpc = defineRpc({
 export const historyPageSchema = z.object({
   records: z.array(executionSchema),
   nextCursor: z.string().nullable(),
+  partial: z.boolean().optional(),
 });
 export type HistoryPage = z.infer<typeof historyPageSchema>;
 export const historyPageRpc = defineRpc({

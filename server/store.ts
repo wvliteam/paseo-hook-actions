@@ -224,9 +224,12 @@ async function acquireReapClaim(lockPath: string, staleRaw: string): Promise<{
 export class Store {
   constructor(readonly directory: string) {}
   private path(agentId: string) { return join(this.directory, `${hash(agentId)}.json`); }
+  async pendingModel(agentHash: string) {
+    const model = await readOptional(join(this.directory, "hooks", agentHash, "model.json"));
+    return model === null ? null : modelOwnerSchema.parse(JSON.parse(model)).pending;
+  }
   async workflowBlock(agent: string, kind: WorkflowKind, continuing?: string): Promise<string | undefined> {
-    const model = await readOptional(join(this.directory, "hooks", hash(agent), "model.json"));
-    const pending = model === null ? null : modelOwnerSchema.parse(JSON.parse(model)).pending;
+    const pending = await this.pendingModel(hash(agent));
     if (pending && pending !== continuing) return "此会话的自动提示结果待确认";
     if (kind !== "inspectThreshold" && await this.thresholdSubmission(agent)) return "此会话的阈值压缩结果待确认";
     // Recovery verifies whether newer user input supersedes its own journal under the incident lock.

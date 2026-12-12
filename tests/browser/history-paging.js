@@ -44,6 +44,16 @@ async page => {
     check(await page.evaluate(()=>window.host.historyCalls.some(input=>input.rebuild===true && input.cursor===undefined)),"rebuild RPC flag was missing");
 
     results.push({name:"原始记录重读使用rebuild绕过缓存并重置游标",status:"passed"});
+    await page.evaluate(() => { window.host.partial = true; });
+    await button("Refresh records").click();
+    await page.getByText(/Paging is paused/).waitFor({ timeout: 5000 });
+    check(await button("Load more records").count() === 0, "partial history must not advance");
+    check(await button(/rule-0 ·/).count() === 1, "readable records should remain visible");
+    await page.evaluate(() => { window.host.partial = false; });
+    await button("Refresh records").click();
+    await button("Load more records").waitFor({ timeout: 5000 });
+    check(await page.getByText(/Paging is paused/).count() === 0, "warning persisted after successful refresh");
+    results.push({name:"历史缺页保留可读记录，刷新成功后恢复翻页",status:"passed"});
     success = true;
     return results;
   } finally {

@@ -64,6 +64,16 @@ const historyIndexFileSchema = z.object({
 const cursorSchema = z.object({ version: z.literal(1), agentHash: z.string(), startedAt: z.number().finite(), key: z.string() });
 type PagePosition = { startedAt: number; key: string };
 type HistoryRow = PagePosition & { record: Execution };
+type PageRead = { partial: boolean };
+
+// Only retry I/O failures. Deleted files and invalid JSON have distinct semantics.
+async function retryRead<T>(read: () => Promise<T>): Promise<T> {
+  try { return await read(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT" || error instanceof SyntaxError) throw error;
+    return read();
+  }
+}
 const comparePosition = (a: PagePosition, b: PagePosition) => b.startedAt - a.startedAt || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 
 /** Only record construction is shared; candidate selection and returned rows stay local to each read phase. */
@@ -82,7 +92,8 @@ function sameFingerprint(a: FileFingerprint, b: FileFingerprint): boolean {
 
 export class HistoryReader {
   private recordCache = new Map<string, Map<string, CachedRecordEntry>>();
-  private historyGenerations = new Map<string, number>();
+  // Group identity fences invalidated reads without retaining idle directories.
+  private activeReads = new Map<string, { readers: number }>();
   constructor(private store: Store, private lifetime: AbortSignal, private tasks: Set<Promise<unknown>>,
     private readRecordFile: (path: string) => Promise<unknown> = readJson) {}
   private clampHistoryLimit(limit = 20) {
@@ -94,7 +105,7 @@ export class HistoryReader {
   }
   invalidate(directory: string) {
     this.recordCache.delete(directory);
-    this.historyGenerations.set(directory, (this.historyGenerations.get(directory) ?? 0) + 1);
+    this.activeReads.delete(directory);
   }
   private getOrTouchRecordCache(directory: string): Map<string, CachedRecordEntry> | undefined {
     const existing = this.recordCache.get(directory);
@@ -147,16 +158,16 @@ export class HistoryReader {
   private async readAndValidateRecord(filePath: string): Promise<RecordReadOutcome> {
     let raw: unknown;
     try {
-      raw = await this.readRecordFile(filePath);
+      raw = await retryRead(() => this.readRecordFile(filePath));
+      if (raw === null) {
+        // readJson returns null both for ENOENT and for a JSON null.
+        await retryRead(() => stat(filePath));
+        return { status: "invalid" };
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { status: "enoent" };
       if (error instanceof SyntaxError) return { status: "invalid" };
       return { status: "io_error" };
-    }
-    if (raw === null) {
-      // `readJson` returns `null` on ENOENT; check stat so concurrent deletion isn't cached as invalid.
-      const exists = await stat(filePath).then(() => true, () => false);
-      return exists ? { status: "invalid" } : { status: "enoent" };
     }
     const parsed = executionSchema.safeParse(raw);
     return parsed.success ? { status: "valid", record: parsed.data } : { status: "invalid" };
@@ -187,18 +198,32 @@ export class HistoryReader {
     }
   }
   /** Reads up to `limit` newest valid execution records using a two-tier stat-verified cache and external disk index. */
-  private async records(directory: string, limit = 20, source = "", after?: PagePosition, rebuild = false): Promise<HistoryRow[]> {
-    const max = limit;
-    const startGen = this.historyGenerations.get(directory) ?? 0;
+  private async records(directory: string, limit = 20, source = "", after?: PagePosition, rebuild = false,
+    page: PageRead = { partial: false }): Promise<HistoryRow[]> {
+    const group = this.activeReads.get(directory) ?? { readers: 0 };
+    this.activeReads.set(directory, group);
+    group.readers++;
+    try {
+      return await this.readRecords(directory, limit, source, after, rebuild, group, page);
+    } finally {
+      group.readers--;
+      if (group.readers === 0 && this.activeReads.get(directory) === group) this.activeReads.delete(directory);
+    }
+  }
+
+  private async readRecords(directory: string, max: number, source: string, after: PagePosition | undefined,
+    rebuild: boolean, readGroup: { readers: number }, page: PageRead): Promise<HistoryRow[]> {
     let allFiles: string[];
     try {
-      allFiles = await readdir(directory);
+      allFiles = await retryRead(() => readdir(directory));
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw e;
     }
     const files = allFiles.filter(file => file.endsWith(".json"));
+    const stillCurrent = this.activeReads.get(directory) === readGroup;
     if (files.length === 0) {
+      if (!stillCurrent) return [];
       this.recordCache.delete(directory);
       if (!this.lifetime.aborted) {
         await rm(this.historyIndexPath(directory), { force: true }).catch(() => {});
@@ -207,12 +232,12 @@ export class HistoryReader {
     }
 
     let dirty = false;
-    let memMap = rebuild ? undefined : this.getOrTouchRecordCache(directory);
+    let memMap = rebuild || !stillCurrent ? undefined : this.getOrTouchRecordCache(directory);
     if (!memMap) {
       const loaded = rebuild ? { entries: new Map<string, HistoryIndexEntry>(), corrupt: false } : await this.loadHistoryIndex(directory);
       if (loaded.corrupt) dirty = true;
-      const currentGen = this.historyGenerations.get(directory) ?? 0;
-      const existing = !rebuild && currentGen === startGen ? this.getOrTouchRecordCache(directory) : undefined;
+      const currentGroup = this.activeReads.get(directory);
+      const existing = !rebuild && currentGroup === readGroup ? this.getOrTouchRecordCache(directory) : undefined;
       if (existing) {
         memMap = existing;
       } else {
@@ -226,7 +251,7 @@ export class HistoryReader {
             record: null,
           });
         }
-        if (currentGen === startGen) this.setRecordCache(directory, memMap);
+        if (currentGroup === readGroup) this.setRecordCache(directory, memMap);
       }
     }
 
@@ -243,7 +268,7 @@ export class HistoryReader {
       const batch = files.slice(offset, offset + HISTORY_STAT_BATCH_SIZE);
       const results = await Promise.all(batch.map(async file => {
         try {
-          const info = await stat(join(directory, file));
+          const info = await retryRead(() => stat(join(directory, file)));
           if (!info.isFile()) return null;
           return {
             file,
@@ -254,7 +279,8 @@ export class HistoryReader {
               ino: info.ino,
             } satisfies FileFingerprint,
           };
-        } catch {
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") page.partial = true;
           return null;
         }
       }));
@@ -287,6 +313,7 @@ export class HistoryReader {
         outcome: await this.readAndValidateRecord(join(directory, item.file)),
       })));
       for (const { file, fingerprint, outcome } of outcomes) {
+        if (outcome.status === "io_error") page.partial = true;
         const next = cacheEntry(fingerprint, outcome);
         if (next) { memMap.set(file, next); dirty = true; }
         else if (outcome.status === "enoent" && memMap.delete(file)) dirty = true;
@@ -320,6 +347,7 @@ export class HistoryReader {
         outcome: await this.readAndValidateRecord(join(directory, candidate.file)),
       })));
       for (const { candidate, outcome } of fetched) {
+        if (outcome.status === "io_error") page.partial = true;
         const prev = memMap.get(candidate.file);
         const next = cacheEntry(candidate.fingerprint, outcome);
         if (next) {
@@ -336,8 +364,8 @@ export class HistoryReader {
 
     recent.sort((a, b) => source ? comparePosition(a, b) : b.startedAt - a.startedAt || b.record.updatedAt - a.record.updatedAt);
 
-    const currentGen = this.historyGenerations.get(directory) ?? 0;
-    if (dirty && !this.lifetime.aborted && currentGen === startGen) {
+    const currentGroup = this.activeReads.get(directory);
+    if (dirty && !this.lifetime.aborted && currentGroup === readGroup) {
       await this.persistHistoryIndex(directory, memMap);
     }
     return recent;
@@ -371,8 +399,11 @@ export class HistoryReader {
         await rm(this.historyIndexPath(directory), { force: true });
       }
     }
-    const rows = (await Promise.all(directories.map((directory, i) => this.records(directory, max + 1, `${i}/`, after, options.rebuild)))).flat().sort(comparePosition);
+    // An unreadable file may sort before any returned row. Never advance past that gap.
+    const read = { partial: false };
+    const rows = (await Promise.all(directories.map((directory, i) => this.records(directory, max + 1, `${i}/`, after, options.rebuild, read)))).flat().sort(comparePosition);
     const page = rows.slice(0, max);
+    if (read.partial) return { records: page.map(row => row.record), nextCursor: null, partial: true };
     const last = page[page.length - 1];
     return {
       records: page.map(row => row.record),

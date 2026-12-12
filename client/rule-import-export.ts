@@ -8,9 +8,9 @@ import { validateRuleSettings } from "./shortcut-settings";
 
 const MAX_ACTION_LISTS = 40;
 
-const importBundleSchema = z.object({
+const importBundleSchema = z.strictObject({
   format: z.literal("paseo-hook-actions-rules").optional(),
-  version: z.number().int().positive().optional(),
+  version: z.literal(1).optional(),
   rules: z.array(recoveryRuleSchema).default([]),
   hookRules: z.array(hookRuleSchema).default([]),
   actionLists: z.array(actionListSchema).default([]),
@@ -23,6 +23,21 @@ export type ExportableRulesBundle = {
   hookRules: HookRule[];
   actionLists: ActionList[];
 };
+
+export function importChanges(before: ExportableRulesBundle, after: ExportableRulesBundle) {
+  let added = 0, changed = 0, removed = 0;
+  for (const key of ["rules", "hookRules", "actionLists"] as const) {
+    const previous = new Map(before[key].map((entry, index) => [entry.id, { index, entry }] as const));
+    after[key].forEach((entry, index) => {
+      const old = previous.get(entry.id);
+      if (!old) added++;
+      else if (old.index !== index || JSON.stringify(old.entry) !== JSON.stringify(entry)) changed++;
+      previous.delete(entry.id);
+    });
+    removed += previous.size;
+  }
+  return { added, changed, removed };
+}
 
 export function exportRulesConfigJson(bundle: ExportableRulesBundle): string {
   return JSON.stringify(
@@ -62,6 +77,7 @@ export function parseImportedRulesConfig(
       savedSettings: RecoverySettings;
       templates: ActionTemplate[];
       targets: Target[];
+      protectedActionListIds?: readonly string[];
     };
   },
 ): ParseImportResult {
@@ -79,6 +95,15 @@ export function parseImportedRulesConfig(
     return { ok: false, error: "导入内容必须是 JSON 对象。" };
   }
 
+  // Unversioned fragments can only be merged. Never infer deletions from omitted arrays.
+  const versioned = "version" in rawJson || "format" in rawJson;
+  if ((versioned || options.mode === "replace") &&
+      (!("version" in rawJson) || rawJson.version !== 1 || !("format" in rawJson) || rawJson.format !== "paseo-hook-actions-rules")) {
+    return { ok: false, error: "请使用版本为 1 的 Paseo 规则导出文件。" };
+  }
+  if (options.mode === "replace" && !["rules", "hookRules", "actionLists"].every(key => Object.hasOwn(rawJson, key))) {
+    return { ok: false, error: "替换需要完整的 rules、hookRules 和 actionLists 数组。仅导入部分内容请使用合并模式。" };
+  }
   const parsed = importBundleSchema.safeParse(rawJson);
   if (!parsed.success) {
     const details = parsed.error.issues.map(issue => `${issue.path.join(".") || "json"}: ${issue.message}`).join("\n");
@@ -86,7 +111,7 @@ export function parseImportedRulesConfig(
   }
 
   const incoming = parsed.data;
-  if (!incoming.rules.length && !incoming.hookRules.length && !incoming.actionLists.length) {
+  if (options.mode === "merge" && !incoming.rules.length && !incoming.hookRules.length && !incoming.actionLists.length) {
     return { ok: false, error: "导入内容中未包含任何规则或共享动作链。" };
   }
 
@@ -135,6 +160,7 @@ export function parseImportedRulesConfig(
       templates,
       savedSettings,
       options.reservedRuleIds ?? [],
+      options.validation.protectedActionListIds,
     );
     if (!checked.values) {
       return { ok: false, error: checked.error };

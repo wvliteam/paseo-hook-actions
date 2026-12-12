@@ -26,8 +26,9 @@ import {
   undoDeletedHookRule,
   undoDeletedRecoveryRule,
   type DeletedHookRuleEntry,
+  type DeletedRecoveryRuleEntry,
 } from "./hook-editor-state";
-import { eventDraft, TimingPicker } from "./hook-settings";
+import { ActionButton, eventDraft, TimingPicker } from "./hook-settings";
 import { useI18n } from "./i18n";
 import { countRuleDraftChanges, hookRuleSearchHaystack, hookTimingCategory, ruleSearchHaystack, type RuleTimingCategory } from "./rule-condition-summary";
 import { EditHookRuleModal, EditRuleModal, NewRuleModal } from "./rule-edit-modal";
@@ -77,7 +78,11 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [importExportOpen, setImportExportOpen] = useState(false);
   const [sample, setSample] = useState<RuleSample>({ provider: "codex", error: { code: "session_turn_limit_exceeded", message: "" } });
   const [rulesError, setRulesError] = useState("");
-  const [dirty, setDirty] = useState(false);
+  const [importUndo, setImportUndo] = useState<{
+    rules: RecoveryRule[]; extras: EventSettings;
+    deletedRules: DeletedRecoveryRuleEntry[]; deletedHookRules: DeletedHookRuleEntry[];
+    appliedRules: RecoveryRule[]; appliedExtras: EventSettings;
+  } | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [editingRule, setEditingRule] = useState<RuleEditSession | null>(null);
   const [editingHook, setEditingHook] = useState<HookRuleEditSession | null>(null);
@@ -95,14 +100,14 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [editRuleError, setEditRuleError] = useState("");
   const [orderingRuleId, setOrderingRuleId] = useState<string | null>(null);
   const [orderingHookRuleId, setOrderingHookRuleId] = useState<string | null>(null);
-  const [deletedRules, setDeletedRules] = useState<{ rule: RecoveryRule; index: number }[]>([]);
+  const [deletedRules, setDeletedRules] = useState<DeletedRecoveryRuleEntry[]>([]);
   const [deletedHookRules, setDeletedHookRules] = useState<DeletedHookRuleEntry[]>([]);
   const lastDeleted = deletedRules.at(-1);
   const lastDeletedHook = deletedHookRules.at(-1);
   const atRuleLimit = rulesDraft.length >= MAX_RECOVERY_RULES;
   const savingRules = useRef(false);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
-  const editingSessionActive = isEditing || editingRule !== null || editingHook !== null || newRuleDraft !== null;
+  const editingSessionActive = isEditing || editingRule !== null || editingHook !== null || newRuleDraft !== null || importExportOpen;
   const executionGuards = useExecutionGuardSettings(settings, editingSessionActive, theme, layout);
   const [screenWidth, setScreenWidth] = useState(0);
   const compactRules = layout.compact || (screenWidth > 0 && screenWidth < 720);
@@ -122,7 +127,6 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const moveRule = (id: string, target: number) => {
     if (!isEditing || settings.status !== "ready" || settings.saving || moveRuleToIndex(rulesDraft, id, target) === rulesDraft) return;
     setRulesDraft(current => moveRuleToIndex(current, id, target));
-    setDirty(true);
     setRulesError("");
   };
 
@@ -131,7 +135,6 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     const next = moveRuleToIndex(hookDraft.hookRules, id, target);
     if (next === hookDraft.hookRules) return;
     setHookDraft(prev => ({ ...prev, hookRules: next }));
-    setDirty(true);
     setRulesError("");
   };
 
@@ -227,15 +230,16 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     </View>;
   }
 
+  const revisionConflict = !!(isEditing && draftBase && draftBase.revision !== settings.revision);
   const saveRules = async () => {
-    if (savingRules.current || settings.saving || !draftBase) return;
-    const parsed = validateRuleSettings({ ...draftBase.values, ...hookDraft, rules: rulesDraft }, templates, settings.values, reservedRuleIds);
+    if (savingRules.current || settings.saving || !draftBase || revisionConflict) return;
+    const parsed = validateRuleSettings({ ...draftBase.values, ...hookDraft, rules: rulesDraft }, templates, settings.values, reservedRuleIds, settings.protectedActionListIds);
     if (!parsed.values) { setRulesError(parsed.error); return; }
     setRulesError("");
     savingRules.current = true;
     try {
       if (await settings.save(parsed.values, draftBase.revision)) {
-        setDirty(false);
+        setImportUndo(null);
         setIsEditing(false);
         setDeletedRules([]);
         setDeletedHookRules([]);
@@ -250,13 +254,13 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     syncDraftFromSettings(settings.values, settings.revision);
     setDeletedRules([]);
     setDeletedHookRules([]);
-    setDirty(false);
+    setImportUndo(null);
     setIsEditing(true);
   };
 
   const discardEditing = () => {
     syncDraftFromSettings(settings.values, settings.revision);
-    setDirty(false);
+    setImportUndo(null);
     setEditingRule(null);
     setEditingHook(null);
     setNewRuleDraft(null);
@@ -269,10 +273,9 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     setIsEditing(false);
   };
 
-  const requestCancelEditing = () => (dirty ? setConfirmCancelOpen(true) : discardEditing());
-
   const startNewRule = () => {
     if (settings.saving) return;
+    if (!isEditing) syncDraftFromSettings(settings.values, settings.revision);
     newEventDrafts.current.clear();
     setBlockedItems([]);
     failedDraft.current = { edited: false, enabledEdited: false, blocked: [] };
@@ -321,7 +324,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   };
 
   const config: HookConfig = { ...hookDraft, rules: rulesDraft };
-  const updateExtras = (patch: Partial<EventSettings>) => { setHookDraft(prev => ({ ...prev, ...patch })); setDirty(true); setRulesError(""); };
+  const updateExtras = (patch: Partial<EventSettings>) => { setHookDraft(prev => ({ ...prev, ...patch })); setRulesError(""); };
   const timingPicker = <TimingPicker value={newHook?.event ?? "failed"} choices={["failed", ...hookEvents]} theme={theme} change={value => {
     if (!newRuleDraft || value === (newHook?.event ?? "failed")) return;
     setSelectedPresetId(null);
@@ -361,48 +364,49 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     ? hookDraftIssues(newHook, config.actionLists, { rules: rulesDraft, hookRules: hookDraft.hookRules, reservedRuleIds }).all.length > 0
     : !!failureOrderIssue || newFailureActions.some(action => !!stepIssue("failed", action)));
 
-  const addEventRule = () => {
-    if (!newHook || blockedItems.length) return;
-    const baseSnapshot = isEditing && draftBase
-      ? draftBase
-      : { values: editableShortcutSettings(settings.values, templates), revision: settings.revision };
-    const parsed = validateRuleSettings({ ...baseSnapshot.values, ...hookDraft, rules: rulesDraft, hookRules: [...hookDraft.hookRules, newHook] }, templates, baseSnapshot.values, reservedRuleIds);
-    if (!parsed.values) { setNewRuleError(parsed.error); return; }
-    if (!isEditing) {
-      setDraftBase(baseSnapshot);
-      setDeletedRules([]);
-      setDeletedHookRules([]);
-      setIsEditing(true);
-    }
-    updateExtras({ hookRules: parsed.values.hookRules });
-    if (timingCategory === "failed") setTimingCategory("all");
-    setSearchQuery(""); setStatusFilter("all");
-    setNewHook(null); setNewRuleDraft(null); setNewRuleError("");
-  };
-
   const addNewRule = () => {
-    if (!newRuleDraft || blockedItems.length) return;
-    if (atRuleLimit) { setNewRuleError(tx("恢复规则数量已达上限")); return; }
-    const parsed = recoveryRuleSchema.safeParse(newRuleDraft);
-    if (!parsed.success) { setNewRuleError(parsed.error.issues.map(issue => `${issue.path.join(".") || "rule"}: ${issue.message}`).join("\n")); return; }
-    const idIssue = ruleIdCollisionError(parsed.data.id, { rules: rulesDraft, hookRules: hookDraft.hookRules, reservedRuleIds });
+    if (!newRuleDraft || blockedItems.length || !draftBase) return;
+    // Direct creation has no list edits to merge. Append to one consistent snapshot,
+    // including external changes received since opening. Never rebase an existing draft.
+    const base = !isEditing && draftBase.revision !== settings.revision
+      ? { values: editableShortcutSettings(settings.values, templates), revision: settings.revision }
+      : draftBase;
+    const current = isEditing ? { ...base.values, ...hookDraft, rules: rulesDraft } : base.values;
+    const listId = (newHook ?? newRuleDraft).actionListId;
+    if (base !== draftBase && listId && JSON.stringify(current.actionLists.find(list => list.id === listId)) !==
+        JSON.stringify(draftBase.values.actionLists.find(list => list.id === listId))) {
+      setNewRuleError(tx("此动作链已在其他位置更新，请重新打开后再编辑。"));
+      return;
+    }
+    const idIssue = ruleIdCollisionError((newHook ?? newRuleDraft).id, {
+      rules: current.rules, hookRules: current.hookRules, reservedRuleIds,
+    });
     if (idIssue) { setNewRuleError(idIssue); return; }
-    const baseSnapshot = isEditing && draftBase
-      ? draftBase
-      : { values: editableShortcutSettings(settings.values, templates), revision: settings.revision };
-    const checked = validateRuleSettings({ ...baseSnapshot.values, ...hookDraft, rules: [...rulesDraft, parsed.data] }, templates, baseSnapshot.values, reservedRuleIds);
+    let next: RecoverySettings;
+    if (newHook) {
+      next = { ...current, hookRules: [...current.hookRules, newHook] };
+    } else {
+      if (current.rules.length >= MAX_RECOVERY_RULES) { setNewRuleError(tx("恢复规则数量已达上限")); return; }
+      const parsed = recoveryRuleSchema.safeParse(newRuleDraft);
+      if (!parsed.success) { setNewRuleError(parsed.error.issues.map(issue => `${issue.path.join(".") || "rule"}: ${issue.message}`).join("\n")); return; }
+      next = { ...current, rules: [...current.rules, parsed.data] };
+    }
+    const checked = validateRuleSettings(next, templates, base.values, reservedRuleIds);
     if (!checked.values) { setNewRuleError(checked.error); return; }
     if (!isEditing) {
-      setDraftBase(baseSnapshot);
+      setDraftBase(base);
       setDeletedRules([]);
       setDeletedHookRules([]);
       setIsEditing(true);
     }
-    setRulesDraft(checked.values.rules);
-    setDirty(true); setRulesError("");
-    if (timingCategory === "events" || timingCategory === "startup") setTimingCategory("all");
+    const { rules, hookRules, actionLists, targets } = checked.values;
+    setRulesDraft(rules);
+    setHookDraft({ hookRules, actionLists, targets });
+    setRulesError("");
+    const category = newHook ? hookTimingCategory(newHook.event) : "failed";
+    if (timingCategory !== category) setTimingCategory("all");
     setSearchQuery(""); setStatusFilter("all");
-    setNewRuleDraft(null); setNewRuleError("");
+    setNewHook(null); setNewRuleDraft(null); setNewRuleError("");
   };
 
   const startEditRule = (index: number) => {
@@ -429,7 +433,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     if (!checked.values) { setEditRuleError(checked.error); return; }
     if (!isEditing) { setDraftBase(editingRule.openedBase); setIsEditing(true); }
     setRulesDraft(checked.values.rules);
-    setDirty(true); setRulesError(""); setEditingRule(null); setEditRuleError("");
+    setRulesError(""); setEditingRule(null); setEditRuleError("");
   };
 
   const startEditHookRule = (index: number) => {
@@ -463,7 +467,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     const copy: RecoveryRule = { ...structuredClone(target), id: uniqueRuleId(`${target.id}-copy`, collectRuleIds(rulesDraft, hookDraft.hookRules, reservedRuleIds)), enabled: false };
     setRulesDraft(current => { const next = [...current]; next.splice(index + 1, 0, copy); return next; });
     if (statusFilter === "enabled") setStatusFilter("all");
-    setDirty(true); setRulesError("");
+    setRulesError("");
   };
 
   const duplicateHookRuleAt = (index: number) => {
@@ -477,7 +481,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const deleteRuleAt = (index: number) => {
     const target = rulesDraft[index];
     if (!target) return;
-    setDirty(true); setRulesError("");
+    setRulesError("");
     setDeletedRules(current => [...current, { rule: target, index }]);
     setRulesDraft(current => current.filter((_, i) => i !== index));
     if (editingRule && (editingRule.originalId === target.id || editingRule.index === index)) setEditingRule(null);
@@ -497,7 +501,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     if (savingRules.current || settings.saving) return;
     const restored = undoDeletedRecoveryRule(deletedRules, rulesDraft, hookDraft.hookRules, reservedRuleIds);
     if (!restored) return;
-    setRulesDraft(restored.rules); setDeletedRules(restored.deletedRules); setDirty(true); setRulesError("");
+    setRulesDraft(restored.rules); setDeletedRules(restored.deletedRules); setRulesError("");
   };
 
   const undoHookHint = hookRuleUndoHint(lastDeletedHook, hookDraft.hookRules, rulesDraft, reservedRuleIds);
@@ -532,8 +536,19 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         hookRules: draftBase.values.hookRules, actionLists: draftBase.values.actionLists, targets: draftBase.values.targets,
       })
     : 0;
-  const hasUnsavedChanges = dirty || draftChangeCount > 0;
-  const displayChangeCount = draftChangeCount || (dirty ? 1 : 0);
+  const hasUnsavedChanges = draftChangeCount > 0;
+  const requestCancelEditing = () => (hasUnsavedChanges ? setConfirmCancelOpen(true) : discardEditing());
+  // Immutable draft references make undo available only until the next edit.
+  const canUndoImport = importUndo && rulesDraft === importUndo.appliedRules && hookDraft === importUndo.appliedExtras;
+  const undoImport = () => {
+    if (!canUndoImport || settings.saving) return;
+    setRulesDraft(importUndo.rules);
+    setHookDraft(importUndo.extras);
+    setDeletedRules(importUndo.deletedRules);
+    setDeletedHookRules(importUndo.deletedHookRules);
+    setImportUndo(null);
+    setRulesError("");
+  };
   const execution = resolveShortcutSettings(config, templates);
 
   const tabOptions: Array<{ value: SettingsTab; label: string }> = [
@@ -575,9 +590,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           statusFilter={statusFilter}
           statusCounts={statusCounts}
           hasFilters={hasFilters}
-          activeError={activeError}
           executionIssues={library.status === "ready" ? execution.issues : []}
-          showRevisionConflict={Boolean(isEditing && draftBase && draftBase.revision !== settings.revision)}
           lastDeleted={lastDeleted}
           deletedCount={deletedRules.length}
           undoHint={undoHint}
@@ -600,18 +613,20 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           onRequestCancelEditing={requestCancelEditing}
           onStartNewRule={startNewRule}
           onOpenDryRun={() => setDryOpen(true)}
-          onOpenImportExport={() => setImportExportOpen(true)}
+          onOpenImportExport={() => {
+            if (!isEditing) syncDraftFromSettings(settings.values, settings.revision);
+            setImportExportOpen(true);
+          }}
           onStartEditRule={startEditRule}
           onDuplicateRule={duplicateRuleAt}
           onDeleteRule={deleteRuleAt}
-          onToggleRule={index => { setRulesDraft(current => current.map((rule, i) => i === index ? { ...rule, enabled: !rule.enabled } : rule)); setDirty(true); setRulesError(""); }}
+          onToggleRule={index => { setRulesDraft(current => current.map((rule, i) => i === index ? { ...rule, enabled: !rule.enabled } : rule)); setRulesError(""); }}
           onChooseOrder={setOrderingRuleId}
           onStartEditHookRule={startEditHookRule}
           onDuplicateHookRule={duplicateHookRuleAt}
           onDeleteHookRule={deleteHookRuleAt}
           onToggleHookRule={index => updateExtras({ hookRules: hookDraft.hookRules.map((rule, i) => i === index ? { ...rule, enabled: !rule.enabled } : rule) })}
           onChooseHookOrder={setOrderingHookRuleId}
-          onAdoptLatestRevision={() => { setDraftBase({ values: editableShortcutSettings(settings.values, templates), revision: settings.revision }); setRulesError(""); }}
           onUndoDelete={undoLastDelete}
           onDismissDelete={() => setDeletedRules(current => current.slice(0, -1))}
           onUndoHookDelete={undoLastHookDelete}
@@ -650,6 +665,20 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
       {activeTab === "guards" && executionGuards?.executionSettingsSection}
 
+      {!!activeError && (isEditing || activeTab === "rules") && (
+        <AlertBanner tone="danger" theme={theme}>
+          {tx("规则保存失败")} · {activeError}{isEditing ? ` ${tx("草稿已保留，请重试保存。")}` : ""}
+        </AlertBanner>
+      )}
+      {revisionConflict && (
+        <AlertBanner tone="warning" theme={theme}
+          action={<ActionButton theme={theme} label={tx("切换到最新修订")} disabled={settings.saving} onPress={() => {
+            setDraftBase({ values: editableShortcutSettings(settings.values, templates), revision: settings.revision });
+            setRulesError("");
+          }} />}>
+          {tx("配置已在其他位置更新，当前草稿基于旧版本。切换到最新修订后点击「保存规则」，将以当前草稿覆盖其他位置对失败规则、事件规则、共享动作链与目标的修改；若不想覆盖，请点击「取消」放弃草稿。")}
+        </AlertBanner>
+      )}
       {isEditing && (
         <View
           testID="draft-savebar"
@@ -663,17 +692,18 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         >
           <View style={{ gap: 2 }}>
             <Text style={{ color: hasUnsavedChanges ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 13, fontWeight: "600" }}>
-              {settings.saving ? tx("正在保存…") : hasUnsavedChanges ? tx("{{p0}} 处更改未保存", { p0: displayChangeCount }) : tx("尚无更改")}
+              {settings.saving ? tx("正在保存…") : hasUnsavedChanges ? tx("{{p0}} 处更改未保存", { p0: draftChangeCount }) : tx("尚无更改")}
             </Text>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{tx("保存规则后生效")}</Text>
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            {canUndoImport && <ActionButton theme={theme} label={tx("撤销导入")} disabled={settings.saving} onPress={undoImport} />}
             <Pressable accessibilityRole="button" accessibilityLabel={tx("放弃")} disabled={settings.saving} onPress={requestCancelEditing}
               style={s => [buttonStyle(), { backgroundColor: s.pressed ? theme.colors.surface2 : isHovered(s) ? theme.colors.surface1 : theme.colors.surface0 }]}>
               <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>{tx("放弃")}</Text>
             </Pressable>
-            <Pressable accessibilityRole="button" accessibilityLabel={tx("保存规则")} disabled={settings.saving || !hasUnsavedChanges} onPress={() => void saveRules()}
-              style={s => [buttonStyle(true), { opacity: settings.saving || !hasUnsavedChanges ? 0.45 : s.pressed ? 0.85 : isHovered(s) ? 0.92 : 1 }]}>
+            <Pressable accessibilityRole="button" accessibilityLabel={tx("保存规则")} disabled={settings.saving || revisionConflict || !hasUnsavedChanges} onPress={() => void saveRules()}
+              style={s => [buttonStyle(true), { opacity: settings.saving || revisionConflict || !hasUnsavedChanges ? 0.45 : s.pressed ? 0.85 : isHovered(s) ? 0.92 : 1 }]}>
               <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>
                 {settings.saving ? tx("正在保存…") : activeError ? tx("重试保存") : tx("保存规则")}
               </Text>
@@ -689,16 +719,17 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       <TargetsModal state={targetEdit} error={builtin(targetError || "")} disabled={settings.saving} theme={theme} compact={layout.compact}
         change={targets => { setTargetError(""); setTargetEdit(current => current && { ...current, targets }); }} close={() => setTargetEdit(null)} save={() => void saveTargets()} />
       <DraftPreviewModal open={dryOpen} config={execution.values} sample={sample} change={setSample} onOpenChange={setDryOpen} theme={theme} compact={layout.compact} />
-      <RuleImportExportModal
-        open={importExportOpen}
+      {importExportOpen && draftBase && <RuleImportExportModal
+        open
         rules={rulesDraft}
         hookRules={hookDraft.hookRules}
         actionLists={hookDraft.actionLists}
         reservedRuleIds={reservedRuleIds}
         reservedActionListIds={actionListProtection.reservedIds}
         validation={{
-          baseSettings: isEditing && draftBase ? draftBase.values : editableShortcutSettings(settings.values, templates),
+          baseSettings: draftBase.values,
           savedSettings: settings.values,
+          protectedActionListIds: settings.protectedActionListIds,
           templates,
           targets: hookDraft.targets,
         }}
@@ -707,18 +738,16 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         compact={layout.compact}
         onOpenChange={setImportExportOpen}
         onImport={({ rules, hookRules, actionLists }) => {
-          if (!isEditing) {
-            setDraftBase({ values: editableShortcutSettings(settings.values, templates), revision: settings.revision });
-            setIsEditing(true);
-          }
+          const appliedExtras = { ...hookDraft, hookRules, actionLists };
+          setImportUndo({ rules: rulesDraft, extras: hookDraft, deletedRules, deletedHookRules, appliedRules: rules, appliedExtras });
+          setIsEditing(true);
           setDeletedRules([]);
           setDeletedHookRules([]);
           setRulesDraft(rules);
-          setHookDraft(prev => ({ ...prev, hookRules, actionLists }));
-          setDirty(true);
+          setHookDraft(appliedExtras);
           setRulesError("");
         }}
-      />
+      />}
       <DiscardRulesModal open={confirmCancelOpen} disabled={settings.saving} theme={theme} onOpenChange={setConfirmCancelOpen} discard={discardEditing} />
       <RuleOrderModal orderingRuleId={orderingRuleId} rules={rulesDraft} saving={settings.saving} theme={theme} onClose={() => setOrderingRuleId(null)} onMove={moveRule} />
       <RuleOrderModal orderingRuleId={orderingHookRuleId} rules={hookDraft.hookRules} saving={settings.saving} theme={theme} title={tx("调整事件规则顺序")} onClose={() => setOrderingHookRuleId(null)} onMove={moveHookRule} />
@@ -804,7 +833,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           setNewRuleError("");
           setNewRuleDraft(current => current ? { ...current, ...update, ...(update.actions && { actionListId: undefined }) } : current);
         }}
-        onConfirm={newHook ? addEventRule : addNewRule}
+        onConfirm={addNewRule}
       />
     </View>
   );
