@@ -4,6 +4,7 @@ export const previewMessages: Record<string, string> = {
   "样例优先级冲突。当前有 {{count}} 条规则匹配，按顺序选择 {{rule}}。": "Sample priority conflict. {{count}} rules match, and {{rule}} is selected first.",
   "被 {{rule}} 遮挡": "Shadowed by {{rule}}",
   "使用样例的等待时长判断哪几条规则已到期。每条规则可对同一请求或轮次独立触发一次。": "The sample wait time determines which rules are due. Each rule can trigger once independently for the same request or turn.",
+  "后台会话跳过自动规则": "Automatic rules are skipped for background sessions",
   "后台会话跳过超时提醒": "Timeout reminders are skipped for background sessions",
   "失效引用": "Invalid reference",
   "动作配置无效": "Invalid action configuration",

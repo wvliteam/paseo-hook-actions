@@ -4,6 +4,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PaseoAgent } from "@getpaseo/client";
+import { failureCategory } from "../client/history-diagnostics";
+import { HistoryReader } from "../server/history-reader";
 import { Controller } from "../server/controller";
 import { hash, Store, writeAtomic } from "../server/store";
 import type { Entry, Live, Page, Session, TurnEvent } from "../server/types";
@@ -320,4 +322,29 @@ test("the originating hook returns during compact observation and cancellation s
   assert.equal(row.state, "uncertain");
   assert.equal(row.steps[1].submission, undefined);
   assert.deepEqual(f.sent, ["/compact"]);
+});
+
+test("a rejected notification before continue appears in failed history with its measured duration", async t => {
+  const f = await setup(t);
+  f.config.targets = [{ id: "ops", kind: "webhook", url: "https://example.invalid/hook" }];
+  f.config.hookRules[0].actions = [
+    { type: "notify", target: "ops", text: "ready" },
+    { type: "continue", prompt: "next" },
+  ];
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 500 }));
+  await f.user("source");
+  const [row] = await f.controller.hooks.history("a");
+  assert.equal(row.state, "failed");
+  assert.match(row.reason, /HTTP 500/);
+  const [notify, next] = row.steps;
+  assert.equal(notify.failed, true);
+  assert.equal(notify.state, row.reason);
+  assert.ok(Number.isInteger(notify.durationMs) && notify.durationMs! >= 0);
+  assert.equal(next.state, "未提交");
+  assert.equal(next.durationMs, undefined);
+  assert.deepEqual(f.sent, []);
+  const reader = new HistoryReader(new Store(f.dir), new AbortController().signal, new Set());
+  const page = await reader.page("a", { limit: 10, filter: { state: "failed" } });
+  assert.deepEqual(page.records.map(record => record.id), [row.id]);
+  assert.equal(failureCategory(page.records[0]), "notification");
 });

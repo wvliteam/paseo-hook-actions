@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ActionTemplate } from "../shared/action-templates";
+import { builtinMessage } from "../shared/i18n";
 import { permissionBinding } from "../shared/event-catalog";
 import { actionChainIssue, hookMatches, renderActions, type HookConfig, type HookRule, type Target } from "../shared/hook-actions";
 import { explainRuleSample } from "../shared/rule-explanation";
@@ -186,3 +187,20 @@ test("permission matching sees the resolved action and respects request guard fa
   assert.deepEqual(tool.rows.map(row => row.status), ["first", "shadowed"]);
   assert.equal(tool.firing[0].actions[0].type, "permission");
 });
+
+for (const event of ["failed", "completed", "permission", "create"] as const) {
+  test(`${event} previews skip background sessions with a localized reason`, () => {
+    const document = event === "failed" ? config({ rules: [failure("background")] })
+      : config({ hookRules: [hook("background", { event,
+        actions: event === "create" ? [{ type: "instruction", text: "read first" }] : [{ type: "note", text: "ready" }],
+      })] });
+    const result = explainRuleSample(document, [], event, sample, { "agent.background": true });
+    assert.equal(result.matchCount, 0);
+    assert.deepEqual(result.firing, []);
+    const [row] = result.rows;
+    assert.equal(row.status, "skipped");
+    assert.equal(row.reason, "后台会话跳过自动规则");
+    assert.equal(builtinMessage(row.reason, "zh-CN"), "后台会话跳过自动规则");
+    assert.equal(builtinMessage(row.reason, "en"), "Automatic rules are skipped for background sessions");
+  });
+}

@@ -449,3 +449,18 @@ test("coverage: upgrading timeout identities honors an existing legacy delivery 
  assert.equal(f.notes.size,1);
  assert.equal((await f.runner.history(agent.id)).filter(row=>row.event==="slowRequest").length,1);
 });
+
+test("a missing MCP target rolls back both startup steps and their timings", async t => {
+  const f = await fixture(t, [{ ...rule("resume"), actions: [
+    { type: "instruction", text: "read first" }, { type: "mcp", target: "mcp" },
+  ] }]);
+  f.config.targets = [];
+  const request: PluginSessionOpenRequest = { ...agent, agentId: agent.id, reason: "resume", purpose: "interactive",
+    labels: {}, tools: [], mcpServers: {}, env: {} };
+  assert.deepEqual(await f.runner.open(request), request);
+  const [row] = await f.runner.history(agent.id);
+  assert.equal(row.state, "skipped");
+  assert.equal(row.reason, "MCP 目标不存在");
+  assert.deepEqual(row.steps.map(step => step.state), ["未应用", "未应用"]);
+  assert.ok(row.steps.every(step => step.durationMs === undefined));
+});

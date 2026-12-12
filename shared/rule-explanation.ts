@@ -109,7 +109,7 @@ export function explainRuleSample(config: HookConfig, templates: readonly Action
     ...extra,
   };
   const background = readField(event, "agent.background", facts);
-  const backgroundTimeout = independent && background.status === "value" && background.value === true;
+  const isBackground = background.status === "value" && background.value === true;
   const firing: { id: string; actions: HookAction[] }[] = [];
   let matchCount = 0;
   const rows = candidates.map((original): RulePreviewRow => {
@@ -117,7 +117,8 @@ export function explainRuleSample(config: HookConfig, templates: readonly Action
     const identity = { id, displayName };
     if (!original.enabled) return { ...identity, status: "skipped", reason: "已停用" };
     if ("event" in original && original.event !== event) return { ...identity, status: "skipped", reason: "事件不匹配" };
-    if (backgroundTimeout) return { ...identity, status: "skipped", reason: "后台会话跳过超时提醒" };
+    if (isBackground) return { ...identity, status: "skipped",
+      reason: independent ? "后台会话跳过超时提醒" : "后台会话跳过自动规则" };
     const binding = issuesByRule.get(id);
     if (binding) {
       const { shortcutId, actionListId, reason } = binding;

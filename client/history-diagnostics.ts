@@ -25,6 +25,8 @@ export function historyBoundary(value: string, end: boolean): number | undefined
   return (rollback > 0 && sameMinute(later) ? later : date).getTime() + 59999;
 }
 
+// Only failed executions are categorized. Atomic startup rollbacks are skipped,
+// so the startup label applies only to explicitly failed startup steps.
 export const failureLabels = {
   turn: "模型轮次失败",
   notification: "通知动作失败",

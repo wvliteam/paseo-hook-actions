@@ -57,12 +57,13 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
   let finishStep: ReturnType<typeof startStepTimer> | undefined;
   const stop = async (error: unknown) => {
     finishStep?.();
-    row.state = error instanceof DeliveryUncertain ? "uncertain" : signal.aborted ? "canceled" : "skipped";
+    row.state = error instanceof DeliveryUncertain ? "uncertain"
+      : error instanceof ActionFailed ? "failed" : signal.aborted ? "canceled" : "skipped";
     row.reason = error instanceof Error ? error.message : "成功规则执行中止";
     if (error instanceof DeliveryUncertain) step.submission = "unknown";
     else delete step.submission;
     if (error instanceof ActionFailed) step.failed = true;
-    step.state = error instanceof DeliveryUncertain ? row.reason : "未提交";
+    step.state = error instanceof DeliveryUncertain || error instanceof ActionFailed ? row.reason : "未提交";
     tracker.cancelNext(agent);
     await c.save(row);
   };

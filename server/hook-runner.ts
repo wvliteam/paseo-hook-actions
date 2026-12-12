@@ -453,7 +453,10 @@ export class HookRunner {
     } catch (e) {
       finishStep?.();
       record.state = "skipped"; record.reason = (e as Error).message;
-      for (const step of record.steps) step.state = "未应用";
+      for (const step of record.steps) {
+        step.state = "未应用";
+        delete step.durationMs;
+      }
       result = request;
     }
     await save();
