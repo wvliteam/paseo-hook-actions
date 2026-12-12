@@ -42,7 +42,7 @@ npm run preview:h5 -- --port 4179
 BROWSER_TEST_URL=http://127.0.0.1:4179 npm run test:browser
 ```
 
-The 12 suites contain 67 cases.
+The 13 suites contain 74 cases.
 
 | Suite | Cases | Coverage |
 | --- | ---: | --- |
@@ -58,6 +58,7 @@ The 12 suites contain 67 cases.
 | `i18n-transient` | 7 | Validation, Webhook diagnostics and recovery errors during language changes |
 | `i18n-boundaries` | 5 | Revision conflicts, save errors, explicit labels and recovery action branches |
 | `unified-rules-and-tabs` | 10 | Tabs and filters, creation and revision conflicts, draft changes, import validation, replacement and undo |
+| `rule-management` | 7 | Filtered batch operations, narrow screens, export and file import, renamed IDs, searchable notes, English labels and revision conflicts |
 
 The runner creates its own browser session, runs suites sequentially because they share a page, and closes only that session in `finally`. It checks CLI errors, result format, expected case counts and every case status; a failed assertion or incomplete result makes the command exit nonzero. Each run writes raw command logs, `results.json` and `junit.xml` to `test-results/browser/`, replacing the previous run's files for the selected suites. Archive that directory before rerunning if evidence must be retained. Avoid concurrent runs in the same checkout because they share the report directory.
 

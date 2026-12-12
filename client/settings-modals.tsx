@@ -1,7 +1,7 @@
 import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Modal, useToast } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import type { ActionTemplate } from "../shared/action-templates";
 import type { RecoverySettings } from "../shared/contracts";
@@ -9,9 +9,10 @@ import type { ActionList, HookConfig, HookRule, Target } from "../shared/hook-ac
 import type { RecoveryRule, RuleSample } from "../shared/rules";
 import { DryRun, TargetEditor } from "./hook-settings";
 import { RuleFooter } from "./rule-form";
-import { exportRulesConfigJson, importChanges, parseImportedRulesConfig, type ImportMode } from "./rule-import-export";
+import { exportRulesConfigJson, importChanges, parseImportedRulesConfig, type ExportableRulesBundle, type ImportMode } from "./rule-import-export";
 import { RuleEditorScroll } from "./rule-select";
-import { AlertBanner, isHovered, primaryButtonFill, SegmentedControl } from "./ui-primitives";
+import { downloadRules, pickRulesFile, supportsLocalFiles } from "./rule-files";
+import { UiButton, AlertBanner, isHovered, primaryButtonFill, SegmentedControl } from "./ui-primitives";
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -62,6 +63,7 @@ export function RuleImportExportModal({
   hookRules,
   actionLists,
   reservedRuleIds,
+  exportSelection,
   reservedActionListIds,
   validation,
   disabled,
@@ -74,6 +76,7 @@ export function RuleImportExportModal({
   rules: RecoveryRule[];
   hookRules: HookRule[];
   actionLists: ActionList[];
+  exportSelection?: ExportableRulesBundle | null;
   reservedRuleIds: readonly string[];
   reservedActionListIds: readonly string[];
   validation?: {
@@ -95,7 +98,19 @@ export function RuleImportExportModal({
   const [mode, setMode] = useState<ImportMode>("merge");
   const [showError, setShowError] = useState(false);
   const current = { rules, hookRules, actionLists };
-  const exportedJson = exportRulesConfigJson(current);
+  const [autoRename, setAutoRename] = useState(false);
+  const readVersion = useRef(0);
+  const exportedJson = useMemo(() => exportRulesConfigJson(exportSelection ?? { rules, hookRules, actionLists }),
+    [exportSelection, rules, hookRules, actionLists]);
+  const fileError = () => toast.show(tx("文件操作失败，请使用复制或粘贴。"), { variant: "error" });
+  const pickFile = () => {
+    const version = ++readVersion.current;
+    pickRulesFile(text => {
+      if (version !== readVersion.current) return;
+      setImportText(text);
+      setShowError(true);
+    }, () => { if (version === readVersion.current) fileError(); });
+  };
   const primaryFill = primaryButtonFill(theme);
 
   const handleCopy = async () => {
@@ -117,6 +132,7 @@ export function RuleImportExportModal({
     reservedRuleIds,
     reservedActionListIds,
     mode,
+    autoRename,
     validation,
   }) : null;
   const error = showError && result && !result.ok ? result.error : "";
@@ -134,12 +150,17 @@ export function RuleImportExportModal({
   };
 
   return (
-    <Modal title={tx("导入 / 导出规则 JSON")} open={open} onOpenChange={onOpenChange}>
+    <Modal title={tx(exportSelection ? "导出所选" : "导入 / 导出规则 JSON")} open={open} onOpenChange={onOpenChange}>
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         <RuleEditorScroll theme={theme} compact={compact}>
           <View style={{ gap: 8 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}>{tx("导出当前规则")}</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}>
+                {exportSelection ? tx("已选 {{p0}} 条", { p0: exportSelection.rules.length + exportSelection.hookRules.length }) : tx("导出当前规则")}
+              </Text>
+              {supportsLocalFiles && <UiButton theme={theme} label={tx("下载 JSON")} onPress={() => {
+                try { downloadRules(exportedJson); } catch { fileError(); }
+              }} />}
               <Pressable accessibilityRole="button" accessibilityLabel={tx("复制 JSON")} onPress={() => void handleCopy()}
                 style={s => ({
                   minHeight: 32, justifyContent: "center", paddingHorizontal: 10, borderRadius: 7, borderWidth: 1, borderColor: theme.colors.border,
@@ -151,15 +172,19 @@ export function RuleImportExportModal({
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
               {tx("仅导出失败规则、事件规则与共享动作链，不包含通知目标 URL 与本地凭据。")}
             </Text>
-            <View style={{ maxHeight: 160, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
-              <Text selectable numberOfLines={8} style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 11.5, lineHeight: 17 }}>
-                {exportedJson}
-              </Text>
-            </View>
+            {exportSelection && <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 18 }}>
+              {tx("建议使用合并模式导入所选规则。替换会删除文件中未包含的规则和动作链。")}
+            </Text>}
+            <TextInput accessibilityLabel={tx("导出的 JSON")} multiline readOnly value={exportedJson} selectTextOnFocus
+              style={{ height: exportSelection ? 280 : 130, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1, color: theme.colors.foreground, fontFamily: "monospace", fontSize: 11.5, lineHeight: 17 }} />
           </View>
 
-          <View style={{ gap: 8, paddingTop: 4 }}>
-            <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}>{tx("导入规则 JSON")}</Text>
+          {exportSelection ? <UiButton theme={theme} label={tx("完成")} onPress={() => onOpenChange(false)} /> : <View style={{ gap: 8, paddingTop: 4 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}>{tx("导入规则 JSON")}</Text>
+              {supportsLocalFiles && <UiButton theme={theme} label={tx("选择 JSON 文件")} disabled={disabled} onPress={pickFile} />}
+            </View>
             <SegmentedControl<ImportMode>
               label={tx("导入模式")}
               value={mode}
@@ -170,10 +195,15 @@ export function RuleImportExportModal({
               theme={theme}
               onValueChange={value => { setMode(value); setShowError(false); }}
             />
+            {mode === "merge" && <Pressable accessibilityRole="checkbox" aria-checked={autoRename} accessibilityState={{ checked: autoRename }}
+              onPress={() => { setAutoRename(!autoRename); setShowError(false); }} style={{ flexDirection: "row", gap: 8, alignItems: "center", minHeight: 36 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 17 }}>{autoRename ? "☑" : "☐"}</Text>
+              <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: 13 }}>{tx("自动重命名冲突项，停用重命名的规则")}</Text>
+            </Pressable>}
             <TextInput
               accessibilityLabel={tx("导入 JSON 内容")}
               value={importText}
-              onChangeText={value => { setShowError(false); setImportText(value); }}
+              onChangeText={value => { readVersion.current++; setShowError(false); setImportText(value); }}
               multiline
               placeholder={tx("粘贴导出的规则 JSON…")}
               placeholderTextColor={theme.colors.foregroundMuted}
@@ -197,7 +227,9 @@ export function RuleImportExportModal({
                 p0: changes.added, p1: changes.changed, p2: changes.removed,
               })}
             </Text>}
-            {!!error && <AlertBanner tone="danger" theme={theme}>{builtin(error)}</AlertBanner>}
+            {result?.ok && mode === "merge" && result.renamed.length > 0 &&
+              <Text selectable style={{ color: theme.colors.foregroundMuted }}>{result.renamed.join("\n")}</Text>}
+            {!!error && <AlertBanner tone="danger" theme={theme}>{builtin(error)}{result && !result.ok && result.missing ? "\n" + result.missing.join("\n") : ""}</AlertBanner>}
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
               <Pressable accessibilityRole="button" disabled={disabled} onPress={() => onOpenChange(false)}
                 style={s => ({
@@ -214,7 +246,7 @@ export function RuleImportExportModal({
                 <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>{tx("导入到草稿")}</Text>
               </Pressable>
             </View>
-          </View>
+          </View>}
         </RuleEditorScroll>
       </Modal.Content>
     </Modal>

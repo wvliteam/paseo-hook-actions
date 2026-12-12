@@ -368,11 +368,15 @@ test("coverage: timeout escalation retains per-rule receipts across a runtime re
  await f.runtime.started({agent,turnId:"t"});await until(()=>f.notes.size===1);
  await f.runtime.stop();
  const reloaded=new EventRuntime(join(f.store.directory,"events"),f.runner,f.controller,async()=>f.config);
- t.after(()=>reloaded.stop());
- reloaded.connect({agents:{ref:()=>f.handle,list:async()=>({entries:[],pageInfo:{}})}} as unknown as PaseoApi);
- await until(()=>f.notes.size===2);
- assert.deepEqual([...f.notes.values()],["one","two"]);
- assert.equal((await f.runner.history(agent.id)).filter(r=>r.event==="slowTurn").length,2);
+ try {
+   reloaded.connect({agents:{ref:()=>f.handle,list:async()=>({entries:[],pageInfo:{}})}} as unknown as PaseoApi);
+   await until(()=>f.notes.size===2);
+   assert.deepEqual([...f.notes.values()],["one","two"]);
+   assert.equal((await f.runner.history(agent.id)).filter(r=>r.event==="slowTurn").length,2);
+ } finally {
+   // Finish pending reminder writes before fixture teardown removes the shared directory.
+   await reloaded.stop();
+ }
 });
 
 test("coverage: slow request escalation stops after the actual request is resolved",async t=>{

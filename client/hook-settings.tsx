@@ -249,7 +249,8 @@ export function EventForm({ rule, config, theme, compact, templates, reservedRul
   if (actions.some(a => a.type === "permission")) filters.push(conditionText(permissionBinding.condition));
   if (groups.length) filters.push("(" + groups.map(group => group.map(conditionText).join(" AND ")).join(" OR ") + ")");
   const actionTypes = actions.map(a => canonicalType(a)).join(" → ");
-  return <RuleForm theme={theme} id={rule.id} idError={issues.idIssue} enabled={rule.enabled} workspaceIds={rule.workspaceIds}
+  return <RuleForm displayName={rule.displayName} description={rule.description} onDetails={patch}
+    theme={theme} id={rule.id} idError={issues.idIssue} enabled={rule.enabled} workspaceIds={rule.workspaceIds}
     scopeRequired={actions.some(action => needsWorkspace(rule.event, action))}
     onId={id => { emittedIdRef.current = id; patch({ id }); }} onEnabled={enabled => patch({ enabled })} onScope={workspaceIds => patch({ workspaceIds })}
     providerScope={<View style={{ minWidth: 0, gap: 4 }}>

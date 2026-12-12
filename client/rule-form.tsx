@@ -74,13 +74,13 @@ function WorkspaceScope({ ids, theme, change }: ScopeProps) {
   </View>;
 }
 
-export function RuleInput({ label, value, onChange, theme, disabled = false, multiline = false, placeholder = label, invalid = false, monospace = false }: {
-  label: string; value: string; onChange(value: string): void; theme: Theme; disabled?: boolean; multiline?: boolean; placeholder?: string; invalid?: boolean; monospace?: boolean;
+export function RuleInput({ label, value, onChange, theme, disabled = false, multiline = false, placeholder = label, invalid = false, monospace = false, maxLength }: {
+  label: string; value: string; onChange(value: string): void; theme: Theme; disabled?: boolean; multiline?: boolean; placeholder?: string; invalid?: boolean; monospace?: boolean; maxLength?: number;
 }) {
   const closeMenu = useCloseRuleMenu();
   const colors = theme.colors;
   return <TextInput accessibilityLabel={label} value={value} onFocus={() => closeMenu()} onChangeText={onChange} editable={!disabled}
-    autoCapitalize="none" autoCorrect={false} multiline={multiline} placeholder={placeholder} placeholderTextColor={colors.foregroundMuted}
+    autoCapitalize="none" autoCorrect={false} maxLength={maxLength} multiline={multiline} placeholder={placeholder} placeholderTextColor={colors.foregroundMuted}
     {...(Platform.OS === "web" && invalid ? { "aria-invalid": true } : {})}
     textAlignVertical={multiline ? "top" : "center"} style={{ width: "100%", minWidth: 0, minHeight: multiline ? (monospace ? 88 : 104) : 42,
       paddingHorizontal: 12, paddingVertical: monospace ? 10 : 9, borderRadius: 8, borderWidth: 1, borderColor: invalid ? colors.statusDanger : colors.border,
@@ -194,9 +194,11 @@ export function ConditionGroups<T>({ groups, theme, compact, disabled = false, a
   </>;
 }
 
-export function RuleForm({ id, idError, enabled, workspaceIds, theme, disabled = false, onId, onEnabled, onScope,
+export function RuleForm({ id, idError, displayName, description, onDetails, enabled, workspaceIds, theme, disabled = false, onId, onEnabled, onScope,
   providerScope, conditions, actionTitle, actions, expression, scopeRequired = false }: {
   id: string; idError?: string; enabled: boolean; workspaceIds?: string[]; theme: Theme; disabled?: boolean;
+  displayName?: string; description?: string;
+  onDetails(value: { displayName?: string; description?: string }): void;
   onId(id: string): void; onEnabled(enabled: boolean): void; onScope(ids?: string[]): void;
   providerScope?: ReactNode; conditions: ReactNode; actionTitle: string; actions: ReactNode; expression: string;
   scopeRequired?: boolean;
@@ -248,6 +250,13 @@ export function RuleForm({ id, idError, enabled, workspaceIds, theme, disabled =
       <RuleInput label={tx("规则标识")} value={id} onChange={onId} placeholder={tx("例如 codex-turn-limit")} invalid={Boolean(idError)} disabled={disabled} theme={theme} />
       <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{tx("以字母或数字开头，支持字母、数字及 . _ -")}</Text>
       {!!idError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12 }}>{builtin(idError || "")}</Text>}
+    </View>
+    <View style={{ gap: 6 }}>
+      <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{tx("规则名称与备注")}</Text>
+      <RuleInput theme={theme} label={tx("规则名称")} placeholder={tx("可选名称，最多 80 字")} value={displayName ?? ""} maxLength={80}
+        disabled={disabled} onChange={value => onDetails({ displayName: value || undefined })} />
+      <RuleInput theme={theme} label={tx("规则备注")} placeholder={tx("说明规则用途，最多 500 字")} value={description ?? ""} maxLength={500}
+        multiline disabled={disabled} onChange={value => onDetails({ description: value || undefined })} />
     </View>
     {providerScope}
     <View style={{ gap: 10 }}>

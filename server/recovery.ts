@@ -25,8 +25,9 @@ export function stable(value: unknown): string {
 export function sessionConfigHash(agent: PaseoAgent) {
   return hash(stable([agent.provider, agent.cwd, agent.model, agent.currentModeId, agent.thinkingOptionId, agent.options, agent.persistence]));
 }
-export function ruleVersion(rule: { actionListId?: string }, actionLists: ActionList[]) {
-  return hash(stable([rule, boundList(rule, actionLists)]));
+export function ruleVersion(rule: { actionListId?: string; displayName?: string; description?: string }, actionLists: ActionList[]) {
+  const { displayName, description, ...behavior } = rule;
+  return hash(stable([behavior, boundList(rule, actionLists)]));
 }
 export function matchRecoveryRule(
   rules: RecoveryRule[], provider: string, error: RuleError | readonly RuleError[], workspaceId?: string | null, facts?: Facts,

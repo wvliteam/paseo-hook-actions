@@ -1,5 +1,7 @@
+import { draftChanges } from "./rule-management";
+import { uniqueRuleId } from "../shared/rule-presets";
 import { z } from "zod";
-import type { ActionTemplate } from "../shared/action-templates";
+import { shortcutIdFor, type ActionTemplate } from "../shared/action-templates";
 import type { RecoverySettings } from "../shared/contracts";
 import { actionListSchema, hookRuleSchema, type ActionList, type HookRule, type Target } from "../shared/hook-actions";
 import { MAX_RECOVERY_RULES, recoveryRuleSchema, type RecoveryRule } from "../shared/rules";
@@ -25,18 +27,58 @@ export type ExportableRulesBundle = {
 };
 
 export function importChanges(before: ExportableRulesBundle, after: ExportableRulesBundle) {
-  let added = 0, changed = 0, removed = 0;
-  for (const key of ["rules", "hookRules", "actionLists"] as const) {
-    const previous = new Map(before[key].map((entry, index) => [entry.id, { index, entry }] as const));
-    after[key].forEach((entry, index) => {
-      const old = previous.get(entry.id);
-      if (!old) added++;
-      else if (old.index !== index || JSON.stringify(old.entry) !== JSON.stringify(entry)) changed++;
-      previous.delete(entry.id);
-    });
-    removed += previous.size;
+  const changes = draftChanges(before, after);
+  const added = changes.filter(c => c.kind === "added").length;
+  const removed = changes.filter(c => c.kind === "removed").length;
+  return { added, changed: changes.length - added - removed, removed };
+}
+
+export function missingDependencies(bundle: ExportableRulesBundle, templates: ActionTemplate[], targets: Target[], existing: readonly ActionList[] = []) {
+  const chains = new Set([...existing, ...bundle.actionLists].map(list => list.id));
+  const shortcuts = new Map(templates.map(item => [shortcutIdFor(item), item.action]));
+  const missing = new Set<string>();
+  for (const row of [...bundle.rules, ...bundle.hookRules, ...bundle.actionLists]) {
+    if ("actionListId" in row && row.actionListId) {
+      if (!chains.has(row.actionListId)) missing.add("actionList/" + row.actionListId);
+      continue;
+    }
+    for (const step of row.actions) {
+      const action = step.shortcutId ? shortcuts.get(step.shortcutId) : step;
+      if (!action) { missing.add("shortcut/" + step.shortcutId); continue; }
+      if (action.type === "notify" || action.type === "mcp") {
+        const kind = action.type === "notify" ? "webhook" : "mcp";
+        if (!targets.some(target => target.id === action.target && target.kind === kind)) missing.add(kind + "/" + action.target);
+      }
+    }
   }
-  return { added, changed, removed };
+  return [...missing];
+}
+
+// Reserve every original ID first. A generated suffix cannot take the place of another incoming item.
+function renameConflicts(bundle: ExportableRulesBundle, taken: string[], listIds: string[]) {
+  const rules = [...bundle.rules, ...bundle.hookRules];
+  const used = new Set([...taken, ...rules.map(rule => rule.id)]);
+  const lists = new Set([...listIds, ...bundle.actionLists.map(list => list.id), ...rules.map(rule => rule.actionListId ?? "")]);
+  const aliases = new Map<string, string>();
+  const renamed: string[] = [];
+  for (const list of bundle.actionLists) {
+    if (!listIds.includes(list.id)) continue;
+    const id = uniqueRuleId(list.id, lists);
+    lists.add(id);
+    aliases.set(list.id, id);
+    renamed.push(list.id + " → " + id);
+    list.id = id;
+  }
+  for (const rule of rules) {
+    if (rule.actionListId) rule.actionListId = aliases.get(rule.actionListId) ?? rule.actionListId;
+    if (!taken.includes(rule.id)) continue;
+    const id = uniqueRuleId(rule.id, used);
+    used.add(id);
+    renamed.push(rule.id + " → " + id);
+    rule.id = id;
+    rule.enabled = false;
+  }
+  return renamed;
 }
 
 export function exportRulesConfigJson(bundle: ExportableRulesBundle): string {
@@ -59,9 +101,10 @@ export type ParseImportResult =
       rules: RecoveryRule[];
       hookRules: HookRule[];
       actionLists: ActionList[];
+      renamed: string[];
       importedCounts: { rules: number; hookRules: number; actionLists: number };
     }
-  | { ok: false; error: string };
+  | { ok: false; error: string; missing?: string[] };
 
 export function parseImportedRulesConfig(
   rawText: string,
@@ -72,6 +115,7 @@ export function parseImportedRulesConfig(
     reservedRuleIds?: readonly string[];
     reservedActionListIds?: readonly string[];
     mode: ImportMode;
+    autoRename?: boolean;
     validation?: {
       baseSettings: RecoverySettings;
       savedSettings: RecoverySettings;
@@ -129,6 +173,17 @@ export function parseImportedRulesConfig(
     return { ok: false, error: `共享动作链数量已达上限（${MAX_ACTION_LISTS} 条）。` };
   }
 
+  let renamed: string[] = [];
+  if (options.mode === "merge" && options.autoRename) {
+    const ids = [...incoming.rules, ...incoming.hookRules].map(rule => rule.id);
+    if (ids.length !== new Set(ids).size || incoming.actionLists.length !== new Set(incoming.actionLists.map(list => list.id)).size) {
+      return { ok: false, error: "导入包内标识重复，请先修正后重试。" };
+    }
+    renamed = renameConflicts(incoming,
+      [...options.currentRules, ...options.currentHookRules].map(rule => rule.id).concat(options.reservedRuleIds ?? []),
+      options.currentActionLists.map(list => list.id).concat(options.reservedActionListIds ?? [], options.validation?.protectedActionListIds ?? []));
+  }
+
   const reservedRules = new Set(options.reservedRuleIds ?? []);
   const seenRuleIds = new Set<string>();
   for (const rule of [...nextRules, ...nextHookRules]) {
@@ -155,6 +210,8 @@ export function parseImportedRulesConfig(
 
   if (options.validation) {
     const { baseSettings, savedSettings, templates, targets } = options.validation;
+    const missing = missingDependencies(incoming, templates, targets, options.mode === "merge" ? options.currentActionLists : []);
+    if (missing.length) return { ok: false, error: "请先补齐以下依赖。", missing };
     const checked = validateRuleSettings(
       { ...baseSettings, targets, rules: nextRules, hookRules: nextHookRules, actionLists: nextActionLists },
       templates,
@@ -166,7 +223,7 @@ export function parseImportedRulesConfig(
       return { ok: false, error: checked.error };
     }
     return {
-      ok: true,
+      ok: true, renamed,
       rules: checked.values.rules,
       hookRules: checked.values.hookRules,
       actionLists: checked.values.actionLists,
@@ -179,7 +236,7 @@ export function parseImportedRulesConfig(
   }
 
   return {
-    ok: true,
+    ok: true, renamed,
     rules: nextRules,
     hookRules: nextHookRules,
     actionLists: nextActionLists,

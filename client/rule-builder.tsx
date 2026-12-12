@@ -36,7 +36,8 @@ export function RuleBuilder({ rule, idError, templates, targets, onChange, disab
     setGroups([...groups, [{ field: "error.message", op: "contains", value: "" }]]);
 
   const setActions = (actions: RecoveryAction[]) => onChange({ actions, ...(!rule.conditions ? { conditions: groups, providers: ["*"], trigger: { errorCodes: [], messageContains: [] } } : {}) });
-  return <RuleForm id={rule.id} idError={builtin(idError || "")} enabled={rule.enabled} workspaceIds={rule.workspaceIds} theme={theme} disabled={disabled}
+  return <RuleForm displayName={rule.displayName} description={rule.description} onDetails={onChange}
+    id={rule.id} idError={builtin(idError || "")} enabled={rule.enabled} workspaceIds={rule.workspaceIds} theme={theme} disabled={disabled}
     onId={id => onChange({ id })} onEnabled={enabled => onChange({ enabled })} onScope={workspaceIds => onChange({ workspaceIds })}
     expression={ruleExpression(rule)} conditions={<>
       {!rule.conditions && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{tx("已将旧规则显示为等价条件；修改后保存为新规则格式。")}</Text>}

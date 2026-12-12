@@ -74,7 +74,7 @@ export function hookDraftIssues(rule: HookRule, lists: ActionList[], idScope?: H
 // The failed-turn form has its own condition language. Keep anything it cannot
 // represent visible in the target draft until the user removes that item.
 export function eventFromRecovery(rule: RecoveryRule, event: HookEvent) {
-  return { id: rule.id, definitionVersion: rule.definitionVersion, enabled: rule.enabled, event, workspaceIds: rule.workspaceIds, providers: rule.conditions ? ["*"] : rule.providers,
+  return { id: rule.id, displayName: rule.displayName, description: rule.description, definitionVersion: rule.definitionVersion, enabled: rule.enabled, event, workspaceIds: rule.workspaceIds, providers: rule.conditions ? ["*"] : rule.providers,
     tests: initialConditions(rule).map(group => group.map(test => canonicalPredicate(
       test.op === "is_null" || test.op === "not_null" ? { ...test, value: null } : test))), actions: rule.actions, actionListId: rule.actionListId } satisfies HookRule;
 }
@@ -109,7 +109,7 @@ export function recoveryFromEvent(rule: HookRule, lists: ActionList[]) {
     blocked.push(`共享动作链 ${rule.actionListId}${list ? " · 修订 " + list.revision : ""} 无法原样用于失败恢复。移除此引用后，适用步骤将独立保存在当前规则中。`);
   }
   const retainList = !!list && actions.length === source.length;
-  return { rule: { id: rule.id, definitionVersion: rule.definitionVersion, enabled: rule.enabled, workspaceIds: rule.workspaceIds, providers: ["*"],
+  return { rule: { id: rule.id, displayName: rule.displayName, description: rule.description, definitionVersion: rule.definitionVersion, enabled: rule.enabled, workspaceIds: rule.workspaceIds, providers: ["*"],
     conditions, trigger: { errorCodes: [], messageContains: [] }, actionListId: retainList ? list.id : undefined,
     actions: retainList ? [] : actions } satisfies RecoveryRule, blocked };
 }

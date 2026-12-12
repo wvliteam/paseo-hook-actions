@@ -5,7 +5,7 @@ import { z } from "zod";
 import { authoredParameterIssue, parameterBindings, parameterType, resolveValueSpec, templateSpec, valueSpecIssue } from "./value-spec";
 import { metadataFieldIssue, renderMetadataPatch } from "./metadata";
 import { canonicalType, chainIssue, needsWorkspace } from "./action-bindings";
-import { configId as id, ruleScopeSkipReason, stepIdSchema, validateStepIds, recoveryActionSchemaFor, recoveryRuleSchema, type RecoveryRule, type RuleSample } from "./rules";
+import { configId as id, ruleDetails, ruleScopeSkipReason, stepIdSchema, validateStepIds, recoveryActionSchemaFor, recoveryRuleSchema, type RecoveryRule, type RuleSample } from "./rules";
 
 import { eventActions, agentFieldKeys, fieldForKey, fieldDefinition, projectFields, hookEvents, conditionValueIssue, permissionBinding, storedPredicate, canonicalPredicate, testPredicate, thresholdField, readField, requestFieldKeys, type Facts, type HookEvent, type ActionKind } from "./event-catalog";
 import { CUSTOM_METADATA_PREFIX } from "./plugin-id";
@@ -37,6 +37,7 @@ export const actionListSchema = z.object({
   actions: z.array(hookActionSchema).min(1).max(8),
 }).superRefine((list, ctx) => validateStepIds(list.actions, ctx));
 export const hookRuleSchema = z.object({
+  ...ruleDetails,
   definitionVersion,
   id, enabled: z.boolean().default(false), event: z.enum(hookEvents), tests: z.array(z.array(storedPredicate).min(1).max(16)).max(32).optional(),
   providers: z.array(z.string().min(1)).min(1),

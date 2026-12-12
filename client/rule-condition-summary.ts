@@ -221,7 +221,7 @@ export function hookRuleSearchHaystack(
       ? providerLabels.all
       : rule.providers.join(", ");
   return [
-    rule.id,
+    rule.id, rule.displayName, rule.description,
     rule.event,
     eventNames[rule.event],
     uiText(eventNames[rule.event], uiLocale(locale)),
@@ -239,7 +239,7 @@ export function ruleSearchHaystack(
 ): string {
   const summary = summarizeFailureCondition(rule, locale);
   return [
-    rule.id,
+    rule.id, rule.displayName, rule.description,
     ruleProviderSummary(rule, providerLabels),
     summary.searchText,
     ...stepLabels,

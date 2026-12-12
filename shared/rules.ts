@@ -83,7 +83,13 @@ export function legacyActionOrderIssue(actions: readonly { type: string }[]) {
   }
 }
 
+export const ruleDetails = {
+  displayName: z.string().trim().max(80).optional(),
+  description: z.string().trim().max(500).optional(),
+};
+
 export const recoveryRuleSchema = z.object({
+  ...ruleDetails,
   definitionVersion,
   id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/),
   enabled: z.boolean().default(true),

@@ -1,3 +1,5 @@
+import { useMemo, useState } from "react";
+import { RuleTools, RuleSelector, type ManagementProps } from "./rule-tools";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, TextInput, View } from "react-native";
@@ -19,7 +21,7 @@ export type ExecutionIssue = { ruleId?: string; actionListId?: string; shortcutI
 
 export function RulesSection({
   theme,
-  compactRules,
+  compactRules, facets, facetIndex, onFacets, onBatch,
   isEditing,
   saving,
   rulesDraft,
@@ -72,7 +74,7 @@ export function RulesSection({
   onDismissDelete,
   onUndoHookDelete,
   onDismissHookDelete,
-}: {
+}: ManagementProps & {
   theme: Theme;
   compactRules: boolean;
   isEditing: boolean;
@@ -134,6 +136,19 @@ export function RulesSection({
   const table = settingsTableStyles(theme, saving);
   const dark = isDarkSurface(theme.colors.surface0);
 
+  const visible = [...visibleRules, ...visibleHookRules].map(({ rule }) => rule.id);
+  // A changed result set or edited collection invalidates selection and pending deletion together.
+  const visibleIds = JSON.stringify(visible);
+  const scope = useMemo(() => ({ isEditing, visibleIds, facetIndex }), [isEditing, visibleIds, facetIndex]);
+  const [selection, setSelection] = useState({ scope, ids: new Set<string>() });
+  const selected = scope === selection.scope ? selection.ids : new Set<string>();
+  const select = (ids: Set<string>) => setSelection({ scope, ids });
+  const selector = (id: string) => isEditing && <RuleSelector id={id} checked={selected.has(id)} theme={theme} disabled={saving}
+    toggle={() => {
+      const next = new Set(selected);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      select(next);
+    }} />;
   const totalRules = rulesDraft.length + hookRules.length;
   const atHookLimit = hookRules.length >= MAX_HOOK_RULES;
   const showFailureGroup = timingCategory === "all" || timingCategory === "failed";
@@ -310,14 +325,16 @@ export function RulesSection({
                   style={[{ borderWidth: 1, borderColor: ruleDrag.drag?.id === rule.id ? theme.colors.accent : theme.colors.border, borderRadius: 10, overflow: "hidden", backgroundColor: theme.colors.surface0 }, ruleDrag.rowStyle(rule.id, theme)]}>
                   <View style={{ padding: 12, gap: 10 }}>
                     <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+                      {selector(rule.id)}
                       <View style={[{ flex: 1, minWidth: 0, gap: 4 }, dimStyle]}>
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                           <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
                             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{index + 1}</Text>
                           </View>
-                          <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14, lineHeight: 20 }}>{rule.id || tx("规则 ") + (index + 1)}</Text>
+                          <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14, lineHeight: 20 }}>{rule.displayName || rule.id || tx("规则 ") + (index + 1)}</Text>
                         </View>
                         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingLeft: 29 }}>
+                          {!!rule.displayName && <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{rule.id}</Text>}
                           {timingBadge(tx("轮次失败后"))}
                           <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{tx("会话引擎：")}{ruleProviderSummary(rule, providerLabels)}</Text>
                         </View>
@@ -343,6 +360,7 @@ export function RulesSection({
         ) : (
           <View style={table.frame}>
             <View style={table.header}>
+              {isEditing && <View style={{ width: 30 }} />}
               <Text style={[table.heading, { flex: 1.25 }]}>{tx("规则标识 / 时机")}</Text>
               <Text style={[table.heading, { flex: 1.55 }]}>{tx("匹配条件")}</Text>
               <Text style={[table.heading, { flex: 1.05 }]}>{tx("执行步骤")}</Text>
@@ -358,14 +376,16 @@ export function RulesSection({
                 <View key={rule.id} ref={node => ruleDrag.register(rule.id, node)} collapsable={false}
                   style={[{ borderTopWidth: rowIdx || dragging ? 1 : 0, borderBottomWidth: dragging ? 1 : 0, borderColor: dragging ? theme.colors.accent : theme.colors.border }, ruleDrag.rowStyle(rule.id, theme)]}>
                   <View style={table.row}>
+                    {selector(rule.id)}
                     <View style={[{ flex: 1.25, minWidth: 0, gap: 4 }, dimStyle]}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
                         <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
                           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{index + 1}</Text>
                         </View>
-                        <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14 }}>{rule.id || tx("规则 ") + (index + 1)}</Text>
+                        <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14 }}>{rule.displayName || rule.id || tx("规则 ") + (index + 1)}</Text>
                       </View>
                       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingLeft: 29 }}>
+                        {!!rule.displayName && <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{rule.id}</Text>}
                         {timingBadge(tx("轮次失败后"))}
                         <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("会话引擎：")}{ruleProviderSummary(rule, providerLabels)}</Text>
                       </View>
@@ -410,14 +430,16 @@ export function RulesSection({
                   style={[{ borderWidth: 1, borderColor: hookRuleDrag.drag?.id === rule.id ? theme.colors.accent : theme.colors.border, borderRadius: 10, overflow: "hidden", backgroundColor: theme.colors.surface0 }, hookRuleDrag.rowStyle(rule.id, theme)]}>
                   <View style={{ padding: 12, gap: 10 }}>
                     <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+                      {selector(rule.id)}
                       <View style={[{ flex: 1, minWidth: 0, gap: 4 }, dimStyle]}>
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                           <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
                             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{index + 1}</Text>
                           </View>
-                          <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14, lineHeight: 20 }}>{rule.id || tx("规则 ") + (index + 1)}</Text>
+                          <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14, lineHeight: 20 }}>{rule.displayName || rule.id || tx("规则 ") + (index + 1)}</Text>
                         </View>
                         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingLeft: 29 }}>
+                          {!!rule.displayName && <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{rule.id}</Text>}
                           {timingBadge(tx(eventNames[rule.event]))}
                           <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{tx("会话引擎：")}{hookProviderText(rule)}</Text>
                         </View>
@@ -446,6 +468,7 @@ export function RulesSection({
         ) : (
           <View style={table.frame}>
             <View style={table.header}>
+              {isEditing && <View style={{ width: 30 }} />}
               <Text style={[table.heading, { flex: 1.25 }]}>{tx("规则标识 / 时机")}</Text>
               <Text style={[table.heading, { flex: 1.55 }]}>{tx("匹配条件")}</Text>
               <Text style={[table.heading, { flex: 1.05 }]}>{tx("执行步骤")}</Text>
@@ -462,14 +485,16 @@ export function RulesSection({
                 <View key={rule.id} ref={node => hookRuleDrag.register(rule.id, node)} collapsable={false}
                   style={[{ borderTopWidth: rowIdx || dragging ? 1 : 0, borderBottomWidth: dragging ? 1 : 0, borderColor: dragging ? theme.colors.accent : theme.colors.border }, hookRuleDrag.rowStyle(rule.id, theme)]}>
                   <View style={table.row}>
+                    {selector(rule.id)}
                     <View style={[{ flex: 1.25, minWidth: 0, gap: 4 }, dimStyle]}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
                         <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
                           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{index + 1}</Text>
                         </View>
-                        <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14 }}>{rule.id || tx("规则 ") + (index + 1)}</Text>
+                        <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600", fontSize: 14 }}>{rule.displayName || rule.id || tx("规则 ") + (index + 1)}</Text>
                       </View>
                       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingLeft: 29 }}>
+                        {!!rule.displayName && <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{rule.id}</Text>}
                         {timingBadge(tx(eventNames[rule.event]))}
                         <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("会话引擎：")}{hookProviderText(rule)}</Text>
                       </View>
@@ -610,6 +635,8 @@ export function RulesSection({
             </View>
           )}
 
+          <RuleTools theme={theme} facets={facets} facetIndex={facetIndex} onFacets={onFacets} onBatch={onBatch}
+            editing={isEditing} disabled={saving} visible={visible} selected={selected} select={select} />
           <SegmentedControl<RuleTimingCategory>
             label={tx("筛选触发时机")}
             value={timingCategory}
