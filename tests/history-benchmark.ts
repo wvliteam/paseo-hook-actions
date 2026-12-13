@@ -48,12 +48,26 @@ async function benchmark(size: number) {
     global.gc?.();
     const heapDelta = global.gc ? process.memoryUsage().heapUsed - before : null;
     assert.equal((await measure("warmMs", () => hot.page("a"), 5)).records.length, 20);
+    assert.ok(page.nextCursor);
+    assert.equal((await measure("firstNextMs", () => hot.page("a", { cursor: page.nextCursor! }))).records[0].id, String(size - 21));
     assert.equal((await measure("nextMs", () => hot.page("a", { cursor: page.nextCursor! }), 5)).records[0].id, String(size - 21));
     assert.equal((await measure("filteredMs", () => hot.page("a", { filter: { ruleId: "rare" } }), 5)).records[0].id, "0");
     assert.equal((await measure("diskIndexMs", () => reader().page("a"))).records.length, 20);
     await hot.page("b");
     const both = await measure("parallelMs", () => Promise.all(agents.map(agent => hot.page(agent))), 5);
     assert.ok(both.every(p => !p.partial && p.records.length === 20));
+    // A 200-row page exceeds the body cache together with its neighbour.
+    if (size >= 400) {
+      const first = await hot.page("a", { limit: 200 });
+      assert.ok(first.nextCursor);
+      await measure("roundTrip200Ms", async () => {
+        const second = await hot.page("a", { limit: 200, cursor: first.nextCursor! });
+        const back = await hot.page("a", { limit: 200 });
+        assert.equal(second.records[0].id, String(size - 201));
+        assert.equal(back.records[0].id, String(size - 1));
+        assert.ok(!second.partial && !back.partial);
+      }, 5);
+    }
     const ledger = new HistoryLedger();
     const entries = Array.from({ length: size }, (_, i) => ({ id: hash(String(i)), ruleId: "common", event: "completed", at: i }));
     await measure("ledgerWriteMs", () => ledger.recordDedup(folder("a"), entries));

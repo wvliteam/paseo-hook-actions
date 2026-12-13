@@ -521,12 +521,15 @@ test("dedup attribution and automatic turn membership survive repeated compactio
       id: String(cycle * 25 + i), ruleId: "rule-" + cycle, event: "completed", at: cycle,
     }));
     await ledger.recordDedup(root, [...entries, { ...entries[0], id: "0", ruleId: "replay" }]);
+    await writeAtomic(join(root, "dedup.json"), await ledger.legacyDedup(root));
+    await ledger.compactDedup(root);
+    assert.equal(JSON.parse(await readFile(join(root, "dedup.json"), "utf8")).version, 2);
     await ledger.recordAutomatic(root, entries.map(entry => hash(entry.id)));
     assert.equal((await ledger.readDedup(root))["0"].ruleId, "rule-0");
     assert.ok(await ledger.isAutomatic(root, "0"));
   }
   const fresh = new HistoryLedger();
-  assert.equal((await fresh.readAutomatic(root)).size, 500);
+  assert.deepEqual(await fresh.readAutomatic(root), new Set(Array.from({ length: 500 }, (_, i) => hash(String(i)))));
   const winners = await fresh.readDedup(root);
   assert.equal(Object.keys(winners).length, 500);
   for (let i = 0; i < 500; i++) assert.equal(winners[i].ruleId, "rule-" + Math.floor(i / 25));
