@@ -17,7 +17,7 @@ const suites = [
   ["i18n-transient", 7],
   ["i18n-boundaries", 5],
   ["unified-rules-and-tabs", 10],
-  ["rule-management", 10],
+  ["rule-management", 11],
   ["rule-explanations", 4],
 ].map(([name, count]) => ({ name, count, file: `tests/browser/${name}.js` }));
 const requested = process.argv.slice(2);

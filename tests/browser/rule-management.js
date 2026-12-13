@@ -199,6 +199,23 @@ async page => {
     await box("选择规则 h1").waitFor({ timeout: 3000 });
     check(await rows.count() === 1 && await box("发送通知").isChecked(), "筛选应使用共享链引用的最新动作类型");
     pass("编辑中更新动作模板后筛选立即同步");
+    const full = {
+      rules: Array.from({ length: 20 }, (_, i) => ({ ...values.rules[0], id: "failure-" + i })),
+      hookRules: Array.from({ length: 20 }, (_, i) => ({
+        id: "event-" + i, enabled: true, providers: ["codex"], event: "started", actions: [note],
+      })),
+      actionLists: [], targets: [],
+    };
+    await page.evaluate(({ key, full }) => localStorage.setItem(key, JSON.stringify(full)), { key, full });
+    await page.reload();
+    await button("编辑规则列表").click();
+    check(await rows.count() === 40, "满额列表加载不完整");
+    for (const [query, count] of [["event-1", 11], ["failure-19", 1], ["event-19", 1], ["", 40]]) {
+      await input("搜索规则").fill(query);
+      await page.waitForFunction(n => document.querySelectorAll('[role="checkbox"][aria-label^="选择规则 "]').length === n, count, { timeout: 5000 });
+      if (count === 1) await box("选择规则 " + query).waitFor({ timeout: 3000 });
+    }
+    pass("满额 40 条规则连续搜索与清空后恢复");
     return results;
   } finally {
     await page.evaluate(({ key, original }) => original === null ? localStorage.removeItem(key) : localStorage.setItem(key, original), { key, original });

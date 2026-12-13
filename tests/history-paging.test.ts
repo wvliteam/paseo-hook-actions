@@ -479,3 +479,55 @@ test("legacy dedup is migrated to compact permanent membership without changing 
     await assert.rejects(restarted.readDedup(directory), DedupLedgerError);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+test("large protected histories bound retained bodies without losing old pages, fresh writes or rare matches", async t => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-history-bounded-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const runs = join(root, "hooks", hash("large"), "runs");
+  const tasks = new Set<Promise<unknown>>();
+  const reader = new HistoryReader(new Store(root), new AbortController().signal, tasks);
+  const save = (i: number, ruleId = "common") => writeAtomic(join(runs, i + ".json"), {
+    ...record(String(i), i), ruleId,
+  });
+  for (let i = 0; i < 320; i += 16) await Promise.all(Array.from({ length: 16 }, (_, j) => save(i + j)));
+  const ids: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await reader.page("large", { limit: 37, cursor });
+    assert.ok(!page.partial);
+    ids.push(...page.records.map(row => row.id));
+    cursor = page.nextCursor ?? undefined;
+    const cache = reader["recordCache"].get(runs)!;
+    assert.equal(cache.size, 320);
+    assert.ok([...cache.values()].filter(entry => entry.record).length <= 201);
+  } while (cursor);
+  assert.deepEqual(ids, Array.from({ length: 320 }, (_, i) => String(319 - i)));
+  for (let i = 0; i < 8; i++) {
+    const id = i * 43;
+    await save(id, "rare-" + i);
+    const page = await reader.page("large", { filter: { ruleId: "rare-" + i }, rebuild: i % 3 === 0 });
+    assert.deepEqual(page.records.map(row => row.id), [String(id)]);
+    assert.equal(reader["activeReads"].size, 0);
+    assert.equal(tasks.size, 0);
+  }
+});
+
+test("dedup attribution and automatic turn membership survive repeated compaction and reader restarts", async t => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-ledger-cycles-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (let cycle = 0; cycle < 20; cycle++) {
+    const ledger = new HistoryLedger();
+    const entries = Array.from({ length: 25 }, (_, i) => ({
+      id: String(cycle * 25 + i), ruleId: "rule-" + cycle, event: "completed", at: cycle,
+    }));
+    await ledger.recordDedup(root, [...entries, { ...entries[0], id: "0", ruleId: "replay" }]);
+    await ledger.recordAutomatic(root, entries.map(entry => hash(entry.id)));
+    assert.equal((await ledger.readDedup(root))["0"].ruleId, "rule-0");
+    assert.ok(await ledger.isAutomatic(root, "0"));
+  }
+  const fresh = new HistoryLedger();
+  assert.equal((await fresh.readAutomatic(root)).size, 500);
+  const winners = await fresh.readDedup(root);
+  assert.equal(Object.keys(winners).length, 500);
+  for (let i = 0; i < 500; i++) assert.equal(winners[i].ruleId, "rule-" + Math.floor(i / 25));
+});

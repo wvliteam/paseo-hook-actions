@@ -15,6 +15,8 @@ const HISTORY_INDEX_DIR = ".history-index";
 const HISTORY_STAT_BATCH_SIZE = 32;
 const HISTORY_READ_BATCH_SIZE = 20;
 const MAX_CACHED_HISTORY_DIRS = 512;
+// One maximum page plus the lookahead row. Keep fingerprints and facets for all files.
+const MAX_RECORDS_PER_DIRECTORY = 201;
 
 type FileFingerprint = {
   mtimeMs: number;
@@ -314,12 +316,16 @@ export class HistoryReader {
     }
 
     const candidates: RecordCandidate[] = [];
+    const consider = (file: string, fingerprint: FileFingerprint, startedAt: number, updatedAt: number, facets?: HistoryFacets) => {
+      if (filter && (!matchesHistoryTime(startedAt, filter) || (facets && !matchesHistoryFacets(facets, filter)))) return;
+      candidates.push({ file, fingerprint, startedAt, updatedAt });
+    };
     const uncached: Array<{ file: string; fingerprint: FileFingerprint }> = [];
     for (const [file, fingerprint] of stats) {
       const cached = memMap.get(file);
       if (cached && sameFingerprint(cached.fingerprint, fingerprint)) {
         if (cached.valid && typeof cached.startedAt === "number" && typeof cached.updatedAt === "number") {
-          candidates.push({ file, fingerprint, startedAt: cached.startedAt, updatedAt: cached.updatedAt });
+          consider(file, fingerprint, cached.startedAt, cached.updatedAt, cached.facets);
         }
       } else {
         uncached.push({ file, fingerprint });
@@ -339,7 +345,7 @@ export class HistoryReader {
         else if (outcome.status === "enoent" && memMap.delete(file)) dirty = true;
         if (outcome.status === "valid") {
           const { record } = outcome;
-          candidates.push({ file, fingerprint, startedAt: record.startedAt, updatedAt: record.updatedAt });
+          consider(file, fingerprint, record.startedAt, record.updatedAt, next?.facets);
         }
       }
     }
@@ -354,7 +360,6 @@ export class HistoryReader {
       while (index < candidates.length && recent.length + toFetch.length < max && toFetch.length < HISTORY_READ_BATCH_SIZE) {
         const candidate = candidates[index++];
         if (after && comparePosition(position(candidate), after) <= 0) continue;
-        if (filter && !matchesHistoryTime(candidate.startedAt, filter)) continue;
         const entry = memMap.get(candidate.file);
         if (entry?.valid && sameFingerprint(entry.fingerprint, candidate.fingerprint)) {
           // Old indexes can lack facets. Read the candidate to resolve those filters.
@@ -389,6 +394,14 @@ export class HistoryReader {
       }
     }
 
+    if (memMap.size > MAX_RECORDS_PER_DIRECTORY) {
+      // Keep the requested page hot even when it contains old or rare matches.
+      const selected = new Set(recent.map(row => row.record));
+      let spare = MAX_RECORDS_PER_DIRECTORY - selected.size;
+      for (const entry of memMap.values()) {
+        if (entry.record && !selected.has(entry.record) && spare-- <= 0) entry.record = null;
+      }
+    }
     recent.sort((a, b) => source ? comparePosition(a, b) : b.startedAt - a.startedAt || b.record.updatedAt - a.record.updatedAt);
 
     const currentGroup = this.activeReads.get(directory);

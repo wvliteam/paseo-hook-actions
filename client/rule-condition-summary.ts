@@ -213,8 +213,8 @@ export function hookRuleSearchHaystack(
   stepLabels: readonly string[],
   locale?: string,
   actionLists: readonly ActionList[] = [],
+  summary = summarizeHookCondition(rule, locale, actionLists),
 ): string {
-  const summary = summarizeHookCondition(rule, locale, actionLists);
   const providers = !rule.providers?.length
     ? providerLabels.unconfigured
     : rule.providers.includes("*")
@@ -236,8 +236,8 @@ export function ruleSearchHaystack(
   providerLabels: { all: string; unconfigured: string; conditional: string },
   stepLabels: readonly string[],
   locale?: string,
+  summary = summarizeFailureCondition(rule, locale),
 ): string {
-  const summary = summarizeFailureCondition(rule, locale);
   return [
     rule.id, rule.displayName, rule.description,
     ruleProviderSummary(rule, providerLabels),

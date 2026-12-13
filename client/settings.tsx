@@ -28,7 +28,7 @@ import {
 } from "./hook-editor-state";
 import { ActionButton, eventDraft, TimingPicker } from "./hook-settings";
 import { useI18n } from "./i18n";
-import { hookRuleSearchHaystack, hookTimingCategory, ruleSearchHaystack, type RuleTimingCategory } from "./rule-condition-summary";
+import { summarizeFailureCondition, summarizeHookCondition, hookRuleSearchHaystack, hookTimingCategory, ruleSearchHaystack, type RuleTimingCategory } from "./rule-condition-summary";
 import { EditHookRuleModal, EditRuleModal, NewRuleModal } from "./rule-edit-modal";
 import {
   applyEditedHookRuleToDraft,
@@ -55,7 +55,6 @@ type SettingsTab = "rules" | "actions" | "guards";
 
 export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const { tx, locale, builtin } = useI18n();
-  const providerLabels = { all: tx("全部引擎"), unconfigured: tx("未配置"), conditional: tx("按条件匹配") };
   const settings = catalogState<typeof settingsSchema>(useSettings(preferences), viewRecovery);
   const reservedRuleIds = (settings.unavailable ?? [])
     .filter(entry => entry.collection === "rules" || entry.collection === "hookRules")
@@ -135,15 +134,34 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     setRulesError("");
   };
 
-  const actionSteps = (rule: RecoveryRule) => recoveryDraftActions(rule, hookDraft.actionLists).map(action => {
-    if (action.shortcutId) return templates.find(entry => shortcutIdFor(entry) === action.shortcutId)?.name ?? tx("失效的已保存动作");
-    return isCompactAction(action) ? "/compact" : tx(actionLabels[action.type]) ?? action.type;
-  });
-
-  const hookActionSteps = (rule: HookRule) => draftActions(rule, hookDraft.actionLists).map(action => {
-    if (action.shortcutId) return templates.find(entry => shortcutIdFor(entry) === action.shortcutId)?.name ?? tx("失效的已保存动作");
-    return isCompactAction(action) ? "/compact" : tx(actionLabels[canonicalType(action)]) ?? action.type;
-  });
+  // Text entry, drag updates and selection changes reuse the same localized row data.
+  const reservedKey = JSON.stringify(reservedRuleIds);
+  const { failureRows, hookRows, providerLabels } = useMemo(() => {
+    const providerLabels = { all: tx("全部引擎"), unconfigured: tx("未配置"), conditional: tx("按条件匹配") };
+    const names = new Map(templates.map(entry => [shortcutIdFor(entry), entry.name]));
+    const shortcutName = (id: string) => names.get(id) ?? tx("失效的已保存动作");
+    const { actionLists, hookRules } = hookDraft;
+    const failureRows = rulesDraft.map((rule, index) => {
+      const steps = recoveryDraftActions(rule, actionLists).map(action => {
+        if (action.shortcutId) return shortcutName(action.shortcutId);
+        return isCompactAction(action) ? "/compact" : tx(actionLabels[action.type]) ?? action.type;
+      });
+      const summary = summarizeFailureCondition(rule, locale);
+      const search = ruleSearchHaystack(rule, providerLabels, steps, locale, summary);
+      return { rule, index, steps, summary, search };
+    });
+    const hookRows = hookRules.map((rule, index) => {
+      const steps = draftActions(rule, actionLists).map(action => {
+        if (action.shortcutId) return shortcutName(action.shortcutId);
+        return isCompactAction(action) ? "/compact" : tx(actionLabels[canonicalType(action)]) ?? action.type;
+      });
+      const summary = summarizeHookCondition(rule, locale, actionLists);
+      const search = hookRuleSearchHaystack(rule, providerLabels, steps, locale, actionLists, summary);
+      const issues = hookDraftIssues(rule, actionLists, { rules: rulesDraft, hookRules, reservedRuleIds, currentHookIndex: index }).all;
+      return { rule, index, steps, summary, search, issues };
+    });
+    return { failureRows, hookRows, providerLabels };
+  }, [rulesDraft, hookDraft.hookRules, hookDraft.actionLists, templates, locale, reservedKey]);
 
   const execution = useMemo(() => resolveShortcutSettings({ ...hookDraft, rules: rulesDraft }, templates),
     [hookDraft, rulesDraft, templates]);
@@ -178,18 +196,16 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const matchesFilters = (rule: RecoveryRule | HookRule) =>
     (statusFilter === "all" || rule.enabled === (statusFilter === "enabled")) &&
     matchesFacets(facetIndex.get(rule.id)!, facets);
-  const visibleRules = rulesDraft.map((rule, index) => ({ rule, index })).filter(({ rule }) => {
+  const visibleRules = failureRows.filter(({ rule, search }) => {
     if (timingCategory !== "all" && timingCategory !== "failed") return false;
     if (!matchesFilters(rule)) return false;
-    if (!normalizedQuery) return true;
-    return ruleSearchHaystack(rule, providerLabels, actionSteps(rule), locale).includes(normalizedQuery);
+    return search.includes(normalizedQuery);
   });
-  const visibleHookRules = hookDraft.hookRules.map((rule, index) => ({ rule, index })).filter(({ rule }) => {
+  const visibleHookRules = hookRows.filter(({ rule, search }) => {
     if (timingCategory === "failed") return false;
     if (timingCategory !== "all" && hookTimingCategory(rule.event) !== timingCategory) return false;
     if (!matchesFilters(rule)) return false;
-    if (!normalizedQuery) return true;
-    return hookRuleSearchHaystack(rule, providerLabels, hookActionSteps(rule), locale, hookDraft.actionLists).includes(normalizedQuery);
+    return search.includes(normalizedQuery);
   });
 
   const dragBlocked = !isEditing || settings.status !== "ready" || settings.saving || editingRule !== null || editingHook !== null || newRuleDraft !== null || orderingRuleId !== null || orderingHookRuleId !== null || confirmCancelOpen;
@@ -578,8 +594,6 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           visibleRules={visibleRules}
           hookRules={hookDraft.hookRules}
           visibleHookRules={visibleHookRules}
-          actionLists={hookDraft.actionLists}
-          reservedRuleIds={reservedRuleIds}
           timingCategory={timingCategory}
           timingCounts={timingCounts}
           searchQuery={searchQuery}
@@ -619,8 +633,6 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           ruleDrag={ruleDrag}
           hookRuleDrag={hookRuleDrag}
           providerLabels={providerLabels}
-          actionSteps={actionSteps}
-          hookActionSteps={hookActionSteps}
           onTimingCategoryChange={setTimingCategory}
           onSearchChange={setSearchQuery}
           onStatusFilterChange={setStatusFilter}

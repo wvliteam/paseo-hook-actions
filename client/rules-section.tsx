@@ -4,12 +4,11 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, TextInput, View } from "react-native";
 import { eventNames } from "../shared/event-catalog";
-import type { ActionList, HookRule } from "../shared/hook-actions";
+import type { HookRule } from "../shared/hook-actions";
 import { ruleProviderSummary, type RecoveryRule } from "../shared/rules";
-import { hookDraftIssues } from "./hook-draft";
 import { MAX_HOOK_RULES } from "./hook-editor-state";
 import { useI18n } from "./i18n";
-import { summarizeFailureCondition, summarizeHookCondition, type RuleTimingCategory } from "./rule-condition-summary";
+import type { FailureConditionSummary, RuleTimingCategory } from "./rule-condition-summary";
 import { ActionStepPills, RuleEnabledControl, RuleStatusFilter } from "./rule-list-views";
 import { RuleOrderHandle, type useRuleDrag } from "./rule-order-control";
 import { settingsTableStyles } from "./settings-table";
@@ -28,8 +27,6 @@ export function RulesSection({
   visibleRules,
   hookRules,
   visibleHookRules,
-  actionLists,
-  reservedRuleIds,
   timingCategory,
   timingCounts,
   searchQuery,
@@ -49,8 +46,6 @@ export function RulesSection({
   ruleDrag,
   hookRuleDrag,
   providerLabels,
-  actionSteps,
-  hookActionSteps,
   onTimingCategoryChange,
   onSearchChange,
   onStatusFilterChange,
@@ -80,11 +75,9 @@ export function RulesSection({
   isEditing: boolean;
   saving: boolean;
   rulesDraft: RecoveryRule[];
-  visibleRules: Array<{ rule: RecoveryRule; index: number }>;
+  visibleRules: Array<{ rule: RecoveryRule; index: number; steps: string[]; summary: FailureConditionSummary }>;
   hookRules: HookRule[];
-  visibleHookRules: Array<{ rule: HookRule; index: number }>;
-  actionLists: ActionList[];
-  reservedRuleIds: readonly string[];
+  visibleHookRules: Array<{ rule: HookRule; index: number; steps: string[]; summary: FailureConditionSummary; issues: string[] }>;
   timingCategory: RuleTimingCategory;
   timingCounts: { all: number; failed: number; events: number; startup: number };
   searchQuery: string;
@@ -104,8 +97,6 @@ export function RulesSection({
   ruleDrag: ReturnType<typeof useRuleDrag>;
   hookRuleDrag: ReturnType<typeof useRuleDrag>;
   providerLabels: { all: string; unconfigured: string; conditional: string };
-  actionSteps(rule: RecoveryRule): string[];
-  hookActionSteps(rule: HookRule): string[];
   onTimingCategoryChange(category: RuleTimingCategory): void;
   onSearchChange(value: string): void;
   onStatusFilterChange(value: string): void;
@@ -130,7 +121,7 @@ export function RulesSection({
   onUndoHookDelete(): void;
   onDismissHookDelete(): void;
 }) {
-  const { tx, locale, builtin } = useI18n();
+  const { tx, builtin } = useI18n();
   const primaryFill = primaryButtonFill(theme);
   const linkAccent = accentTextColor(theme);
   const table = settingsTableStyles(theme, saving);
@@ -322,9 +313,7 @@ export function RulesSection({
         {showHeading && groupHeader(tx("失败恢复"), tx("从上到下，仅执行首条匹配规则"), visibleRules.length)}
         {compactRules ? (
           <View style={{ gap: 10 }}>
-            {visibleRules.map(({ rule, index }) => {
-              const summary = summarizeFailureCondition(rule, locale);
-              const steps = actionSteps(rule);
+            {visibleRules.map(({ rule, index, summary, steps }) => {
               const dimStyle = rule.enabled ? undefined : { opacity: 0.72 };
               return (
                 <View key={rule.id} ref={node => ruleDrag.register(rule.id, node)} collapsable={false}
@@ -373,9 +362,7 @@ export function RulesSection({
               <Text style={[table.heading, { width: 82 }]}>{tx("状态")}</Text>
               <Text style={[table.heading, { width: isEditing ? 156 : 40, textAlign: "right" }]}>{isEditing ? tx("操作") : ""}</Text>
             </View>
-            {visibleRules.map(({ rule, index }, rowIdx) => {
-              const summary = summarizeFailureCondition(rule, locale);
-              const steps = actionSteps(rule);
+            {visibleRules.map(({ rule, index, summary, steps }, rowIdx) => {
               const dragging = ruleDrag.drag?.id === rule.id;
               const dimStyle = rule.enabled ? undefined : { opacity: 0.72 };
               return (
@@ -426,10 +413,7 @@ export function RulesSection({
         {showHeading && groupHeader(tx("事件与启动规则"), tx("按触发时机独立匹配"), visibleHookRules.length)}
         {compactRules ? (
           <View style={{ gap: 10 }}>
-            {visibleHookRules.map(({ rule, index }) => {
-              const summary = summarizeHookCondition(rule, locale, actionLists);
-              const steps = hookActionSteps(rule);
-              const issues = hookDraftIssues(rule, actionLists, { rules: rulesDraft, hookRules, reservedRuleIds, currentHookIndex: index }).all;
+            {visibleHookRules.map(({ rule, index, summary, steps, issues }) => {
               const dimStyle = rule.enabled ? undefined : { opacity: 0.72 };
               return (
                 <View key={rule.id} ref={node => hookRuleDrag.register(rule.id, node)} collapsable={false}
@@ -481,10 +465,7 @@ export function RulesSection({
               <Text style={[table.heading, { width: 82 }]}>{tx("状态")}</Text>
               <Text style={[table.heading, { width: isEditing ? 156 : 40, textAlign: "right" }]}>{isEditing ? tx("操作") : ""}</Text>
             </View>
-            {visibleHookRules.map(({ rule, index }, rowIdx) => {
-              const summary = summarizeHookCondition(rule, locale, actionLists);
-              const steps = hookActionSteps(rule);
-              const issues = hookDraftIssues(rule, actionLists, { rules: rulesDraft, hookRules, reservedRuleIds, currentHookIndex: index }).all;
+            {visibleHookRules.map(({ rule, index, summary, steps, issues }, rowIdx) => {
               const dragging = hookRuleDrag.drag?.id === rule.id;
               const dimStyle = rule.enabled ? undefined : { opacity: 0.72 };
               return (

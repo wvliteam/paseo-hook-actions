@@ -6,7 +6,7 @@
     "url": "https://github.com/wvliteam/paseo-hook-actions.git"
   },
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
@@ -26,6 +26,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit && tsc --noEmit -p preview/tsconfig.json",
     "test": "tsx --test tests/*.test.ts",
+    "bench:history": "node --expose-gc --import tsx tests/history-benchmark.ts",
     "test:browser": "node tests/browser/run-browser.mjs",
     "test:install": "tsx tests/install-smoke.ts",
     "test:smoke": "tsx tests/daemon-smoke.ts",
