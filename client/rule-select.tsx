@@ -33,7 +33,7 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
   label: string; value: Value; displayValue?: string; description?: string; buttonText?: string; options: readonly SelectOption<Value>[]; disabled?: boolean;
   onSelect(value: Value): void; theme: Theme; showSelectedSubtitle?: boolean;
 }) {
-  const { tx, locale } = useI18n();
+  const { tx } = useI18n();
   const menu = useMenu();
   const anchor = useRef<View>(null);
   const helpAnchor = useRef<View>(null);
@@ -218,6 +218,9 @@ function SelectOptions({ menu, placement, theme, close }: { menu: OpenSelect; pl
 export function RuleEditorScroll({ theme, compact = false, testID, children }: { theme: Theme; compact?: boolean; testID?: string; children: ReactNode }) {
   const viewport = useRef<View>(null);
   const tooltip = useSelectTooltip(viewport, theme);
+  const { locale } = useI18n();
+  // Hint text is captured on hover or focus. A language change may leave layout unchanged.
+  useLayoutEffect(() => { tooltip.dismiss(); }, [locale, tooltip.dismiss]);
   const measureMenu = useRef<(() => void) | null>(null);
   const [openSelect, setOpenSelect] = useState<OpenSelect | null>(null);
   const [placement, setPlacement] = useState<MenuPlacement | null>(null);
