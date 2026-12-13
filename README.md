@@ -78,3 +78,12 @@ npm run test:smoke
 ```
 
 `test:install` verifies that a clean release checkout without `node_modules` builds and runs on an isolated Paseo daemon. `test:smoke` starts an isolated daemon and fake Codex app-server without external provider network requests. Both require the `paseo` CLI.
+
+## Quality checks and releases
+
+The [GitHub Actions workflow](.github/workflows/quality.yml) checks pull requests and pushes to main. It runs both TypeScript configurations, automated tests, the H5 build and browser suite, installation from the actual archive, an isolated daemon with a fake provider, and 100 history maintenance cycles. Reports and verified packages are retained for 14 days.
+
+- **Browser checks** — run `npm run test:browser:ci` after installing the browser as described in [the preview guide](preview/README.md). This starts and stops its own preview. Set `PREVIEW_PORT` if 4173 is in use.
+- **Extended checks** — manual runs and the weekly Sunday 02:23 Asia/Shanghai schedule run 2,000 cycles and record the history benchmark. Run `SOAK_CYCLES=2000 npm run test:soak` and `npm run bench:history` locally. Cycles simulate maintenance and restarts. Heap samples are diagnostic only.
+- **Package rehearsal** — from a clean Git checkout run `npm run pack:release` followed by `npm run test:package`. The second command requires Paseo. CI uses Node 24 and `@getpaseo/cli@0.20.3`. The files are written under `output/releases/v<version>/`. Supplying a tag, for example `npm run pack:release -- v0.2.2`, also checks it against both package manifests.
+- **Publish** — after merging the version bump and checking main, push a matching stable `vMAJOR.MINOR.PATCH` tag at the tip of main. Only tag pushes can publish. After extended checks, the release job downloads the tested artifact, validates the checksum, creates a GitHub draft with generated notes, downloads both attachments and compares them before publishing. Manual and scheduled runs cannot publish. An existing release is never overwritten by the create step. If a run fails after draft creation, inspect the draft and verify both attachments against the workflow artifact before completing it. No npm publication is performed.

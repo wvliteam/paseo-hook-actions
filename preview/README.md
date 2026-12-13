@@ -20,7 +20,9 @@ npm ci
 npx --no-install playwright-cli install-browser
 ```
 
-Start the preview in one terminal, then run the browser suite from the repository root in another:
+For a single command that starts a private preview process and closes it on exit, use `npm run test:browser:ci`. You can pass suite names after `--` and override the port with `PREVIEW_PORT`.
+
+Alternatively, start the preview in one terminal, then run the browser suite from the repository root in another:
 
 ```sh
 npm run preview:h5
