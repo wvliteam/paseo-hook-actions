@@ -8,7 +8,6 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const SELF_PROCESS_STARTED_AT = Math.round(Date.now() - process.uptime() * 1000);
-const RUNTIME_NAMES = new Set([basename(process.execPath).toLowerCase(), "node", "tsx", "bun", "deno", "paseo"]);
 const heldInProcess = new Set<string>();
 const inProcessQueue = new Map<string, Promise<void>>();
 
@@ -69,18 +68,12 @@ async function isStaleLivePid(pid: number, lockStartedAt?: number, lockProcessSt
   }
   if (process.platform === "win32") return false;
   try {
-    const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "lstart=,comm="], {
+    const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "lstart="], {
       timeout: 2000,
       env: { ...process.env, LC_ALL: "C" },
     });
-    const line = stdout.trim();
-    if (!line) return true;
-    // `lstart` under LC_ALL=C is 5 tokens (e.g. "Tue Dec  1 04:40:00 2026"), followed by `comm`.
-    const match = /^(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d+)\s+(.+)$/.exec(line);
-    if (!match) return false;
-    const liveStartMs = Date.parse(match[1]);
-    const comm = basename(match[2].trim()).toLowerCase();
-    if (comm && !RUNTIME_NAMES.has(comm)) return true;
+    // Linux may report Node as MainThread. A mutable process name cannot prove PID reuse.
+    const liveStartMs = Date.parse(stdout.trim());
     if (Number.isFinite(liveStartMs)) {
       if (typeof lockProcessStartedAt === "number" && Math.abs(liveStartMs - lockProcessStartedAt) > 10000) return true;
       if (typeof lockStartedAt === "number" && liveStartMs > lockStartedAt + 2000) return true;

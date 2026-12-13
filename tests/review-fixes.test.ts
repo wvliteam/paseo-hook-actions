@@ -531,6 +531,26 @@ test("N3 & E2: customFieldKeysFromConfig extracts custom keys cleanly and 20 act
   assert.equal(withFuture.success, true);
 });
 
+test("a live lock survives an unfamiliar process name, but not PID reuse", { skip: process.platform === "win32" }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-live-lock-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new Store(dir);
+  const path = join(dir, `${hash("live-owner")}.json.lock`);
+  // Use a non-runtime comm to simulate a renamed Node main thread.
+  const startedAt = Date.now();
+  const owner = spawn("sleep", ["60"]);
+  const closed = once(owner, "close");
+  t.after(async () => { owner.kill(); await closed; });
+  await once(owner, "spawn");
+  await writeFile(path, JSON.stringify({ pid: owner.pid, startedAt, processStartedAt: startedAt }));
+  await assert.rejects(store.acquire("live-owner"), /另一个恢复任务持有会话锁/);
+
+  const previousStart = startedAt - 60000;
+  await writeFile(path, JSON.stringify({ pid: owner.pid, startedAt: previousStart, processStartedAt: previousStart }));
+  const release = await store.acquire("live-owner");
+  await release();
+});
+
 test("R5 self-PID stale lock: same PID with earlier processStartedAt or old legacy mtime is cleaned", async t => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-review-selfpid-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
