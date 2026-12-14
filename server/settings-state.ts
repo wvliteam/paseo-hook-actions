@@ -60,7 +60,8 @@ export function createSettingsCoordinator(
     }
     const resolved = resolveShortcutSettings(recovery, actions);
     const consumers = new Set(executableRules(recovery).map(rule => rule.id));
-    if (!libraryAvailable && resolved.issues.some(issue => consumers.has(issue.ruleId))) {
+    // A blocked destination remains blocked even with a fresh template snapshot.
+    if (!libraryAvailable && resolved.issues.some(issue => !issue.targetId && consumers.has(issue.ruleId))) {
       return { ok: false, reason: "library_unavailable" };
     }
     return { ok: true, values: resolved.values };

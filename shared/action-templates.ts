@@ -6,7 +6,11 @@ import { hookEvents, type HookEvent } from "./event-catalog";
 import { actionSchema, legacyActionOrderIssue } from "./rules";
 import { shortcutIdFor, shortcutIdSchema } from "./shortcut-id";
 export { shortcutIdFor, newShortcutId } from "./shortcut-id";
-import { actionChainIssue, hookActionSchema, hookActionSchemaFor, supportsAction, type HookAction, type HookConfig, type Target } from "./hook-actions";
+import {
+  actionChainIssue, findActionTarget, hookActionSchema, hookActionSchemaFor, missingActionTargetId, supportsAction,
+  type HookAction, type HookConfig, type Target,
+} from "./hook-actions";
+import { targetConnectionIssue } from "./targets";
 
 type ExecutableConfig = Pick<HookConfig, "rules" | "hookRules" | "actionLists"> & { enabled: boolean };
 
@@ -58,8 +62,7 @@ export const viewTemplates = (data: Record<string, unknown>) => templateCatalog.
 export const actionTemplates = defineSettings({ id: "action-templates", scope: "host", version: 2, schema: templateCatalog.schema,
   migrate: values => migrateLegacyParameters(values) });
 
-/** A partial legacy template stays readable. It can be linked only after it passes the executable contract. */
-export function shortcutIssue(entry: ActionTemplate, targets: readonly Target[]): string | undefined {
+function shortcutDefinitionIssue(entry: ActionTemplate, targets: readonly Target[]): string | undefined {
   if (entry.definitionVersion !== undefined && entry.definitionVersion > DEFINITION_VERSION) return "动作目录版本不兼容";
   if (entry.action.shortcutId) return "命名动作不能引用其他命名动作";
   if (entry.action.type === "notify" && !entry.action.target) return "请选择已登记的通知目标";
@@ -68,8 +71,21 @@ export function shortcutIssue(entry: ActionTemplate, targets: readonly Target[])
   if (!checked.success) return "动作参数不完整：" + checked.error.issues[0].message;
   const action = checked.data;
   if (!templateTimings.some(event => supportsAction(event, action))) return "没有 Hook 支持此动作的参数";
-  if ((action.type === "mcp" || action.type === "notify") && !targets.some(t =>
-    t.id === action.target && t.kind === (action.type === "notify" ? "webhook" : "mcp"))) return "此动作引用的目标不存在";
+  if (missingActionTargetId(action, targets) !== undefined) return "此动作引用的目标不存在";
+}
+
+function blockedActionTarget(actions: HookAction[], targets: readonly Target[]) {
+  for (const action of actions) {
+    const target = findActionTarget(action, targets);
+    if (!target) continue;
+    const reason = targetConnectionIssue(target);
+    if (reason) return { shortcutId: action.shortcutId, targetId: target.id, reason };
+  }
+}
+
+/** A partial legacy template stays readable. It can be linked only after it passes the executable contract. */
+export function shortcutIssue(entry: ActionTemplate, targets: readonly Target[]) {
+  return shortcutDefinitionIssue(entry, targets) ?? blockedActionTarget([entry.action], targets)?.reason;
 }
 
 export function bindShortcut(entry: ActionTemplate, stepId?: string): HookAction {
@@ -79,8 +95,10 @@ export function bindShortcut(entry: ActionTemplate, stepId?: string): HookAction
   return { ...action, ...binding };
 }
 
-export type ShortcutIssue = { ruleId: string; shortcutId: string; actionListId?: string; reason: string };
-type BindingIssue = Pick<ShortcutIssue, "shortcutId" | "reason">;
+type BindingIssue =
+  | { shortcutId: string; targetId?: never; reason: string }
+  | { shortcutId?: string; targetId: string; reason: string };
+export type ShortcutIssue = BindingIssue & { ruleId: string; actionListId?: string };
 
 export function resolveShortcutSettings<T extends HookConfig>(config: T, entries: readonly ActionTemplate[]): { values: T; issues: ShortcutIssue[] } {
   const issues: ShortcutIssue[] = [];
@@ -90,54 +108,65 @@ export function resolveShortcutSettings<T extends HookConfig>(config: T, entries
     definitions.set(id, definitions.has(id) ? null : entry);
   }
   const targets = config.targets ?? [];
-  function resolveSteps(original: HookAction[]): { actions: HookAction[]; error?: BindingIssue } {
+  type ResolvedSteps = { actions: HookAction[]; error?: BindingIssue };
+  function resolveSteps(original: HookAction[]): ResolvedSteps {
     const actions: HookAction[] = [];
-    for (const action of original) {
-      const shortcutId = action.shortcutId;
-      if (!shortcutId) { actions.push(action); continue; }
-      const entry = definitions.get(shortcutId);
-      const reason = entry ? shortcutIssue(entry, targets) : entry === null ? "动作 ID 重复" : "动作已删除或不可用";
-      if (!entry || reason) return { actions: [], error: { shortcutId, reason: reason ?? "动作不可用" } };
-      actions.push(bindShortcut(entry, action.stepId));
+    for (const step of original) {
+      const { shortcutId } = step;
+      let action = step;
+      if (shortcutId) {
+        const entry = definitions.get(shortcutId);
+        if (!entry) {
+          const reason = entry === null ? "动作 ID 重复" : "动作已删除或不可用";
+          return { actions: [], error: { shortcutId, reason } };
+        }
+        const reason = shortcutDefinitionIssue(entry, targets);
+        if (reason) return { actions: [], error: { shortcutId, reason } };
+        action = bindShortcut(entry, step.stepId);
+      }
+      actions.push(action);
     }
-    return { actions };
+    // Keep the resolved steps for compatibility checks even if a connection is blocked.
+    return { actions, error: blockedActionTarget(actions, targets) };
   }
 
-  const broken = new Map<string, BindingIssue>();
+  const sharedSteps = new Map<string, ResolvedSteps>();
   const actionLists = config.actionLists.flatMap(list => {
-    if (!list.actions.some(a => a.shortcutId)) return [list];
     const result = resolveSteps(list.actions);
-    if (result.error) { broken.set(list.id, result.error); return []; }
+    sharedSteps.set(list.id, result);
+    if (result.error) return [];
     return [{ ...list, actions: result.actions }];
   });
-  const byId = new Map(actionLists.map(list => [list.id, list]));
   function resolvedRule<R extends T["rules"][number] | T["hookRules"][number]>(rule: R): R[] {
-    const listId = rule.actionListId;
-    const problem = listId && broken.get(listId);
-    if (problem) { issues.push({ ruleId: rule.id, actionListId: listId, ...problem }); return []; }
-    const shared = listId ? byId.get(listId) : undefined;
-    const original = shared?.actions ?? rule.actions;
-    const first = original.find(a => a.shortcutId)?.shortcutId;
-    if (!first) return [rule];
-    const { actions, error } = shared ? { actions: shared.actions, error: undefined } : resolveSteps(original);
-    const event = "event" in rule ? rule.event : "failed";
-    const why = error?.reason ?? actionChainIssue(event, actions, rule.workspaceIds, targets, true) ??
-      (event === "failed" && !("event" in rule) && !rule.conditions ? legacyActionOrderIssue(actions) : undefined);
-    if (why) {
-      issues.push({ ruleId: rule.id, shortcutId: error?.shortcutId ?? first, actionListId: listId, reason: why });
+    const { actionListId } = rule;
+    const shared = actionListId ? sharedSteps.get(actionListId) : undefined;
+    const { actions, error } = shared ?? resolveSteps(rule.actions);
+    const shortcutId = actions.find(action => action.shortcutId)?.shortcutId;
+    if (shortcutId) {
+      const event = "event" in rule ? rule.event : "failed";
+      let reason = actionChainIssue(event, actions, rule.workspaceIds, targets, { resolved: true });
+      if (!reason && !("event" in rule) && !rule.conditions) reason = legacyActionOrderIssue(actions);
+      if (reason) {
+        issues.push({ ruleId: rule.id, shortcutId, actionListId, reason });
+        return [];
+      }
+    }
+    if (error) {
+      issues.push({ ruleId: rule.id, actionListId, ...error });
       return [];
     }
-    if (shared) return [rule];
+    if (!shortcutId || shared) return [rule];
     if ("event" in rule) return [{ ...rule, actions }];
     const compatible = z.array(actionSchema).safeParse(actions);
     if (compatible.success) return [{ ...rule, actions: compatible.data }];
-    issues.push({ ruleId: rule.id, shortcutId: first, reason: "动作与失败规则不兼容" });
+    issues.push({ ruleId: rule.id, shortcutId, reason: "动作与失败规则不兼容" });
     return [];
   }
   const rules = config.rules.flatMap(rule => resolvedRule(rule));
   const hookRules = config.hookRules.flatMap(rule => resolvedRule(rule));
-  for (const [listId, problem] of broken) {
-    if (!issues.some(item => item.actionListId === listId)) issues.push({ ruleId: "", actionListId: listId, ...problem });
+  for (const [actionListId, { error }] of sharedSteps) {
+    if (!error || issues.some(issue => issue.actionListId === actionListId)) continue;
+    issues.push({ ruleId: "", actionListId, ...error });
   }
   return { values: { ...config, rules, hookRules, actionLists }, issues };
 }

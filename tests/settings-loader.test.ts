@@ -203,6 +203,62 @@ test("recovery without shortcutId continues working when library is unavailable"
   assert.ok(changes[1]);
 });
 
+test("v9 settings keep unrelated rules active until a legacy stdio command or argument is repaired", async t => {
+  const server = { id: "tools", kind: "mcp", transport: "stdio", command: "node", args: ["tools.mjs"] };
+  const startup: HookRule = {
+    ...hookRule("attach-tools", [{ type: "mcp", target: server.id }]),
+    event: "resume",
+    workspaceIds: ["project"],
+  };
+  const independent = hookRule("log-start", [{ type: "note", text: "started" }]);
+  const config = {
+    rules: [failureRule("recover", [{ type: "note", text: "turn limit" }])],
+    hookRules: [startup, independent],
+  };
+  for (const legacy of [
+    { ...server, command: "no\0de" },
+    { ...server, args: ["tools\0.mjs"] },
+  ]) {
+    const settings = mockSource(async () => readySettings({ ...config, targets: [legacy] }));
+    const library = mockSource(async () => readyLibrary([]));
+    const coordinator = createSettingsCoordinator(settings.source, library.source);
+    t.after(coordinator.subscribe(() => {}));
+    const loaded = await coordinator.readSettings();
+    assert.deepEqual(loaded.targets, [legacy]);
+    assert.deepEqual(loaded.rules.map(rule => rule.id), ["recover"]);
+    assert.deepEqual(loaded.hookRules.map(rule => rule.id), [independent.id]);
+
+    settings.emit(readySettings({ ...config, targets: [server] }));
+    assert.deepEqual(coordinator.effectiveSettings()?.hookRules.map(rule => rule.id), [startup.id, independent.id]);
+  }
+});
+
+test("an unavailable library does not turn a blocked Webhook into a global settings failure", async t => {
+  t.mock.method(console, "error", () => {});
+  const target = { id: "local", kind: "webhook", url: "http://localhost/hook" };
+  const notify: ActionTemplate = {
+    id: "notify-local",
+    name: "Notify",
+    action: { type: "notify", target: target.id, text: "local" },
+  };
+  const settings = mockSource(async () => readySettings({
+    targets: [target],
+    rules: [],
+    hookRules: [
+      hookRule("blocked", [notify.action]),
+      hookRule("blocked-named", [bindShortcut(notify)]),
+      hookRule("independent", [{ type: "note", text: "hello" }]),
+    ],
+  }));
+  const library = mockSource<LibraryReadState>(async () => readyLibrary([notify]));
+  const coordinator = createSettingsCoordinator(settings.source, library.source);
+  t.after(coordinator.subscribe(() => {}));
+  const loaded = await coordinator.readSettings();
+  assert.deepEqual(loaded.hookRules.map(rule => rule.id), ["independent"]);
+  library.emit({ status: "loading" });
+  assert.deepEqual(coordinator.effectiveSettings()?.hookRules, loaded.hookRules);
+});
+
 test("invalid settings fail closed, subscription wins over stale read, and cleanup unsubscribes", async t => {
   t.mock.method(console, "error", () => {});
 

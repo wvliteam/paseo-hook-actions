@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { migratePreferences, preferences, settingsSchema, testWebhookRpc, viewRecovery } from "../shared/contracts";
 import { targetSchema, type Target } from "../shared/hook-actions";
@@ -6,43 +8,67 @@ import { classifyWebhookNetworkError, deliverFeedback, testWebhookTarget } from 
 import { connectionValues } from "../server/targets";
 import { createWebhookTestController, webhookConfigSignature } from "../client/webhook-test-guard";
 
-test("testWebhookTarget never leaks Authorization tokens or URL credentials in error messages", async () => {
-  const secretToken = "SUPER_SECRET_BEARER_TOKEN_XYZ987";
-  const secretUser = "alice_secret";
-  const secretPass = "hunter2_secret";
-
-  // 1. Pass a literal fixed header containing a real NUL byte (NOT via process.env which truncates at NUL).
-  const nulResult = await testWebhookTarget({
-    id: "wh-nul",
+test("webhook test returns a generic error for malformed headers without echoing the URL or header values", async () => {
+  const secretToken = "test-header-token";
+  const secretQuery = "test-query-token";
+  const result = await testWebhookTarget({
+    id: "wh-malformed-header",
     kind: "webhook",
-    url: "https://example.invalid/hook",
+    url: `https://example.invalid/hook?token=${secretQuery}`,
     headers: { Authorization: `Bearer ${secretToken}\u0000bad` },
   });
-  assert.equal(nulResult.ok, false);
-  assert.equal(nulResult.message.includes(secretToken), false, `Must not leak token, got: ${nulResult.message}`);
-  assert.equal(nulResult.message, "请求地址或请求头格式无效，请检查目标配置");
 
-  // 2. Simulated fetch throwing an error containing full URL with embedded credentials and Authorization token.
-  const originalFetch = globalThis.fetch;
-  try {
-    globalThis.fetch = (async () => {
-      const err = new TypeError(`fetch failed for https://${secretUser}:${secretPass}@internal.example/hook with Bearer ${secretToken}`);
-      throw err;
-    }) as typeof fetch;
+  assert.equal(result.ok, false);
+  assert.equal(result.message, "请求地址或请求头格式无效，请检查目标配置");
+  assert.equal(result.message.includes(secretToken), false);
+  assert.equal(result.message.includes(secretQuery), false);
+});
 
-    const result = await testWebhookTarget({
-      id: "wh-cred",
-      kind: "webhook",
-      url: `https://${secretUser}:${secretPass}@internal.example/hook`,
-    });
-    assert.equal(result.ok, false);
-    assert.equal(result.message.includes(secretUser), false);
-    assert.equal(result.message.includes(secretPass), false);
-    assert.equal(result.message.includes(secretToken), false);
-    assert.equal(result.message, "请求地址或请求头格式无效，请检查目标配置");
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+test("webhook test returns a safe validation error for URLs containing credentials", async () => {
+  const result = await testWebhookTarget({
+    id: "wh-credentials",
+    kind: "webhook",
+    url: "https://test-user:test-password@service.internal/hook?token=test-query-token",
+    allowPrivateNetwork: true,
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.status, undefined);
+  assert.equal(result.message, "Webhook 地址不能包含用户名或密码");
+});
+
+test("webhook test reports a safe connection error after sending a valid request", async t => {
+  const secretToken = "test-header-token";
+  const secretQuery = "test-query-token";
+  const requests: { path: string | undefined; authorization: string | undefined }[] = [];
+  const server = createServer(request => {
+    requests.push({ path: request.url, authorization: request.headers.authorization });
+    request.socket.destroy();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => {
+    server.closeAllConnections();
+    server.close(() => resolve());
+  }));
+
+  const { port } = server.address() as AddressInfo;
+  const path = `/hook?token=${secretQuery}`;
+  const authorization = `Bearer ${secretToken}`;
+  const target = targetSchema.parse({
+    id: "wh-interrupted",
+    kind: "webhook",
+    url: `http://127.0.0.1:${port}${path}`,
+    allowPrivateNetwork: true,
+    headers: { Authorization: authorization },
+  });
+  const result = await testWebhookTarget(target);
+
+  assert.deepEqual(requests, [{ path, authorization }]);
+  assert.equal(result.ok, false);
+  assert.equal(result.status, undefined);
+  assert.equal(result.message, "与目标服务的连接被中断，请稍后重试");
+  assert.equal(result.message.includes(secretToken), false);
+  assert.equal(result.message.includes(secretQuery), false);
 });
 
 test("targetSchema rejects case-insensitive duplicate HTTP header names without echoing values", () => {
@@ -68,6 +94,21 @@ test("targetSchema rejects case-insensitive duplicate HTTP header names without 
     headers: { Authorization: secretA, "X-Custom": secretB },
   });
   assert.equal(valid.success, true);
+});
+
+test("webhook test RPC requires private opt-in and always rejects URL credentials", () => {
+  const privateTarget = { id: "wh-private", kind: "webhook", url: "http://127.0.0.1/hooks" };
+  assert.throws(() => testWebhookRpc.input.parse({ target: privateTarget }), /私有网络/);
+  const optedInTarget = { ...privateTarget, allowPrivateNetwork: true };
+  assert.deepEqual(testWebhookRpc.input.parse({ target: optedInTarget }), { target: optedInTarget });
+
+  const target = {
+    ...optedInTarget,
+    url: "https://test-user:test-password@service.internal/hook?token=test-query-token",
+  };
+  const rejected = testWebhookRpc.input.safeParse({ target });
+  assert.equal(rejected.success, false);
+  assert.deepEqual(rejected.error.issues.map(issue => issue.message), ["Webhook 地址不能包含用户名或密码"]);
 });
 
 test("classifyWebhookNetworkError maps network error codes safely without raw messages", () => {
@@ -151,8 +192,11 @@ test("webhook test controller invalidates both in-flight and completed results a
   assert.equal(controller.isCurrent(tokenH, sigHeaderB), false);
 });
 
-test("v8->v9 settings migration normalizes legacy duplicate HTTP headers with last-wins semantics while preserving env refs and other settings", () => {
+test("v8 to v9 settings migration normalizes old headers and preserves saved webhook URLs", () => {
   assert.equal(preferences.version, 9);
+
+  const privateTarget = { id: "webhook-local", kind: "webhook", url: "http://127.0.0.1:3000/hooks" };
+  const credentialTarget = { id: "webhook-credentials", kind: "webhook", url: "https://old-user:old-password@example.com/hooks" };
 
   const legacyV8 = {
     enabled: true,
@@ -194,10 +238,12 @@ test("v8->v9 settings migration normalizes legacy duplicate HTTP headers with la
         id: "mcp-stdio",
         kind: "mcp",
         transport: "stdio",
-        command: "node",
-        args: ["server.js"],
+        command: "/Applications/R&D/../Tools/mcp",
+        args: ["server.js", "--title", "line\nbreak"],
         env: { TOKEN: { env: "STDIO_TOKEN_NOT_SET" } },
       },
+      privateTarget,
+      credentialTarget,
     ],
     rules: [],
   };
@@ -223,6 +269,10 @@ test("v8->v9 settings migration normalizes legacy duplicate HTTP headers with la
   });
   assert.deepEqual(byId.get("mcp-sse-dup")?.headers, { "x-mode": "second" });
   assert.deepEqual(byId.get("mcp-stdio")?.env, { TOKEN: { env: "STDIO_TOKEN_NOT_SET" } });
+  assert.equal(byId.get("mcp-stdio")?.command, "/Applications/R&D/../Tools/mcp");
+  assert.deepEqual(byId.get("mcp-stdio")?.args, ["server.js", "--title", "line\nbreak"]);
+  assert.deepEqual(byId.get(privateTarget.id), privateTarget);
+  assert.deepEqual(byId.get(credentialTarget.id), credentialTarget);
 
   // Migration is strictly idempotent when run repeatedly (whether from v8 or v9).
   const migratedTwiceFrom8 = migratePreferences(migratedOnce, 8);
@@ -230,7 +280,7 @@ test("v8->v9 settings migration normalizes legacy duplicate HTTP headers with la
   assert.deepEqual(migratedTwiceFrom8, migratedOnce);
   assert.deepEqual(migratedFrom9, migratedOnce);
 
-  // Frozen higher-version documents remain completely untouched by v8->v9 migration.
+  // Preserve the entire frozen document, including its original headers.
   const frozenDoc = {
     definitionVersion: 99,
     enabled: true,
@@ -238,7 +288,7 @@ test("v8->v9 settings migration normalizes legacy duplicate HTTP headers with la
   };
   assert.deepEqual(migratePreferences(frozenDoc, 8), frozenDoc);
 
-  // New/edited drafts and testWebhookRpc continue rejecting duplicate headers without echoing values.
+  // The webhook test RPC rejects duplicate headers without echoing their values.
   const secret1 = "SECRET_DRAFT_ONE";
   const secret2 = "SECRET_DRAFT_TWO";
   const rpcCheck = testWebhookRpc.input.safeParse({

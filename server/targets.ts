@@ -1,6 +1,6 @@
 import type { McpServerConfig } from "./sdk-types";
 import type { Target } from "../shared/hook-actions";
-import { webhookAllowsBody, webhookBodyIssue } from "../shared/targets";
+import { stdioLaunchIssue, webhookAllowsBody, webhookBodyIssue, webhookUrlIssue } from "../shared/targets";
 export function connectionValues(values: Target["headers"], header = false): Record<string, string> {
   return Object.fromEntries(Object.entries(values ?? {}).map(([key, value]) => {
     const resolved = typeof value === "string" ? value : process.env[value.env];
@@ -13,6 +13,8 @@ export function mcpConnection(target: Target): McpServerConfig {
   const alwaysLoad = target.alwaysLoad === undefined ? {} : { alwaysLoad: target.alwaysLoad };
   if (target.transport === "stdio") {
     if (!target.command) throw new Error("stdio MCP 缺少启动命令");
+    const issue = stdioLaunchIssue(target);
+    if (issue) throw new Error(issue);
     return { type: "stdio", command: target.command, ...(target.args && { args: target.args }), ...(target.env && { env: connectionValues(target.env) }), ...alwaysLoad };
   }
   if (!target.url) throw new Error("MCP 缺少 URL");
@@ -31,6 +33,8 @@ export function webhookBody(body: unknown, envelope: Record<string, string>): un
 
 /** Builds the same method, bytes and headers for test and normal notifications. */
 export function webhookRequest(target: Target, envelope: Record<string, string>): { method: string; headers: Record<string, string>; body?: string } {
+  const urlIssue = webhookUrlIssue(target);
+  if (urlIssue) throw new Error(urlIssue);
   const issue = webhookBodyIssue(target);
   if (issue) throw new Error(issue);
   const method = target.method ?? "POST";

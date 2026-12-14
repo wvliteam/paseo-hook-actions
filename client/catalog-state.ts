@@ -1,18 +1,20 @@
 import type { SettingsState } from "@getpaseo/plugin/client";
 import type { z } from "zod";
-import { DEFINITION_VERSION } from "../shared/catalog-version";
 
 type Wire = z.ZodType<Record<string, unknown>>;
 type UnavailableEntry = { collection: string; key: string; version: number; original?: Record<string, unknown> };
 
 export function catalogState<S extends z.ZodType>(state: SettingsState<Wire>, project: (raw: Record<string, unknown>) => {
-  values: z.output<S>; frozen?: number; unavailable: UnavailableEntry[];
+  values: z.output<S>; frozen?: number; supportedVersion: number; unavailable: UnavailableEntry[];
   serialize(values: z.output<S>): Record<string, unknown>;
 }): SettingsState<S> & { notice?: string; unavailable?: readonly UnavailableEntry[]; protectedActionListIds?: readonly string[] } {
   if (state.status !== "ready") return { ...state, save: async () => false };
   const view = project(state.values);
-  if (view.frozen) return { ...state, status: "invalid", error: `目录版本 v${view.frozen} 超出本插件支持的 v${DEFINITION_VERSION}，配置已保留，需升级插件才能执行或修改。`,
-    save: async () => false };
+  if (view.frozen) return {
+    ...state, status: "invalid",
+    error: `目录版本 v${view.frozen} 超出本插件支持的 v${view.supportedVersion}，配置已保留，需升级插件才能执行或修改。`,
+    save: async () => false,
+  };
   const notice = view.unavailable.map(x => x.key + " · v" + x.version).join("、");
   const protectedActionListIds = [...new Set(view.unavailable.flatMap(entry => {
     const id = entry.original?.actionListId;

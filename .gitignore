@@ -7,6 +7,7 @@ output/
 
 # Local tooling and generated analysis
 .agents/
+.paseo/
 .codegraph/
 draft/
 graphify-out/

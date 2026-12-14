@@ -1,11 +1,12 @@
 import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
-import { DEFINITION_VERSION, definitionVersion, versionedCatalog } from "./catalog-version";
+import { hasUnsupportedVersion, SETTINGS_DEFINITION_VERSION, settingsDefinitionVersion, versionedCatalog } from "./catalog-version";
 import { migrateLegacyParameters } from "./value-spec";
 import { DEFAULT_RECOVERY_RULES, recoveryRulesSchema } from "./rules";
 import { historyFilterSchema } from "./history-filter";
 
-import { actionListSchema, hookRuleSchema, targetSchema, executionSchema, validateBindings } from "./hook-actions";
+import { actionListSchema, hookRuleSchema, executionSchema, validateBindings } from "./hook-actions";
+import { storedTargetSchema, targetSchema } from "./targets";
 
 export { PLUGIN_ID, STATUS_KEY } from "./plugin-id";
 export const phaseSchema = z.enum([
@@ -49,12 +50,12 @@ export function parseCompactTimeoutSeconds(raw: string): { ms?: number; error?: 
 }
 
 export const settingsSchema = z.object({
-  definitionVersion,
+  definitionVersion: settingsDefinitionVersion,
   enabled: z.boolean().default(true),
   rules: recoveryRulesSchema.default(DEFAULT_RECOVERY_RULES),
   hookRules: z.array(hookRuleSchema).max(20).default([]),
   actionLists: z.array(actionListSchema).max(40).default([]),
-  targets: z.array(targetSchema).max(64).default([]),
+  targets: z.array(storedTargetSchema).max(64).default([]),
   maxHookTurnsPerHour: z.number().int().min(1).max(20).default(3),
   compactTimeoutMs: z.number().int().min(COMPACT_TIMEOUT_MIN_MS).max(COMPACT_TIMEOUT_MAX_MS).default(COMPACT_TIMEOUT_DEFAULT_MS),
   settleWindowMs: z.number().int().min(500).max(5000).default(1000),
@@ -72,13 +73,8 @@ const legacySettingsSchema = z.object({
   maxRecoveriesPerHourPerAgent: z.number().int().min(1).max(20).default(3),
   maxConcurrentCompactions: z.number().int().min(1).max(8).default(2),
 });
-function isFrozenHigherVersion(values: unknown) {
-  if (!values || typeof values !== "object" || Array.isArray(values)) return false;
-  const version = (values as Record<string, unknown>).definitionVersion;
-  return Number.isSafeInteger(version) && Number(version) > DEFINITION_VERSION;
-}
 export function migratePreferences(values: unknown, fromVersion: number) {
-  if (isFrozenHigherVersion(values)) return values;
+  if (hasUnsupportedVersion(values, SETTINGS_DEFINITION_VERSION)) return values;
   let migrated = migrateDocument(values, fromVersion);
   if (fromVersion < 8) migrated = raiseCompactTimeout(migrated);
   if (fromVersion < 9) migrated = migrateTargetHeaders(migrated);
@@ -86,14 +82,14 @@ export function migratePreferences(values: unknown, fromVersion: number) {
 }
 // Stored settings hold every default explicitly, so only the old default is raised; other saved timeouts stay as chosen.
 function raiseCompactTimeout(values: unknown) {
-  if (!values || typeof values !== "object" || Array.isArray(values) || isFrozenHigherVersion(values)) return values;
+  if (!values || typeof values !== "object" || Array.isArray(values)) return values;
   const stored = values as Record<string, unknown>;
   return stored.compactTimeoutMs === PREVIOUS_COMPACT_TIMEOUT_MS ? { ...stored, compactTimeoutMs: COMPACT_TIMEOUT_DEFAULT_MS } : values;
 }
 // Legacy v8 settings allowed case-insensitive duplicate HTTP headers; runtime connectionValues() normalized
 // header names to lowercase with last-entry-wins. Preserve that exact semantics before strict v9 validation.
 function migrateTargetHeaders(values: unknown) {
-  if (!values || typeof values !== "object" || Array.isArray(values) || isFrozenHigherVersion(values)) return values;
+  if (!values || typeof values !== "object" || Array.isArray(values)) return values;
   const stored = values as Record<string, unknown>;
   if (!Array.isArray(stored.targets)) return values;
   let changed = false;
@@ -129,7 +125,7 @@ function migrateDocument(values: unknown, fromVersion: number) {
 }
 export const recoveryCatalog = versionedCatalog(settingsSchema, [
   { name: "rules", key: "id", limit: 20 }, { name: "hookRules", key: "id", limit: 20 }, { name: "actionLists", key: "id", limit: 40 },
-]);
+], SETTINGS_DEFINITION_VERSION);
 export const viewRecovery = (data: Record<string, unknown>) => recoveryCatalog.view(data, { enabled: false, rules: [] });
 export const preferences = defineSettings({ id: "recovery", scope: "host", version: 9, schema: recoveryCatalog.schema, migrate: migratePreferences });
 const input = z.object({ agentId: z.string().min(1).max(256) });

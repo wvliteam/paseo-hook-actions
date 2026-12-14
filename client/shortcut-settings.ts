@@ -1,7 +1,8 @@
 import { resolveShortcutSettings, shortcutIdFor, type ActionTemplate, type ShortcutIssue } from "../shared/action-templates";
 import { settingsSchema, type RecoverySettings } from "../shared/contracts";
-import type { HookConfig } from "../shared/hook-actions";
+import { targetSchema, type HookConfig } from "../shared/hook-actions";
 import { actionListCopy } from "./action-list-state";
+import { storedTargetSignature } from "./webhook-test-guard";
 
 type Resolution = ReturnType<typeof resolveShortcutSettings<RecoverySettings>>;
 
@@ -32,8 +33,10 @@ export function validateShortcutChange(previous: ActionTemplate, next: ActionTem
       const users = [...rules.map(rule => '规则「' + rule.id + '」'), ...lists.map(list => '动作链「' + list.name + '」')];
       return '此动作正在被' + users.join('、') + '使用。请先替换引用并保存，再删除动作。';
     }
-    const problem = resolveShortcutSettings(config, proposed).issues.find(issue =>
-      rules.some(rule => rule.id === issue.ruleId) || lists.some(list => list.id === issue.actionListId));
+    const problem = resolveShortcutSettings(config, proposed).issues.find(issue => {
+      if (issue.targetId !== undefined && issue.shortcutId !== id) return false;
+      return rules.some(rule => rule.id === issue.ruleId) || lists.some(list => list.id === issue.actionListId);
+    });
     if (problem) return '修改后与「' + (problem.ruleId || problem.actionListId) + '」不兼容：' + problem.reason;
   }
 }
@@ -51,12 +54,26 @@ export function validateRuleSettings(
   reservedRuleIds: readonly string[] = [],
   protectedActionListIds: readonly string[] = [],
 ) {
+  for (const target of config.targets) {
+    // Let an unchanged legacy target survive edits to other settings.
+    const previous = saved.targets.find(item => item.id === target.id);
+    if (previous && storedTargetSignature(previous) === storedTargetSignature(target)) continue;
+    const checked = targetSchema.safeParse(target);
+    if (!checked.success) return { error: checked.error.issues.map(issue => issue.message).join("\n") };
+  }
   const result = resolveShortcutSettings(config, entries);
   if (result.issues.length) {
     const existing = resolveShortcutSettings(saved, entries).issues;
     const blocking = result.issues.filter(issue => {
-      if (!existing.some(old => old.ruleId === issue.ruleId && old.actionListId === issue.actionListId && old.shortcutId === issue.shortcutId)) return true;
-      const before = affectedItems(saved, issue), after = affectedItems(config, issue);
+      // A remaining blocked target was already checked above. Fixing one destination can expose the
+      // next one, and deleting the last consumer leaves the same blocked list without a rule ID.
+      if (issue.targetId === undefined) {
+        const known = existing.some(old => old.ruleId === issue.ruleId &&
+          old.actionListId === issue.actionListId && old.shortcutId === issue.shortcutId);
+        if (!known) return true;
+      }
+      const before = affectedItems(saved, issue);
+      const after = affectedItems(config, issue);
       // Allow an untouched broken rule to be kept or disabled while another reference is repaired.
       const original = before.rule && after.rule?.enabled === false ? { ...before, rule: { ...before.rule, enabled: false } } : before;
       return JSON.stringify(original) !== JSON.stringify(after);

@@ -4,18 +4,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { z } from "zod";
-import { DEFINITION_VERSION } from "../shared/catalog-version";
-import { preferences, settingsSchema, viewRecovery } from "../shared/contracts";
+import { DEFINITION_VERSION, SETTINGS_DEFINITION_VERSION } from "../shared/catalog-version";
+import { migratePreferences, preferences, settingsSchema, viewRecovery } from "../shared/contracts";
 import { actionTemplates, bindShortcut, resolveShortcutSettings, viewTemplates } from "../shared/action-templates";
 import { snapshotContract } from "../shared/execution-contract";
 import { versionedCatalog as v1Catalog } from "./fixtures/catalog-version-v1";
+import { versionedCatalog as v2Catalog } from "./fixtures/catalog-version-v2";
 import { HistoryLedger } from "../server/history-ledger";
 import { prepareLegacyRollback } from "../server/rollback-compat";
 import { HookRunner } from "../server/hook-runner";
 import { hash, Store, writeAtomic } from "../server/store";
+import { createSettingsCoordinator } from "../server/settings-state";
+import { matchRecoveryRule } from "../server/recovery";
+import { validateRuleSettings } from "../client/shortcut-settings";
 import type { Session } from "../server/types";
 
-// Pinned catalog splitter is the unmodified 8471ea1 implementation. These checks
+// The v1 catalog splitter is the unmodified 8471ea1 implementation. These checks
 // reproduce only the old validator differences relevant to the new capabilities.
 const oldSettings = settingsSchema.superRefine((config, ctx) => {
   if (config.definitionVersion !== undefined && config.definitionVersion !== 1) ctx.addIssue({ code: "custom", message: "v1 document" });
@@ -33,9 +37,14 @@ const oldSettings = settingsSchema.superRefine((config, ctx) => {
     }
   }
 });
-const oldCatalog = v1Catalog(oldSettings, [
-  { name: "rules", key: "id", limit: 20 }, { name: "hookRules", key: "id", limit: 20 }, { name: "actionLists", key: "id", limit: 40 },
-]);
+const legacyCollections = [
+  { name: "rules", key: "id" as const, limit: 20 },
+  { name: "hookRules", key: "id" as const, limit: 20 },
+  { name: "actionLists", key: "id" as const, limit: 40 },
+];
+const oldCatalog = v1Catalog(oldSettings, legacyCollections);
+// The pinned v2 catalog uses today's storage schema. It does not run either version's delivery code.
+const v2Reader = v2Catalog(settingsSchema, legacyCollections);
 const oldDedupSchema = z.record(z.string().min(1).max(256), z.strictObject({
   ruleId: z.string().min(1).max(128), event: z.string().min(1).max(64), at: z.number().finite().nonnegative(),
 }));
@@ -43,6 +52,7 @@ const plainRule = { id: "plain", providers: ["*"], enabled: true, trigger: { err
 
 test("current catalog reads and saves v1 settings and templates without gratuitously raising their minimum version", () => {
   assert.equal(DEFINITION_VERSION, 2);
+  assert.equal(SETTINGS_DEFINITION_VERSION, 3);
   const wire = preferences.schema.parse({ definitionVersion: 1, rules: [{ ...plainRule, definitionVersion: 1 }],
     targets: [{ id: "old-target", kind: "webhook", method: "PUT", url: "https://example.com", body: { content: "{{text}}" } }] });
   const current = viewRecovery(wire);
@@ -100,7 +110,145 @@ test("new Webhook capabilities version the document so an old reader freezes and
   }
 });
 
-test("removing v2-only content safely restores a v1-compatible document and unknown v3 remains untouched", () => {
+test("only an explicit private Webhook opt-in raises the settings document to v3", () => {
+  for (const url of ["https://example.com/hook", "http://localhost/hook"]) {
+    for (const allowPrivateNetwork of [undefined, false, true]) {
+      const target = {
+        id: "webhook", kind: "webhook", url,
+        ...(allowPrivateNetwork !== undefined && { allowPrivateNetwork }),
+      };
+      const wire = preferences.schema.parse({ rules: [plainRule], targets: [target] });
+      assert.equal(wire.definitionVersion, allowPrivateNetwork === true ? 3 : 1);
+      const current = viewRecovery(wire);
+      assert.equal(current.frozen, undefined);
+      assert.deepEqual(current.values.targets, [target]);
+      assert.equal(preferences.schema.parse(current.serialize(current.values)).definitionVersion, wire.definitionVersion);
+      if (allowPrivateNetwork !== true) continue;
+      for (const reader of [oldCatalog, v2Reader]) {
+        const oldWire = reader.schema.parse(wire);
+        assert.deepEqual(oldWire, wire);
+        const old = reader.view(oldWire, { enabled: false, rules: [] });
+        assert.equal(old.frozen, 3);
+        assert.equal(old.values.enabled, false);
+        assert.deepEqual(old.values.rules, []);
+        assert.deepEqual(old.values.targets, []);
+        assert.deepEqual(old.serialize(old.values), wire);
+      }
+    }
+  }
+});
+
+test("v8 and v9 private Webhook settings preserve consent while unrelated recovery rules still execute", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-private-webhook-upgrade-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  for (const fromVersion of [8, 9]) {
+    for (const allowPrivateNetwork of [undefined, false, true]) {
+      const target = {
+        id: "local", kind: "webhook", url: "http://localhost/hook",
+        ...(allowPrivateNetwork !== undefined && { allowPrivateNetwork }),
+      };
+      const legacy = {
+        definitionVersion: 1,
+        rules: [
+          { ...plainRule, id: "private-notification", actions: [{ type: "notify", target: target.id, text: "private" }] },
+          plainRule,
+        ],
+        hookRules: [],
+        targets: [target],
+      };
+      const migrated = migratePreferences(legacy, fromVersion);
+      assert.deepEqual(migrated, legacy);
+      let wire = preferences.schema.parse(migrated);
+      const view = viewRecovery(wire);
+      assert.deepEqual(view.values.targets, [target]);
+      assert.deepEqual(view.values.rules.map(rule => rule.id), ["private-notification", "plain"]);
+      const edited = structuredClone(view.values);
+      const unrelated = edited.rules.find(rule => rule.id === plainRule.id);
+      assert.ok(unrelated);
+      unrelated.actions = [{ type: "note", text: "saved after upgrade" }];
+      const checked = validateRuleSettings(edited, [], view.values);
+      assert.ok(checked.values, checked.error);
+      wire = preferences.schema.parse(view.serialize(checked.values));
+      assert.equal(wire.definitionVersion, allowPrivateNetwork === true ? 3 : 1);
+      assert.deepEqual(viewRecovery(wire).values.targets, [target]);
+
+      const coordinator = createSettingsCoordinator({
+        read: async () => ({ status: "ready", revision: "saved", values: wire }),
+        subscribe: () => () => {},
+      }, {
+        read: async () => ({ status: "ready", revision: "empty", values: actionTemplates.schema.parse({}) }),
+        subscribe: () => () => {},
+      });
+      const runtime = await coordinator.readSettings();
+      const runtimeRuleIds = allowPrivateNetwork === true ? ["private-notification", "plain"] : ["plain"];
+      assert.deepEqual(runtime.rules.map(rule => rule.id), runtimeRuleIds);
+      assert.deepEqual(runtime.targets, [target]);
+      if (allowPrivateNetwork === true) continue;
+
+      const scenario = `${fromVersion}-${String(allowPrivateNetwork)}`;
+      const runner = new HookRunner(new Store(join(directory, scenario)), coordinator.readSettings, () => false);
+      t.after(() => runner.stop());
+      const failure = { code: "limit", message: "limit" };
+      const selectRule = (settings: typeof runtime) => matchRecoveryRule(settings.rules, "codex", failure);
+      const selected = selectRule(runtime);
+      assert.ok(selected);
+      assert.equal(selected.id, "plain");
+      const notes: string[] = [];
+      await runner.failed("legacy-agent", scenario, "failed-turn", selected, runtime, { provider: "codex" },
+        selectRule, async (_id, text) => { notes.push(text); }, new AbortController().signal);
+      assert.deepEqual(notes, ["saved after upgrade"]);
+      const history = await runner.history("legacy-agent");
+      assert.equal(history.length, 1);
+      assert.equal(history[0].ruleId, "plain");
+      assert.equal(history[0].state, "confirmed");
+    }
+  }
+});
+
+test("the v2 reader exposes enabled private Webhook rules skipped by the current runtime in v1 and v2 documents", () => {
+  const local = { id: "local", kind: "webhook", url: "http://localhost/hook" };
+  const notify = { type: "notify", target: local.id, text: "private" };
+  const rule = { ...plainRule, id: "private-notification", actions: [notify] };
+  const failure = { code: "limit", message: "limit" };
+  for (const { version, target } of [
+    { version: 1, target: local },
+    { version: 2, target: { ...local, method: "GET", allowPrivateNetwork: false } },
+  ]) {
+    const wire = preferences.schema.parse({ rules: [rule], targets: [target] });
+    assert.equal(wire.definitionVersion, version);
+    const current = viewRecovery(wire);
+    const runtime = resolveShortcutSettings(current.values, []).values;
+    assert.equal(matchRecoveryRule(runtime.rules, "codex", failure), undefined);
+
+    const old = v2Reader.view(v2Reader.schema.parse(wire), { enabled: false, rules: [] });
+    assert.equal(old.values.enabled, true);
+    const matched = matchRecoveryRule(old.values.rules, "codex", failure);
+    assert.ok(matched?.enabled);
+    assert.equal(matched.id, rule.id);
+    assert.deepEqual(matched.actions, [notify]);
+    const destination = old.values.targets.find(candidate => candidate.id === notify.target);
+    assert.equal(destination?.kind, "webhook");
+    assert.equal(destination.url, local.url);
+  }
+});
+
+test("removing private Webhook consent lowers v3 settings to the remaining minimum version", () => {
+  const wire = preferences.schema.parse({ rules: [plainRule], targets: [{
+    id: "private", kind: "webhook", url: "http://localhost/hook", allowPrivateNetwork: true, method: "GET",
+  }] });
+  assert.equal(wire.definitionVersion, 3);
+  const current = viewRecovery(wire);
+  current.values.targets[0].allowPrivateNetwork = false;
+  const withoutConsent = preferences.schema.parse(current.serialize(current.values));
+  assert.equal(withoutConsent.definitionVersion, 2);
+  const withoutMethod = viewRecovery(withoutConsent);
+  delete withoutMethod.values.targets[0].method;
+  const v1 = preferences.schema.parse(withoutMethod.serialize(withoutMethod.values));
+  assert.equal(v1.definitionVersion, 1);
+  assert.equal(oldCatalog.schema.safeParse(v1).success, true);
+});
+
+test("removing v2-only content safely restores a v1-compatible document and unknown v4 remains untouched", () => {
   const wire = preferences.schema.parse({ rules: [{ ...plainRule, conditions: [[{ field: "provider", op: "in", value: ["codex"] }]] }],
     targets: [{ id: "new", kind: "webhook", url: "https://example.com", method: "GET" }] });
   const current = viewRecovery(wire);
@@ -110,9 +258,9 @@ test("removing v2-only content safely restores a v1-compatible document and unkn
   assert.equal(saved.definitionVersion, 1);
   assert.equal((saved.rules as Array<Record<string, unknown>>)[0].definitionVersion, 1);
   assert.equal(oldCatalog.schema.safeParse(saved).success, true);
-  const future = { definitionVersion: 3, rules: "future syntax", untouched: true };
+  const future = { definitionVersion: 4, rules: "future syntax", untouched: true };
   assert.deepEqual(preferences.schema.parse(future), future);
-  assert.equal(viewRecovery(future).frozen, 3);
+  assert.equal(viewRecovery(future).frozen, 4);
 });
 
 test("rollback materializes v1 ledgers and automatic markers, preserves backups and survives re-upgrade", async t => {

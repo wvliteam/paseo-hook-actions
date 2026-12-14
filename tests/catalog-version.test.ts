@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { catalogState } from "../client/catalog-state";
 import { preferences, settingsSchema, viewRecovery } from "../shared/contracts";
 import { actionTemplates, viewTemplates } from "../shared/action-templates";
 import { CUSTOM_STATUS_KEY } from "../shared/plugin-id";
@@ -62,9 +63,9 @@ test("legacy rules and templates acquire a catalog version independently of sett
   assert.equal(viewTemplates(library).values.templates[0].definitionVersion, 1);
 });
 
-test("future rules, lists, dependent rules and templates survive editing other entries verbatim", () => {
-  const future = { id: "future", definitionVersion: 8, event: "nextHook", actions: [{ type: "nextAction", args: { retained: true } }] };
-  const futureList = { id: "futureList", definitionVersion: 9, steps: { future: 42 } };
+test("future v3 rules, lists, dependent rules and templates survive editing other entries verbatim", () => {
+  const future = { id: "future", definitionVersion: 3, event: "nextHook", actions: [{ type: "nextAction", args: { retained: true } }] };
+  const futureList = { id: "futureList", definitionVersion: 3, steps: { future: 42 } };
   const dependent = { ...note, id: "bound", actions: [], actionListId: "futureList" };
   const saved = preferences.schema.parse({ rules: [], hookRules: [future, note, dependent], actionLists: [futureList] });
   const view = viewRecovery(saved);
@@ -89,6 +90,25 @@ test("an unknown document contract is preserved whole and has no executable defa
   assert.equal(view.values.enabled, false);
   assert.deepEqual(view.values.rules, []);
   assert.deepEqual(view.serialize(settingsSchema.parse({})), raw);
+});
+
+test("read-only notices show the supported document version for each catalog", () => {
+  const state = {
+    status: "ready" as const,
+    values: { definitionVersion: 4 },
+    revision: "future",
+    saving: false,
+    saveError: null,
+    save: async () => true,
+    reset: async () => true,
+    reload: async () => {},
+  };
+  const recovery = catalogState(state, viewRecovery);
+  assert.equal(recovery.status, "invalid");
+  assert.match(recovery.error, /支持的 v3/);
+  const templates = catalogState(state, viewTemplates);
+  assert.equal(templates.status, "invalid");
+  assert.match(templates.error, /支持的 v2/);
 });
 
 test("execution history stores the selected contract and separates SDK acknowledgement from an uncertain delivery", async t => {

@@ -64,6 +64,42 @@ test("stale targets in a stored reference never invalidate unrelated settings or
   assert.equal(resolveShortcutSettings(config, [old]).issues[0].ruleId, "notify");
 });
 
+test("unsafe Webhook targets pause named and shared notifications only in the runtime projection", () => {
+  const legacyTarget = { id: "legacy", kind: "webhook", url: "http://notifications.internal/hook" };
+  const notify: ActionTemplate = {
+    id: "notify-legacy",
+    name: "Notify",
+    action: { type: "notify", text: "Notify operations", target: legacyTarget.id },
+  };
+  const mixed = [bindShortcut(preset), notify.action];
+  const shared = { id: "notifications", name: "Notifications", revision: 1, actions: mixed };
+  const raw = preferences.schema.parse({
+    rules: [],
+    targets: [legacyTarget],
+    actionLists: [shared],
+    hookRules: [
+      started("named-notify", [bindShortcut(notify)]),
+      { ...started("shared-notify", []), actionListId: shared.id },
+      started("mixed-notify", mixed),
+      started("unrelated-note", [bindShortcut(preset)]),
+    ],
+  });
+  const config = viewRecovery(raw).values;
+  const live = resolveShortcutSettings(config, [notify, preset]);
+
+  assert.deepEqual(live.values.hookRules.map(rule => rule.id), ["unrelated-note"]);
+  assert.deepEqual(live.issues.map(issue => issue.ruleId), ["named-notify", "shared-notify", "mixed-notify"]);
+  assert.equal(live.issues.find(issue => issue.ruleId === "named-notify")?.shortcutId, notify.id);
+  const sharedIssue = live.issues.find(issue => issue.ruleId === "shared-notify");
+  assert.equal(sharedIssue?.targetId, legacyTarget.id);
+  assert.equal(sharedIssue?.actionListId, shared.id);
+  assert.ok(config.hookRules.every(rule => rule.enabled));
+  assert.deepEqual(config.targets, [legacyTarget]);
+  config.targets = [{ ...legacyTarget, kind: "webhook", allowPrivateNetwork: true }];
+  const repaired = resolveShortcutSettings(config, [notify, preset]);
+  assert.deepEqual(repaired.values.hookRules, config.hookRules);
+});
+
 test("changed definitions recheck ordered action chain, workspace and dynamic field bindings", () => {
   const rule: HookRule = { ...started("after", [bindShortcut(preset), { type: "note", text: "tail" }]), event: "completed", workspaceIds: ["W"] };
   const config = settingsSchema.parse({ rules: [], hookRules: [rule] });

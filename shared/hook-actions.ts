@@ -207,14 +207,18 @@ export function hookMatches(rule: HookRule, event: HookRule["event"], provider: 
   return !hookSkipReason(rule, event, provider, workspace, facts, lists);
 }
 
-export function missingActionTargetId(action: HookAction, targets: readonly Target[]): string | undefined {
-  if (action.type !== "notify" && action.type !== "mcp") return;
+export function findActionTarget(action: HookAction, targets: readonly Target[]) {
+  if (!("target" in action)) return;
   const kind = action.type === "notify" ? "webhook" : "mcp";
-  if (!targets.some(target => target.id === action.target && target.kind === kind)) return action.target;
+  return targets.find(target => target.id === action.target && target.kind === kind);
+}
+
+export function missingActionTargetId(action: HookAction, targets: readonly Target[]): string | undefined {
+  if ("target" in action && !findActionTarget(action, targets)) return action.target;
 }
 
 export function actionChainIssue(event: HookEvent | "failed", actions: HookAction[], workspaces: string[] | undefined,
-  targets: Target[], resolved = false): string | undefined {
+  targets: Target[], { resolved = false }: { resolved?: boolean } = {}): string | undefined {
   const issue = chainIssue(event, actions);
   if (issue) return issue;
   const startupKeys = new Set<string>();

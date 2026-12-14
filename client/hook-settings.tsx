@@ -156,7 +156,15 @@ export function TargetEditor({ targets, theme, change, expanded = false }: { exp
         return <RuleCard key={i} theme={theme}>
           <View style={{ gap: 4 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("目标种类")}</Text>
-            <SegmentedControl label={tx("目标种类")} value={target.kind} options={[{ value: "webhook", label: "Webhook" }, { value: "mcp", label: "MCP" }]} theme={theme} onValueChange={kind => patch({ kind, transport:undefined, command:undefined, args:undefined, env:undefined, method:undefined, body:undefined, bodyFormat:undefined, timeoutMs:undefined, alwaysLoad:undefined })} />
+            <SegmentedControl label={tx("目标种类")} value={target.kind} options={[{ value: "webhook", label: "Webhook" }, { value: "mcp", label: "MCP" }]} theme={theme}
+              onValueChange={kind => {
+                if (kind === target.kind) return;
+                patch({
+                  kind, transport: undefined, command: undefined, args: undefined, env: undefined,
+                  method: undefined, body: undefined, bodyFormat: undefined, timeoutMs: undefined,
+                  allowPrivateNetwork: undefined, alwaysLoad: undefined,
+                });
+              }} />
           </View>
           <Field label={tx("目标标识")} value={target.id} theme={theme} onChange={id => patch({ id })} />
           <TargetConnectionEditor target={target} theme={theme} change={patch} />

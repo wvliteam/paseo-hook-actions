@@ -86,6 +86,10 @@ export function TargetConnectionEditor({ target, theme, change }: { target: Targ
       <JsonSetting label={tx("请求头（JSON）")} value={target.headers} theme={theme} change={headers => change({ headers: headers as Target["headers"] })} />
     </>}
     {target.kind === "webhook" ? <>
+      <Picker label={tx("私有网络访问")} value={String(target.allowPrivateNetwork === true)}
+        choices={["false", "true"]} labels={{ false: tx("关闭"), true: tx("开启") }} theme={theme}
+        change={value => change({ allowPrivateNetwork: value === "true" ? true : undefined })} />
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("默认拒绝本机和内网 IP 或常见本地域名；普通域名不做 DNS 解析。")}</Text>
       <Picker label={tx("请求方法")} value={target.method ?? "POST"} choices={webhookMethods} choice={value => connectionChoice("method", value, locale)} theme={theme}
         change={method => change({ method: method as Target["method"], ...(!webhookAllowsBody(method) && { body: undefined }) })} />
       <Field label={tx("请求超时（毫秒）")} value={target.timeoutMs === undefined ? "" : String(target.timeoutMs)} theme={theme} onChange={v => change({ timeoutMs: v.trim() ? Number(v) : undefined })} />

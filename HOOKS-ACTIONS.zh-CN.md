@@ -1,6 +1,6 @@
 # Hooks、Actions 与可配置参数参考
 
-核对日期：2026-12-04。本文依据当前工作区的设置界面、配置校验和执行代码，只整理能在配置界面直接选择、填写或引用，并可进入执行流程的能力。共 **17 个 Hook 时机、11 种 Action 类型**；failed 单独保存为失败规则，其余 16 个时机保存为事件规则。
+本文介绍设置界面中可直接选择、填写或引用的 **17 个 Hook 时机、11 种 Action 类型**及其参数。`failed` 单独保存为失败规则，其余 16 个时机保存为事件规则。
 
 ## 1. 配置入口与组织方式
 
@@ -272,12 +272,15 @@ command、tool.name、target、环境变量名、权限 decision/option、comple
 | --- | --- | --- |
 | kind | webhook | 选择 Webhook |
 | id | string | 目标标识，1–64 字符 |
-| url | string，必填 | HTTP(S) URL |
+| url | string，必填 | HTTP(S) URL，不得包含用户名或密码 |
+| allowPrivateNetwork | boolean，可选，默认关闭 | 仅适用于 Webhook。设为 `true` 允许该目标访问下列受限地址 |
 | headers | JSON 对象，可选 | 值为固定字符串或 {"env":"VARIABLE_NAME"} |
 | method | POST/PUT/PATCH/GET/HEAD/DELETE/OPTIONS，默认 POST | GET/HEAD 不发送正文，拒绝显式 body |
 | timeoutMs | integer，默认 10000 | 100–120000 毫秒 |
 | bodyFormat | json/text/form，可选，默认 json | JSON、纯文本或 URL 编码表单 |
 | body | JSON 或文本，可选 | JSON/form 留空使用默认信封；text 留空使用通知正文；GET/HEAD 禁用 |
+
+Webhook 默认拒绝环回、私有、链路本地和基准测试网段（`198.18.0.0/15`）等受限 IP 字面量，以及 `localhost`、`*.localhost`、`*.local`、`*.internal`。校验只检查 URL，不查询 DNS，其他域名仍可能解析到内网地址。开启「私有网络访问」也不能在 URL 中使用用户名或密码。已有配置的处理方式见 [旧 Webhook 目标升级](RULES.md#旧-webhook-目标升级)。
 
 默认信封含 text、event、agentId、deliveryId。留空请求体与填写 JSON `null` 不同：前者使用默认信封，后者发送 JSON `null`。自定义 body 字符串值只支持 {{text}}、{{event}}、{{agentId}}、{{deliveryId}}，递归处理对象/数组的值，只替换一次；这不是完整 Hook 字段模板。
 
@@ -299,11 +302,15 @@ JSON 默认 Content-Type 为 application/json，文本为 text/plain; charset=ut
 | alwaysLoad | 全部 | 使用宿主默认（省略字段）/ 开启（true）/ 关闭（false），用于本次连接配置 |
 | url | http/sse | 必填 HTTP(S) URL |
 | headers | http/sse | JSON 对象，值为固定文本或环境引用 |
-| command | stdio | 必填，去首尾空白后 1–4096 字符 |
+| command | stdio | 可执行文件路径或名称，必填，去首尾空白后 1–4096 字符 |
 | args | stdio | JSON 字符串数组，最多 128 项，每项最多 8192 字符 |
 | env | stdio | JSON 对象；变量名满足 [A-Za-z_][A-Za-z0-9_]*，值为固定文本或环境引用 |
 
-stdio 不接受 url/headers；http/sse 不接受 command/args/env。MCP 不接受 Webhook 的 method/body/timeoutMs。
+stdio 不接受 `url`、`headers`。HTTP 和 SSE 不接受 `command`、`args`、`env`。MCP 不接受 `allowPrivateNetwork`、`method`、`bodyFormat`、`body` 或 `timeoutMs`。
+
+插件将 stdio 的 `command` 和 `args` 分别传给 Paseo。合法路径可以包含 `&` 和 `..` 父目录段，参数可以包含换行。在上述格式和长度限制内，命令和参数只禁止 NUL 字符。
+
+如果旧配置的命令或参数含有 NUL，插件会保留目标和规则的启用状态，只跳过引用该目标的启动规则。未修改的旧目标不影响保存其他设置。新增或修改目标时必须移除 NUL，保存后原本启用的规则会自动恢复匹配。
 
 headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。环境引用从 daemon 机器读取（可访问运行 daemon 的用户环境中的任意变量），变量缺失会阻止执行；不是 Hook 字段替换，解析出的凭据不写回设置和执行历史。**安全提示**：stdio 传输配置的 `command` / `args` 会在 daemon 主机上以 daemon 运行用户身份由会话进程启动，请仅登记可信的本地可执行程序与最小必需的环境变量。
 
@@ -366,7 +373,7 @@ headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。�
 | 高级参数校验与草稿合并 | shared/contracts.ts、client/settings-draft.ts、client/execution-guards.tsx |
 | 共享动作链管理与绑定 | client/action-lists-editor.tsx、client/action-list-state.ts、client/action-list-binding.tsx |
 | 自定义字段入口 | client/event-field-picker.tsx |
-| 连接校验、迁移与测试结果隔离 | shared/targets.ts、shared/contracts.ts、client/target-connection-editor.tsx、client/webhook-test-guard.ts |
+| 连接校验、迁移与测试结果隔离 | shared/targets.ts、shared/contracts.ts、client/shortcut-settings.ts、client/target-connection-editor.tsx、client/webhook-test-guard.ts、server/targets.ts |
 | 启动、普通 Hook、通知预算 | server/hook-runner.ts |
 | 历史分页、缓存、维护与防重账本 | server/history-reader.ts、server/history-maintenance.ts、server/history-ledger.ts |
 | 历史分类与筛选 | shared/execution-classification.ts、shared/history-filter.ts、client/history-controls.tsx、client/status.tsx |

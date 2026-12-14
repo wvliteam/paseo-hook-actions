@@ -7,7 +7,7 @@ import { settingsSchema } from "../shared/contracts";
 import { builtinToolNames, isValidCustomToolMetadataKey } from "../shared/builtin-tools";
 import { actionChainIssue } from "../shared/hook-actions";
 import { CUSTOM_METADATA_PREFIX } from "../shared/plugin-id";
-import { sanitizeStatusReason } from "../server/builtin-tools";
+import { createBuiltinTools, sanitizeStatusReason } from "../server/builtin-tools";
 import { HookRunner } from "../server/hook-runner";
 import type { JsonValue } from "../server/sdk-types";
 import { Store } from "../server/store";
@@ -194,4 +194,64 @@ test("sanitizeStatusReason scrubs common credential patterns and caps length", (
   const capped = sanitizeStatusReason(longText);
   assert.equal(capped.length, 240);
   assert.ok(capped.endsWith("…"));
+});
+
+test("hook_notify rejects blocked or misconfigured targets before consuming notification quota", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-builtin-notify-preflight-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const config = settingsSchema.parse({
+    enabled: true,
+    targets: [
+      { id: "legacy-local", kind: "webhook", url: "http://127.0.0.1:8080/hook" },
+      { id: "legacy-cred", kind: "webhook", url: "https://secret-user:secret-pass@service.internal/hook", allowPrivateNetwork: true },
+    ],
+  });
+
+  let reserveCalls = 0;
+  let fetchCalls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    fetchCalls++;
+    return new Response("ok", { status: 200 });
+  });
+
+  const getTool = createBuiltinTools({
+    store: new Store(dir),
+    settings: async () => config,
+    history: async () => [],
+    reserveNotification: async () => {
+      reserveCalls++;
+      return true;
+    },
+  });
+  const notify = getTool("hook_notify");
+  const context = {
+    agent: {
+      id: "agent-1",
+      parentAgentId: null,
+      workspaceId: "wks-1",
+      provider: "codex",
+      cwd: "/tmp",
+      title: "test",
+      background: false,
+      metadata: {},
+    },
+    paseo: {} as never,
+    notifications: {} as never,
+    signal: new AbortController().signal,
+  };
+
+  const localBlocked = await notify.execute({ target: "legacy-local", text: "ping" }, context);
+  assert.equal(localBlocked.isError, true);
+  assert.match(String(localBlocked.text), /私有网络/);
+  assert.ok(!JSON.stringify(localBlocked).includes("127.0.0.1"));
+
+  const credBlocked = await notify.execute({ target: "legacy-cred", text: "ping" }, context);
+  assert.equal(credBlocked.isError, true);
+  assert.equal(credBlocked.text, "Webhook 地址不能包含用户名或密码");
+  assert.ok(!JSON.stringify(credBlocked).includes("secret-user"));
+  assert.ok(!JSON.stringify(credBlocked).includes("secret-pass"));
+
+  assert.equal(reserveCalls, 0);
+  assert.equal(fetchCalls, 0);
 });

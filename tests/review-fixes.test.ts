@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { migratePreferences, preferences, settingsSchema, viewRecovery } from "../shared/contracts";
 import { matchConditions } from "../shared/conditions";
 import { fieldForKey, fieldKeys, projectFields, requestFieldKeys, testPredicate } from "../shared/event-catalog";
@@ -531,24 +531,98 @@ test("N3 & E2: customFieldKeysFromConfig extracts custom keys cleanly and 20 act
   assert.equal(withFuture.success, true);
 });
 
+const SECOND_MS = 1_000;
+const MINUTE_MS = 60 * SECOND_MS;
+
+async function createLockFixture(t: TestContext) {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-lock-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const agentId = "lock-owner";
+  const lockPath = join(directory, `${hash(agentId)}.json.lock`);
+  return { store: new Store(directory), agentId, lockPath };
+}
+
+test("new locks retain legacy start evidence and prefer Linux kernel identity over wall time", async t => {
+  const { store, agentId, lockPath } = await createLockFixture(t);
+  const release = await store.acquire(agentId);
+  const lock = JSON.parse(await readFile(lockPath, "utf8"));
+  await release();
+  assert.ok(Number.isFinite(lock.processStartedAt));
+  await writeFile(lockPath, JSON.stringify(lock));
+  await assert.rejects(store.acquire(agentId), /持有会话锁/);
+  if (process.platform !== "linux") return;
+  assert.match(lock.processStartId, /^\d+$/);
+  const beforeBoot = Date.now() - uptime() * SECOND_MS - MINUTE_MS;
+  await writeFile(lockPath, JSON.stringify({ ...lock, startedAt: beforeBoot, processStartedAt: beforeBoot }));
+  await assert.rejects(store.acquire(agentId), /持有会话锁/);
+  const differentStartTick = String(BigInt(lock.processStartId) + 1n);
+  await writeFile(lockPath, JSON.stringify({ ...lock, processStartId: differentStartTick }));
+  const reacquired = await store.acquire(agentId);
+  await reacquired();
+});
+
+test("a live PID lock with an unreadable kernel identity survives conflicting wall times", async t => {
+  const { store, agentId, lockPath } = await createLockFixture(t);
+  // Simulate a successful liveness probe for a PID with no /proc entry.
+  const { pid } = spawnSync(process.execPath, ["--version"]);
+  t.mock.method(process, "kill", () => true);
+  const beforeBoot = Date.now() - uptime() * SECOND_MS - MINUTE_MS;
+  const lock = JSON.stringify({ pid, processStartId: "0", startedAt: beforeBoot });
+  await writeFile(lockPath, lock);
+  await assert.rejects(store.acquire(agentId), /持有会话锁/);
+  assert.equal(await readFile(lockPath, "utf8"), lock);
+});
+
+test("a legacy self-PID lock survives a clock rollback", async t => {
+  const { store, agentId, lockPath } = await createLockFixture(t);
+  const beforeRollback = Date.now() + MINUTE_MS;
+  const lock = { pid: process.pid, startedAt: beforeRollback, processStartedAt: beforeRollback };
+  await writeFile(lockPath, JSON.stringify(lock));
+  await assert.rejects(store.acquire(agentId), /持有会话锁/);
+});
+
+test("a live legacy lock survives an apparent boot time after acquisition", async t => {
+  const { store, agentId, lockPath } = await createLockFixture(t);
+  const startedAt = Date.now();
+  const processStartedAt = startedAt - process.uptime() * SECOND_MS;
+  await writeFile(lockPath, JSON.stringify({ pid: process.pid, startedAt, processStartedAt }));
+  const advancedClock = startedAt + uptime() * SECOND_MS + MINUTE_MS;
+  t.mock.method(Date, "now", () => advancedClock);
+  await assert.rejects(store.acquire(agentId), /持有会话锁/);
+});
+
 test("a live lock survives an unfamiliar process name, but not PID reuse", { skip: process.platform === "win32" }, async t => {
-  const dir = await mkdtemp(join(tmpdir(), "paseo-live-lock-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const store = new Store(dir);
-  const path = join(dir, `${hash("live-owner")}.json.lock`);
+  const { store, agentId, lockPath } = await createLockFixture(t);
   // Use a non-runtime comm to simulate a renamed Node main thread.
   const startedAt = Date.now();
   const owner = spawn("sleep", ["60"]);
   const closed = once(owner, "close");
-  t.after(async () => { owner.kill(); await closed; });
+  t.after(async () => {
+    owner.kill();
+    await closed;
+  });
   await once(owner, "spawn");
-  await writeFile(path, JSON.stringify({ pid: owner.pid, startedAt, processStartedAt: startedAt }));
-  await assert.rejects(store.acquire("live-owner"), /另一个恢复任务持有会话锁/);
+  const pid = owner.pid;
+  await writeFile(lockPath, JSON.stringify({ pid, startedAt, processStartedAt: startedAt }));
+  await assert.rejects(store.acquire(agentId), /另一个恢复任务持有会话锁/);
 
-  const previousStart = startedAt - 60000;
-  await writeFile(path, JSON.stringify({ pid: owner.pid, startedAt: previousStart, processStartedAt: previousStart }));
-  const release = await store.acquire("live-owner");
+  const previousStart = startedAt - MINUTE_MS;
+  await writeFile(lockPath, JSON.stringify({ pid, startedAt: previousStart, processStartedAt: previousStart }));
+  const release = await store.acquire(agentId);
   await release();
+
+  await writeFile(lockPath, String(pid));
+  await assert.rejects(store.acquire(agentId), /持有会话锁/);
+  const previousLockTime = new Date(previousStart);
+  await utimes(lockPath, previousLockTime, previousLockTime);
+  const releaseLegacy = await store.acquire(agentId);
+  await releaseLegacy();
+
+  // A long-running owner can take a new lock after its wall clock changed.
+  const activeLock = JSON.stringify({ pid, startedAt, processStartedAt: previousStart });
+  await writeFile(lockPath, activeLock);
+  await assert.rejects(store.acquire(agentId), /持有会话锁/);
+  assert.equal(await readFile(lockPath, "utf8"), activeLock);
 });
 
 test("R5 self-PID stale lock: same PID with earlier processStartedAt or old legacy mtime is cleaned", async t => {

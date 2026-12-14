@@ -29,7 +29,7 @@ function IssueText({ issue }: { issue: Extract<RulePreviewRow, { status: "invali
   const { tx, builtin } = useI18n();
   if (issue.kind === "action-config") return builtin(issue.reason);
   if (issue.kind === "shared-list") return tx("找不到共享动作链 {{p0}}", { p0: issue.id });
-  if (issue.kind === "target") return tx("动作目标 {{id}} 不存在或类型不匹配", { id: issue.id });
+  if (issue.kind === "target") return issue.reason ? builtin(issue.reason) : tx("动作目标 {{id}} 不存在或类型不匹配", { id: issue.id });
   const values = { id: issue.shortcutId, reason: builtin(issue.reason) };
   return issue.actionListId
     ? tx("共享动作链 {{list}} 中的命名动作 {{id}} 不可用（{{reason}}）", { ...values, list: issue.actionListId })

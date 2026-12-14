@@ -20,7 +20,13 @@ async function receiver(t: TestContext) {
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
-  return { url: "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/hook", requests };
+  const { port } = server.address() as AddressInfo;
+  const localWebhook = {
+    kind: "webhook" as const,
+    url: `http://127.0.0.1:${port}/hook`,
+    allowPrivateNetwork: true,
+  };
+  return { localWebhook, requests };
 }
 
 async function bothPaths(target: Target) {
@@ -36,7 +42,12 @@ test("all supported webhook methods reach real HTTP with GET and HEAD bodyless",
   const fixture = await receiver(t);
   for (const method of webhookMethods) {
     const start = fixture.requests.length;
-    await bothPaths(targetSchema.parse({ id: "hook", kind: "webhook", url: fixture.url, method }));
+    const target = targetSchema.parse({
+      ...fixture.localWebhook,
+      id: "hook",
+      method,
+    });
+    await bothPaths(target);
     const sent = fixture.requests.slice(start);
     assert.equal(sent.length, 2);
     for (const request of sent) {
@@ -58,7 +69,7 @@ test("all supported webhook methods reach real HTTP with GET and HEAD bodyless",
 
 test("old webhook targets still default to POST and the unchanged JSON envelope", async t => {
   const fixture = await receiver(t);
-  const target = targetSchema.parse({ id: "old", kind: "webhook", url: fixture.url });
+  const target = targetSchema.parse({ ...fixture.localWebhook, id: "old" });
   assert.equal(target.bodyFormat, undefined);
   await bothPaths(target);
   assert.equal(fixture.requests[0].method, "POST");
@@ -70,8 +81,14 @@ test("old webhook targets still default to POST and the unchanged JSON envelope"
 
 test("plain text sends UTF-8 bytes once and never JSON-quotes substitutions", async t => {
   const fixture = await receiver(t);
-  await bothPaths(targetSchema.parse({ id: "text", kind: "webhook", url: fixture.url, method: "DELETE", bodyFormat: "text",
-    body: "{{text}}\n{{event}}|{{agentId}}|{{deliveryId}}" }));
+  const target = targetSchema.parse({
+    ...fixture.localWebhook,
+    id: "text",
+    method: "DELETE",
+    bodyFormat: "text",
+    body: "{{text}}\n{{event}}|{{agentId}}|{{deliveryId}}",
+  });
+  await bothPaths(target);
   const first = fixture.requests[0];
   assert.deepEqual(first.body, Buffer.from("你好 & + {{event}}\ncompleted|agent-real|delivery-real", "utf8"));
   assert.equal(first.headers["content-type"], "text/plain; charset=utf-8");
@@ -83,8 +100,21 @@ test("plain text sends UTF-8 bytes once and never JSON-quotes substitutions", as
 
 test("URL encoded forms encode Unicode and reserved bytes and repeat array keys", async t => {
   const fixture = await receiver(t);
-  await bothPaths(targetSchema.parse({ id: "form", kind: "webhook", url: fixture.url, method: "OPTIONS", bodyFormat: "form",
-    body: { content: "{{text}}", tags: ["a b", "c+d&=", "中文"], count: 2, enabled: false, delivery: "{{deliveryId}}", empty: [] } }));
+  const target = targetSchema.parse({
+    ...fixture.localWebhook,
+    id: "form",
+    method: "OPTIONS",
+    bodyFormat: "form",
+    body: {
+      content: "{{text}}",
+      tags: ["a b", "c+d&=", "中文"],
+      count: 2,
+      enabled: false,
+      delivery: "{{deliveryId}}",
+      empty: [],
+    },
+  });
+  await bothPaths(target);
   const first = fixture.requests[0];
   assert.deepEqual(first.body, Buffer.from("content=%E4%BD%A0%E5%A5%BD+%26+%2B+%7B%7Bevent%7D%7D&tags=a+b&tags=c%2Bd%26%3D&tags=%E4%B8%AD%E6%96%87&count=2&enabled=false&delivery=delivery-real"));
   for (const request of fixture.requests) {
@@ -100,9 +130,20 @@ test("URL encoded forms encode Unicode and reserved bytes and repeat array keys"
 
 test("blank text and form bodies use their documented notification defaults", async t => {
   const fixture = await receiver(t);
-  await bothPaths(targetSchema.parse({ id: "text", kind: "webhook", url: fixture.url, bodyFormat: "text" }));
+  const textTarget = targetSchema.parse({
+    ...fixture.localWebhook,
+    id: "text",
+    bodyFormat: "text",
+  });
+  await bothPaths(textTarget);
   assert.equal(fixture.requests[0].body.toString("utf8"), "你好 & + {{event}}");
-  await bothPaths(targetSchema.parse({ id: "form", kind: "webhook", url: fixture.url, bodyFormat: "form" }));
+
+  const formTarget = targetSchema.parse({
+    ...fixture.localWebhook,
+    id: "form",
+    bodyFormat: "form",
+  });
+  await bothPaths(formTarget);
   const form = new URLSearchParams(fixture.requests[2].body.toString("utf8"));
   assert.deepEqual(Object.fromEntries(form), { text: "你好 & + {{event}}", event: "completed", agentId: "agent-real", deliveryId: "delivery-real" });
 });
@@ -117,16 +158,29 @@ test("custom Content-Type and secret headers remain authoritative for both deliv
     if (previousType === undefined) delete process.env.HOOK_FORMAT_TEST_TYPE; else process.env.HOOK_FORMAT_TEST_TYPE = previousType;
     if (previousToken === undefined) delete process.env.HOOK_FORMAT_TEST_TOKEN; else process.env.HOOK_FORMAT_TEST_TOKEN = previousToken;
   });
-  const target = targetSchema.parse({ id: "headers", kind: "webhook", url: fixture.url, bodyFormat: "text", body: "{{text}}",
-    headers: { "Content-Type": { env: "HOOK_FORMAT_TEST_TYPE" }, Authorization: { env: "HOOK_FORMAT_TEST_TOKEN" } } });
+  const target = targetSchema.parse({
+    ...fixture.localWebhook,
+    id: "headers",
+    bodyFormat: "text",
+    body: "{{text}}",
+    headers: {
+      "Content-Type": { env: "HOOK_FORMAT_TEST_TYPE" },
+      Authorization: { env: "HOOK_FORMAT_TEST_TOKEN" },
+    },
+  });
   await bothPaths(target);
   for (const request of fixture.requests) {
     assert.equal(request.headers["content-type"], "text/markdown; charset=utf-8");
     assert.equal(request.headers.authorization, "runtime-secret-only");
   }
   assert.equal(JSON.stringify(target).includes("runtime-secret-only"), false);
-  const noBody = targetSchema.parse({ id: "get", kind: "webhook", url: fixture.url, method: "GET", headers: { "Content-Type": "application/custom" } });
-  await bothPaths(noBody);
+  const getTarget = targetSchema.parse({
+    ...fixture.localWebhook,
+    id: "get",
+    method: "GET",
+    headers: { "Content-Type": "application/custom" },
+  });
+  await bothPaths(getTarget);
   assert.equal(fixture.requests[2].headers["content-type"], "application/custom");
   assert.equal(fixture.requests[2].body.byteLength, 0);
 });
@@ -163,7 +217,7 @@ test("JSON primitive bodies remain explicit and GET/HEAD helpers omit the body m
 
 test("unsupported placeholders and invalid direct configurations fail before HTTP", async t => {
   const fixture = await receiver(t);
-  const base: Target = { id: "invalid", kind: "webhook", url: fixture.url };
+  const base: Target = { ...fixture.localWebhook, id: "invalid" };
   const targets: Target[] = [
     { ...base, method: "GET", body: "explicit" },
     { ...base, bodyFormat: "text", body: {} },

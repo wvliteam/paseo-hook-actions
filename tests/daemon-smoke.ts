@@ -224,7 +224,13 @@ try {
     const current = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
     const fallback = { ...settingsSchema.parse({}).rules[0], workspaceIds: [failed.workspaceId] };
     values.hookRules = [];
-    values.targets = [{ id: "test-webhook", kind: "webhook", url: "http://127.0.0.1:" + (webhook.address() as AddressInfo).port }];
+    const webhookPort = (webhook.address() as AddressInfo).port;
+    values.targets = [{
+      id: "test-webhook",
+      kind: "webhook",
+      url: `http://127.0.0.1:${webhookPort}`,
+      allowPrivateNetwork: true,
+    }];
     values.rules = [{ ...fallback, id: "feedback-only", actions: [
       { type: "note", text: "Failure observed" },
       { type: "notify", target: "test-webhook", text: "{{error.code}}", substitute: true },

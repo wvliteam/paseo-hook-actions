@@ -49,7 +49,7 @@ export function actionListBindingIssue(rule: ActionListRule, list: ActionList, t
   if (!resolved.values) return resolved.error ?? actionListCopy.missing;
   const actions = resolved.values.actions;
   const event = "event" in rule ? rule.event : "failed";
-  const issue = actionChainIssue(event, actions, rule.workspaceIds, targets, true);
+  const issue = actionChainIssue(event, actions, rule.workspaceIds, targets, { resolved: true });
   if (issue) return issue;
   if (!("event" in rule)) {
     if (!actions.every(action => actionSchema.safeParse(action).success)) return actionListCopy.unsupported;
@@ -92,7 +92,9 @@ export function saveActionListDraft(config: HookConfig, templates: ActionTemplat
   const next = checked.data;
   const resolved = resolvedList(next, templates, config.targets ?? []);
   if (!resolved.values) return { error: resolved.error ?? actionListCopy.missing };
-  const canUse = templateTimings.some(event => !actionChainIssue(event, resolved.values!.actions, ["editor-preview"], config.targets ?? [], true));
+  const { actions } = resolved.values;
+  const canUse = templateTimings.some(event =>
+    !actionChainIssue(event, actions, ["editor-preview"], config.targets ?? [], { resolved: true }));
   if (!canUse) return { error: actionListCopy.unsupported };
   for (const rule of actionListReferences(config, originalId ?? next.id)) {
     const issue = actionListBindingIssue(rule, next, templates, config.targets ?? []);
@@ -112,5 +114,6 @@ export function deleteActionListDraft(config: HookConfig, id: string, protection
 
 export function actionListEditingTiming(list: ActionList, templates: ActionTemplate[], targets: Target[]) {
   const actions: HookAction[] = resolvedList(list, templates, targets).values?.actions ?? list.actions;
-  return templateTimings.find(event => !actionChainIssue(event, actions, ["editor-preview"], targets, true)) ?? "failed";
+  return templateTimings.find(event =>
+    !actionChainIssue(event, actions, ["editor-preview"], targets, { resolved: true })) ?? "failed";
 }

@@ -20,7 +20,7 @@ type ConditionFailure = {
 type PreviewIssue =
   | { kind: "named-action"; shortcutId: string; actionListId?: string; reason: string }
   | { kind: "shared-list"; id: string }
-  | { kind: "target"; id: string }
+  | { kind: "target"; id: string; reason?: string }
   | { kind: "action-config"; reason: string };
 type RuleEvaluation = { reason?: string; conditionFailures?: ConditionFailure[]; legacyMismatch?: "code" | "message" };
 type PreviewRuleIdentity = Pick<PreviewRule, "id" | "displayName">;
@@ -92,7 +92,7 @@ function previewActions(rule: PreviewRule, config: HookConfig): { actions: HookA
     const id = missingActionTargetId(action, targets);
     if (id !== undefined) return { issue: { kind: "target", id } };
   }
-  const reason = actions.length ? actionChainIssue(event, actions, rule.workspaceIds, targets, true) : "至少需要一个动作";
+  const reason = actions.length ? actionChainIssue(event, actions, rule.workspaceIds, targets, { resolved: true }) : "至少需要一个动作";
   return reason ? { issue: { kind: "action-config", reason } } : { actions };
 }
 
@@ -121,7 +121,10 @@ export function explainRuleSample(config: HookConfig, templates: readonly Action
       reason: independent ? "后台会话跳过超时提醒" : "后台会话跳过自动规则" };
     const binding = issuesByRule.get(id);
     if (binding) {
-      const { shortcutId, actionListId, reason } = binding;
+      const { shortcutId, actionListId, targetId, reason } = binding;
+      if (targetId !== undefined) {
+        return { ...identity, status: "invalid", issue: { kind: "target", id: targetId, reason } };
+      }
       return { ...identity, status: "invalid", issue: { kind: "named-action", shortcutId, actionListId, reason } };
     }
     const rule = resolvedRules.get(id) ?? original;

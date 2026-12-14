@@ -10,6 +10,7 @@ import { configId } from "../shared/rules";
 import { deliverFeedback } from "./feedback";
 import type { JsonValue } from "./sdk-types";
 import type { Store } from "./store";
+import { webhookRequest } from "./targets";
 
 const TOOL_NOTIFY_MAX_PER_HOUR = 20;
 const MAX_STATUS_REASON_LENGTH = 240;
@@ -123,15 +124,23 @@ export function createBuiltinTools(deps: BuiltinToolDeps) {
       if (!config.enabled) {
         return { isError: true, text: "插件自动规则已停用，无法发送通知。" };
       }
-      const exists = config.targets.some(entry => entry.kind === "webhook" && entry.id === target);
-      if (!exists) {
+      const destination = config.targets.find(entry => entry.kind === "webhook" && entry.id === target);
+      if (!destination) {
         return { isError: true, text: `未找到已登记的 Webhook 目标：${target}` };
+      }
+      const deliveryId = "tool-notify-" + randomUUID();
+      try {
+        webhookRequest(destination, { text, event: "tool.hook_notify", agentId: agent.id, deliveryId });
+      } catch (error) {
+        return {
+          isError: true,
+          text: error instanceof Error ? error.message : "请求配置解析失败",
+        };
       }
       const allowed = await deps.reserveNotification(agent.id, "tool:hook_notify", TOOL_NOTIFY_MAX_PER_HOUR);
       if (!allowed) {
         return { isError: true, text: `当前会话的 hook_notify 通知已达到每小时上限（${TOOL_NOTIFY_MAX_PER_HOUR} 次）。` };
       }
-      const deliveryId = "tool-notify-" + randomUUID();
       try {
         const message = await deliverFeedback(
           { type: "notify", target, text },

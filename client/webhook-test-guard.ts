@@ -1,3 +1,4 @@
+import { definedProperties } from "../shared/catalog-version";
 import type { Target } from "../shared/hook-actions";
 
 // Collision-free canonical tag encoding so undefined, JSON null, NaN (invalid JSON draft),
@@ -34,11 +35,17 @@ function encodeHeadersSignature(headers: Target["headers"]): unknown {
   return ["h", hasCaseDuplicate, sortedEffective];
 }
 
+// Compare what the catalog stores. Reverting a field can leave an own property set to undefined.
+export function storedTargetSignature(target: Target): string {
+  return JSON.stringify(encodeSignatureValue(definedProperties(target)));
+}
+
 export function webhookConfigSignature(target: Target): string {
   return JSON.stringify([
     encodeSignatureValue(target.kind),
     encodeSignatureValue(target.id),
     encodeSignatureValue(target.url ?? ""),
+    encodeSignatureValue(target.allowPrivateNetwork === true),
     encodeSignatureValue(target.method ?? "POST"),
     encodeSignatureValue(target.bodyFormat ?? "json"),
     encodeSignatureValue(target.timeoutMs),
