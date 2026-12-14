@@ -22,7 +22,7 @@ const agent: PluginHookAgent = { id: "a", workspaceId: "A", cwd: "/", title: "ta
 function rule(event: HookEvent, action: HookAction = { type: "note", text: "hello" }, tests = defaultTests(event)): HookRule {
   return { id: event, event, actions: [action], tests, enabled: true, providers: ["*"], workspaceIds: ["A"] };
 }
-const targets = [{ id: "hook", url: "http://localhost/", kind: "webhook" as const }, { id: "mcp", url: "https://localhost/mcp", kind: "mcp" as const }];
+const targets = [{ id: "hook", url: "http://localhost/", allowPrivateNetwork: true, kind: "webhook" as const }, { id: "mcp", url: "https://localhost/mcp", kind: "mcp" as const }];
 test("every catalog combination has a valid parameterized representation; incompatible fields and actions fail", () => {
   for (const event of hookEvents) {
     for (const type of eventActions[event]) {

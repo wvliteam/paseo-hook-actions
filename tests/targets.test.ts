@@ -4,8 +4,9 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { settingsSchema } from "../shared/contracts";
 import { targetSchema } from "../shared/hook-actions";
+import { stdioArgumentIssue, stdioCommandIssue, webhookUrlIssue } from "../shared/targets";
 import { deliverFeedback } from "../server/feedback";
-import { mcpConnection } from "../server/targets";
+import { mcpConnection, webhookRequest } from "../server/targets";
 
 test("coverage: webhook supports secret header references, body templates and custom method", async t => {
   const deliveries: { method?: string; authorization?: string; body: string }[] = [];
@@ -13,7 +14,7 @@ test("coverage: webhook supports secret header references, body templates and cu
   await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
   t.after(() => { server.closeAllConnections(); server.close(); delete process.env.HOOK_AUDIT_TOKEN; });
   process.env.HOOK_AUDIT_TOKEN = "test-secret";
-  const target = targetSchema.parse({ id: "hook", kind: "webhook", url: "http://127.0.0.1:" + (server.address() as AddressInfo).port, method: "PUT", headers: { Authorization: { env: "HOOK_AUDIT_TOKEN" } }, body: { content: "{{text}}", source: { agent: "{{agentId}}" } }, timeoutMs: 1000 });
+  const target = targetSchema.parse({ id: "hook", kind: "webhook", url: "http://127.0.0.1:" + (server.address() as AddressInfo).port, allowPrivateNetwork: true, method: "PUT", headers: { Authorization: { env: "HOOK_AUDIT_TOKEN" } }, body: { content: "{{text}}", source: { agent: "{{agentId}}" } }, timeoutMs: 1000 });
   await deliverFeedback({ type: "notify", target: "hook", text: "hello \"{{event}}\"" }, "delivery", settingsSchema.parse({ targets: [target] }), new AbortController().signal, "completed", "agent", async () => { });
   assert.deepEqual(deliveries, [{ method: "PUT", authorization: "test-secret", body: JSON.stringify({ content: "hello \"{{event}}\"", source: { agent: "agent" } }) }]);
   assert.equal(JSON.stringify(target).includes("test-secret"), false);
@@ -40,10 +41,22 @@ test("missing or malformed header secrets fail before any network request", asyn
     const old = process.env.HOOK_TEST_HEADER;
     if (value === undefined) delete process.env.HOOK_TEST_HEADER; else process.env.HOOK_TEST_HEADER = value;
     try {
-      const config = settingsSchema.parse({ targets: [{ id: "h", kind: "webhook", url: "http://127.0.0.1:1", headers: { Authorization: { env: "HOOK_TEST_HEADER" } } }] });
+      const config = settingsSchema.parse({ targets: [{ id: "h", kind: "webhook", url: "http://127.0.0.1:1", allowPrivateNetwork: true, headers: { Authorization: { env: "HOOK_TEST_HEADER" } } }] });
       await assert.rejects(deliverFeedback({ type: "notify", target: "h", text: "test" }, "id", config, new AbortController().signal, "completed", "a", async () => { }), /环境变量|换行/);
     } finally { if (old === undefined) delete process.env.HOOK_TEST_HEADER; else process.env.HOOK_TEST_HEADER = old; }
   }
+});
+
+test("external targets use an explicit private-network capability and shell-free stdio commands", () => {
+  assert.match(webhookUrlIssue({ url: "http://127.0.0.1:1" }) ?? "", /私有网络/);
+  assert.equal(webhookUrlIssue({ url: "http://127.0.0.1:1", allowPrivateNetwork: true }), undefined);
+  assert.equal(targetSchema.safeParse({ id: "private", kind: "webhook", url: "http://127.0.0.1:1" }).success, false);
+  assert.equal(targetSchema.safeParse({ id: "private", kind: "webhook", url: "http://127.0.0.1:1", allowPrivateNetwork: true }).success, true);
+  assert.equal(targetSchema.safeParse({ id: "credentials", kind: "webhook", url: "https://user:pass@example.com/hook" }).success, false);
+  assert.match(stdioCommandIssue("node; touch /tmp/pwned") ?? "", /Shell/);
+  assert.match(stdioCommandIssue("../node") ?? "", /父目录/);
+  assert.match(stdioArgumentIssue(["ok\nnot-ok"]) ?? "", /控制字符/);
+  assert.throws(() => webhookRequest({ id: "private", kind: "webhook", url: "http://127.0.0.1:1" }, { text: "x", event: "test", agentId: "a", deliveryId: "d" }), /私有网络/);
 });
 test("connection schema rejects transport mismatches and runtime-managed headers", () => {
   for (const name of ["Host", "idempotency-key", "Content-Length", "bad header"]) {

@@ -1,13 +1,28 @@
 import { contractSnapshotSchema } from "../shared/execution-contract";
-import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { link, mkdir, open, readFile, readdir, rename, stat, unlink } from "node:fs/promises";
-import { uptime } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { promisify } from "node:util";
 
-const execFileAsync = promisify(execFile);
-const SELF_PROCESS_STARTED_AT = Math.round(Date.now() - process.uptime() * 1000);
+/**
+ * Return the kernel's process-start identity on Linux.
+ *
+ * `/proc/<pid>/stat` field 22 is measured in clock ticks since boot. It is an
+ * opaque identity for a PID lifetime and avoids comparing `Date.now()` with
+ * the wall-clock value printed by `ps`, which can come from a different time
+ * namespace or be adjusted independently.
+ */
+export async function processStartIdentity(pid: number): Promise<string | undefined> {
+  if (process.platform !== "linux") return undefined;
+  const raw = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => undefined);
+  if (!raw) return undefined;
+  const closing = raw.lastIndexOf(")");
+  if (closing < 0) return undefined;
+  const fields = raw.slice(closing + 1).trim().split(/\s+/);
+  const start = fields[19];
+  return start && /^\d+$/.test(start) ? start : undefined;
+}
+
+const SELF_PROCESS_START_IDENTITY_PROMISE = processStartIdentity(process.pid);
 const heldInProcess = new Set<string>();
 const inProcessQueue = new Map<string, Promise<void>>();
 
@@ -26,26 +41,28 @@ async function serializeInProcess<T>(key: string, fn: () => Promise<T>): Promise
   }
 }
 
-async function parseLockInfo(path: string, raw: string): Promise<{ pid: number; startedAt?: number; processStartedAt?: number }> {
+async function parseLockInfo(path: string, raw: string): Promise<{ pid: number; startedAt?: number; processStartedAt?: number; processStartId?: string }> {
   let pid = Number(raw);
   let startedAt: number | undefined;
   let processStartedAt: number | undefined;
+  let processStartId: string | undefined;
   if (!Number.isInteger(pid) || pid <= 0) {
     try {
-      const parsed = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown; processStartedAt?: unknown };
+      const parsed = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown; processStartedAt?: unknown; processStartId?: unknown };
       pid = Number(parsed?.pid);
       if (typeof parsed?.startedAt === "number" && Number.isFinite(parsed.startedAt)) startedAt = parsed.startedAt;
       if (typeof parsed?.processStartedAt === "number" && Number.isFinite(parsed.processStartedAt)) processStartedAt = parsed.processStartedAt;
+      if (typeof parsed?.processStartId === "string" && /^\d+$/.test(parsed.processStartId)) processStartId = parsed.processStartId;
     } catch { pid = NaN; }
   } else {
     const info = await stat(path).catch(() => null);
     if (info) startedAt = info.mtimeMs;
   }
-  return { pid, startedAt, processStartedAt };
+  return { pid, startedAt, processStartedAt, processStartId };
 }
 
 async function isLockStale(path: string, raw: string): Promise<boolean> {
-  const { pid, startedAt, processStartedAt } = await parseLockInfo(path, raw);
+  const { pid, startedAt, processStartedAt, processStartId } = await parseLockInfo(path, raw);
   if (!Number.isInteger(pid) || pid <= 0) throw new Error("恢复锁不可读");
   let alive = false;
   try {
@@ -56,31 +73,28 @@ async function isLockStale(path: string, raw: string): Promise<boolean> {
     // ESRCH: dead process; EPERM: PID reused by another user (cannot own a 0700 lock dir).
     if (code !== "ESRCH" && code !== "EPERM") throw probe;
   }
-  return !alive || await isStaleLivePid(pid, startedAt, processStartedAt);
+  if (!alive) return true;
+  return await isStaleLivePid(pid, { startedAt, processStartedAt, processStartId });
 }
 
-async function isStaleLivePid(pid: number, lockStartedAt?: number, lockProcessStartedAt?: number): Promise<boolean> {
-  const bootTime = Date.now() - uptime() * 1000;
-  if (typeof lockStartedAt === "number" && lockStartedAt < bootTime - 5000) return true;
-  if (pid === process.pid) {
-    if (typeof lockProcessStartedAt === "number") return Math.abs(lockProcessStartedAt - SELF_PROCESS_STARTED_AT) > 2000;
-    return typeof lockStartedAt === "number" && lockStartedAt < SELF_PROCESS_STARTED_AT - 5000;
+async function isStaleLivePid(
+  pid: number,
+  lock: { startedAt?: number; processStartedAt?: number; processStartId?: string },
+): Promise<boolean> {
+  const currentStartId = await processStartIdentity(pid);
+  if (lock.processStartId && currentStartId) return lock.processStartId !== currentStartId;
+
+  // Legacy locks do not have a monotonic process identity. For the current
+  // process only, retain the old same-process check because both values were
+  // produced by this process and no external `ps` clock is involved.
+  if (pid === process.pid && typeof lock.processStartedAt === "number") {
+    const selfStartedAt = Math.round(Date.now() - process.uptime() * 1000);
+    return Math.abs(lock.processStartedAt - selfStartedAt) > 2000;
   }
-  if (process.platform === "win32") return false;
-  try {
-    const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "lstart="], {
-      timeout: 2000,
-      env: { ...process.env, LC_ALL: "C" },
-    });
-    // Linux may report Node as MainThread. A mutable process name cannot prove PID reuse.
-    const liveStartMs = Date.parse(stdout.trim());
-    if (Number.isFinite(liveStartMs)) {
-      if (typeof lockProcessStartedAt === "number" && Math.abs(liveStartMs - lockProcessStartedAt) > 10000) return true;
-      if (typeof lockStartedAt === "number" && liveStartMs > lockStartedAt + 2000) return true;
-    }
-  } catch {
-    // If `ps` fails or is unavailable, conservatively assume the live same-user PID still owns the lock.
-  }
+
+  // A live PID without a comparable kernel identity is conservatively treated
+  // as the lock owner. It may leave a stale lock behind after PID reuse, but it
+  // cannot let a second process enter the critical section unsafely.
   return false;
 }
 import { z } from "zod";
@@ -126,10 +140,11 @@ const MAX_REAP_GENERATIONS = 16;
  */
 async function createExclusiveLockFile(target: string): Promise<{ content: string; release: () => Promise<void> }> {
   const token = randomUUID();
+  const processStartId = await SELF_PROCESS_START_IDENTITY_PROMISE;
   const content = JSON.stringify({
     pid: process.pid,
     startedAt: Date.now(),
-    processStartedAt: SELF_PROCESS_STARTED_AT,
+    ...(processStartId ? { processStartId } : {}),
     token,
   });
   const temporary = `${target}.${token}.tmp`;

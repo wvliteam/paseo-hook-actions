@@ -811,7 +811,7 @@ test("success notifications accept ordinary input and consume no model or recove
   t.after(async () => { receiver.close(); });
   const { controller, store, session, settings } = await setup(t);
   const hooks = controller.hooks;
-  settings.targets = [{ id: "w", kind: "webhook", url: "http://127.0.0.1:" + (receiver.address() as import("node:net").AddressInfo).port }];
+  settings.targets = [{ id: "w", kind: "webhook", url: "http://127.0.0.1:" + (receiver.address() as import("node:net").AddressInfo).port, allowPrivateNetwork: true }];
   settings.hookRules = [{ id: "success", event: "completed", providers: ["*"], enabled: true,
     actions: [{ type: "note", text: "ok" }, { type: "notify", text: "ok", target: "w", maxPerHour: 1 }] }];
   const handle = (turn: string) => hooks.turn(session.event(turn, { kind: "completed" }), session, (id, text) => session.appendNote(id, text));
@@ -895,7 +895,7 @@ test("recovery history preserves a known Webhook failure alongside the workflow 
   const receiver = createServer((_req, res) => res.writeHead(500).end());
   await new Promise<void>(resolve => receiver.listen(0, "127.0.0.1", resolve));
   t.after(() => { receiver.closeAllConnections(); receiver.close(); });
-  const targets = [{ id: "notify", kind: "webhook" as const, url: "http://127.0.0.1:" + (receiver.address() as import("node:net").AddressInfo).port }];
+  const targets = [{ id: "notify", kind: "webhook" as const, url: "http://127.0.0.1:" + (receiver.address() as import("node:net").AddressInfo).port, allowPrivateNetwork: true }];
   const rules = [{ ...DEFAULT_RECOVERY_RULES[0], actions: [{ type: "notify" as const, target: "notify", text: "before" }, { type: "continue" as const, prompt: "go" }] }];
   const { session, controller } = await setup(t, { rules, targets });
   controller.turn(session.event(), session);
@@ -914,7 +914,7 @@ test("coverage: real webhook notifications bracket recovery and retain per-step 
  const receiver=createServer(async(req,res)=>{let body="";for await(const chunk of req)body+=chunk;deliveries.push(JSON.parse(body).text);res.writeHead(204).end();});
  await new Promise<void>(resolve=>receiver.listen(0,"127.0.0.1",resolve));
  t.after(()=>{receiver.closeAllConnections();receiver.close();});
- const targets=[{id:"notify",kind:"webhook" as const,url:"http://127.0.0.1:"+(receiver.address() as import("node:net").AddressInfo).port}];
+ const targets=[{id:"notify",kind:"webhook" as const,url:"http://127.0.0.1:"+(receiver.address() as import("node:net").AddressInfo).port,allowPrivateNetwork:true}];
  const config=settingsSchema.parse({targets,rules:[{...DEFAULT_RECOVERY_RULES[0],actions:[{type:"notify",target:"notify",text:"before",maxPerHour:2},{type:"command",command:"compact"},{type:"continue",prompt:"go"},{type:"notify",target:"notify",text:"after",maxPerHour:2}]}]});
  const {session,controller,store}=await setup(t,{rules:config.rules,targets,resumeObservationTimeoutMs:200,compactTimeoutMs:200});
  controller.turn(session.event(),session);await controller.waitIdle();
