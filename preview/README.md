@@ -1,6 +1,6 @@
 # H5 settings preview
 
-Run `npm run preview:h5` from the repository root and open http://127.0.0.1:4173.
+Use Node.js 24, the version used by CI. Run `npm ci` from the repository root, then run `npm run preview:h5` and open http://127.0.0.1:4173.
 Use `npm run build:preview` to build the standalone page into `preview/dist/`.
 
 The preview imports the actual `RecoverySettingsScreen`, `RuleBuilder`, validation schemas, and expression formatter. Vite aliases React Native to React Native Web, the host settings hook to a browser-only store, and host UI controls to HTML equivalents. Native host menus and spacing can differ from these adapters.
@@ -13,10 +13,9 @@ Preview modules and DOM types are excluded from the plugin TypeScript configurat
 
 ## Focused browser regressions
 
-Use Node.js 20 or later and install the repository's locked development dependencies. The browser runner uses the local, pinned `@playwright/cli` version; no global CLI or personal skill path is required. If its browser is missing, install it once:
+The browser runner uses the repository's pinned `@playwright/cli` version; no global CLI or personal skill path is required. After `npm ci`, install its browser if it is missing:
 
 ```sh
-npm ci
 npx --no-install playwright-cli install-browser
 ```
 
@@ -44,13 +43,16 @@ npm run preview:h5 -- --port 4179
 BROWSER_TEST_URL=http://127.0.0.1:4179 npm run test:browser
 ```
 
-The 14 suites contain 84 cases.
+The 17 suites contain 100 cases. Run `npm run test:browser -- --list` for the current suite names and counts.
 
 | Suite | Cases | Coverage |
 | --- | ---: | --- |
 | `review-findings-regression` | 7 | Filtered priority selection, reserved copied IDs, advanced settings merges and conflicts |
 | `webhook-body-signature` | 6 | Omitted/null/invalid JSON bodies and late test responses |
 | `settings-i18n` | 3 | English settings, one guard editor, chain drafts preserved across language changes |
+| `settings-contract` | 3 | Target dependency checks and preservation of fields when switching a new rule's event |
+| `recovery-status` | 8 | Ordering of status updates, agent switches, and inspect, cancel and release controls |
+| `review-save-safety` | 5 | Export warning, save failures, retained drafts and target-save controls |
 | `history-paging` | 6 | More than 200 records, language switching, server filters, reload, partial-page recovery, step timings and diagnostic exports |
 | `conditions-webhook` | 2 | New condition operators, seven HTTP methods and body formats |
 | `action-lists` | 5 | Create, bind, revise, unbind and protect shared action chains |
