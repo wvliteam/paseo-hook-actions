@@ -21,7 +21,7 @@ import type { Entry, Session } from "./types";
 
 type RequestEvent = PluginHookEvents["agent.permission.before"];
 type ReminderAgent = { id: string; background?: boolean };
-type Reminder = { agent: ReminderAgent; event: "slowRequest" | "slowTurn"; id: string; start: number; facts: Facts; fired?: string[] };
+type Reminder = { agent: ReminderAgent; event: "slowRequest" | "slowTurn"; id: string; start: number; facts: Facts; fired?: string[]; openId?: string };
 type Observer = { close(): void; refresh(): void };
 function requestFacts(request: AgentPermissionRequest): Facts {
   return { ...projectFields({ request }, requestFieldKeys), "$requestFieldsVersion": PERMISSION_FIELDS_VERSION };
@@ -112,10 +112,11 @@ function isReminder(value: unknown): value is Reminder {
     typeof reminder.id === "string" && !!reminder.id &&
     typeof reminder.start === "number" && Number.isFinite(reminder.start) &&
     !!reminder.facts && typeof reminder.facts === "object" && !Array.isArray(reminder.facts) &&
+    (reminder.openId === undefined || typeof reminder.openId === "string" && reminder.openId.length > 0) &&
     (reminder.fired === undefined || Array.isArray(reminder.fired) && reminder.fired.every(id => typeof id === "string"));
 }
 const EVENT_RETENTION_MS = 30 * 86400000;
-type AgentActivity = "active" | "inactive" | "unknown";
+type AgentActivity = "active" | "inactive" | "missing" | "unknown";
 
 export class EventRuntime {
   private permissionGuards = new Map<string, (settings: RecoverySettings | null) => void>();
@@ -177,36 +178,48 @@ export class EventRuntime {
     }).catch(() => { if (!this.lifetime.signal.aborted) console.error("Unable to refresh event observers"); });
   }
   private openPath(agentId: string) { return join(this.directory, "opens", hash(agentId) + ".json"); }
+  private queueOpenState<T>(agentId: string, update: () => Promise<T>): Promise<T> {
+    const previous = this.openWrites.get(agentId);
+    const next = (previous ?? Promise.resolve()).then(update);
+    const settled = next.then(() => {}, () => {});
+    this.openWrites.set(agentId, settled);
+    void settled.then(() => { if (this.openWrites.get(agentId) === settled) this.openWrites.delete(agentId); });
+    return next;
+  }
   opened(agentId: string) {
     if (this.lifetime.signal.aborted) return Promise.resolve();
     const id = randomUUID();
     this.openIds.set(agentId, id);
-    const prev = this.openWrites.get(agentId) ?? Promise.resolve();
-    const next = prev.catch(() => {}).then(() => writeAtomic(this.openPath(agentId), { id, agentId, updatedAt: Date.now() }))
+    return this.queueOpenState(agentId, () => writeAtomic(this.openPath(agentId), { id, agentId, updatedAt: Date.now(), generationBoundReminders: true }))
       .catch(() => { if (!this.lifetime.signal.aborted) console.error("Unable to persist session open id", { agentId }); });
-    this.openWrites.set(agentId, next);
-    void next.finally(() => { if (this.openWrites.get(agentId) === next) this.openWrites.delete(agentId); });
-    return next;
   }
-  private async reminderRequestPaths() {
-    const protectedPaths = new Set<string>();
-    const dir = join(this.directory, "reminders");
-    let names: string[];
-    try { names = await readdir(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return protectedPaths; }
-    for (const name of names) {
-      if (!name.endsWith(".json")) continue;
-      const r = await readState<Reminder>(join(dir, name)).catch(() => undefined);
-      if (r?.agent?.id && r.id) protectedPaths.add(this.requestPath(r.agent.id, r.id));
-    }
-    return protectedPaths;
+
+  // Only ENOENT proves absence. A damaged or unreadable marker (null) cannot
+  // establish that a persisted generation is obsolete.
+  private async readOpenGeneration(agentId: string) {
+    const persisted = await readState<{ id?: unknown; agentId?: unknown; generationBoundReminders?: unknown }>(
+      this.openPath(agentId),
+    ).catch(() => null);
+    if (persisted === undefined) return undefined;
+    if (typeof persisted?.id !== "string" || !persisted.id ||
+        (persisted.agentId !== undefined && persisted.agentId !== agentId) ||
+        (persisted.generationBoundReminders !== undefined && typeof persisted.generationBoundReminders !== "boolean")) return null;
+    return { id: persisted.id, generationBoundReminders: persisted.generationBoundReminders === true };
+  }
+  private currentOpenGeneration(agentId: string) {
+    const current = this.openIds.get(agentId);
+    return current ? Promise.resolve({ id: current, generationBoundReminders: true })
+      : this.queueOpenState(agentId, () => this.readOpenGeneration(agentId));
   }
   private async agentActivity(agentId: string): Promise<AgentActivity> {
     if (!this.api || this.lifetime.signal.aborted) return "unknown";
     try {
-      const snapshot = await bounded(sessionFor(this.api, agentId).snapshot(), this.lifetime.signal);
-      return snapshot.archivedAt || snapshot.status === "closed" ? "inactive" : "active";
-    } catch (error) {
-      return error instanceof Error && error.message === "会话不存在" ? "inactive" : "unknown";
+      const result = await bounded(this.api.agents.ref(agentId).refresh(), this.lifetime.signal);
+      if (result === null) return "missing";
+      if (!result?.agent || result.agent.id !== agentId) return "unknown";
+      return result.agent.archivedAt || result.agent.status === "closed" ? "inactive" : "active";
+    } catch {
+      return "unknown";
     }
   }
   private async pruneRequests(
@@ -227,18 +240,28 @@ export class EventRuntime {
       const info = await this.requestFiles.stat(path).catch(() => null);
       if (!info || info.mtimeMs >= cutoff) continue;
       const data = await this.requestFiles.read(path).catch(() => undefined);
-      // Closing or archiving does not bound how late a permission.after callback
-      // can arrive, including after the agent reopens. Keep its joined facts until
-      // resolution; only settled request snapshots have a retention deadline.
-      if (data?.done !== true) continue;
-      const agentId = typeof data.agentId === "string" && data.agentId.length > 0 ? data.agentId : undefined;
+      const agentId = typeof data?.agentId === "string" && data.agentId.length > 0 ? data.agentId : undefined;
       const requestId = typeof data?.requestId === "string" && data.requestId.length > 0 ? data.requestId : undefined;
-      const confirmAndRemove = async (): Promise<boolean> => {
+      const pending = data?.done === false;
+      // Closed and archived sessions can reopen and deliver late callbacks. Only
+      // a positively missing agent makes a pending snapshot eligible for pruning.
+      const agentInUse = (id: string) => this.openIds.has(id) || this.openWrites.has(id) || this.observers.has(id);
+      if (data?.done !== true && (!pending || !agentId || !requestId ||
+          this.requestPath(agentId, requestId) !== path || agentInUse(agentId))) continue;
+      const confirmAndRemove = async (isLaneTail?: () => boolean): Promise<boolean> => {
         if (this.lifetime.signal.aborted || protectedRequestPaths.has(path)) return false;
+        if (pending && (!agentId || await this.agentActivity(agentId) !== "missing" || agentInUse(agentId))) return false;
         const latestInfo = await this.requestFiles.stat(path).catch(() => null);
         if (!latestInfo || latestInfo.mtimeMs >= cutoff) return false;
         const latest = await this.requestFiles.read(path).catch(() => undefined);
-        if (latest?.done !== true || this.lifetime.signal.aborted) return false;
+        if (this.lifetime.signal.aborted) return false;
+        if (pending) {
+          if (!agentId || latest?.done !== false || latest.agentId !== agentId || latest.requestId !== requestId ||
+              await this.agentActivity(agentId) !== "missing" || this.lifetime.signal.aborted || agentInUse(agentId)) return false;
+        } else if (latest?.done !== true) return false;
+        // A late callback can queue behind this task while the daemon or disk
+        // lookup is pending. Leave its facts in place before releasing the lane.
+        if (isLaneTail && !isLaneTail()) return false;
         try {
           await this.requestFiles.remove(path);
           return true;
@@ -249,9 +272,11 @@ export class EventRuntime {
       if (agentId && hasActiveLane(agentId, requestId)) continue;
       let deleted = false;
       if (agentId && requestId) {
-        await this.enqueue(agentId, async () => {
-          deleted = await confirmAndRemove();
-        }, requestLane(agentId, requestId), true);
+        const lane = requestLane(agentId, requestId);
+        const pruning = this.enqueue(agentId, async () => {
+          deleted = await confirmAndRemove(() => this.tasks.get(lane) === pruning);
+        }, lane, true);
+        await pruning;
       } else {
         deleted = await confirmAndRemove();
       }
@@ -273,7 +298,7 @@ export class EventRuntime {
       const isAgentInactive = (agentId: string): Promise<boolean> => {
         let check = inactiveCache.get(agentId);
         if (!check) {
-          check = this.agentActivity(agentId).then(activity => activity === "inactive");
+          check = this.agentActivity(agentId).then(activity => activity === "inactive" || activity === "missing");
           inactiveCache.set(agentId, check);
         }
         return check;
@@ -356,7 +381,8 @@ export class EventRuntime {
     return task;
   }
   private async restore() {
-    await this.pruneRequests(Date.now() - EVENT_RETENTION_MS, await this.reminderRequestPaths());
+    // Restore notifications before doing any slow or uncertain daemon lookups.
+    // Request retention runs independently during periodic maintenance.
     const dir = join(this.directory, "reminders");
     let names: string[];
     try { names = await readdir(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return; }
@@ -378,19 +404,55 @@ export class EventRuntime {
       }
     }
   }
-  private reminderPath(agent: string, event: string, id: string) {
-    return join(this.directory, "reminders", hash(JSON.stringify([agent, event, id])) + ".json");
+  private reminderPath(agent: string, event: string, id: string, openId?: string) {
+    const identity = openId === undefined ? [agent, event, id] : [agent, event, id, openId];
+    return join(this.directory, "reminders", hash(JSON.stringify(identity)) + ".json");
   }
   private async forget(path: string) {
     clearTimeout(this.timers.get(path)); this.timers.delete(path);
     await rm(path, { force: true });
   }
+  private async forgetCurrent(agentId: string, event: Reminder["event"], id: string) {
+    const generation = await this.currentOpenGeneration(agentId);
+    if (generation === null) return;
+    const openId = generation?.id;
+    await this.forget(this.reminderPath(agentId, event, id, openId));
+    if (openId) await this.forget(this.reminderPath(agentId, event, id)); // Pre-upgrade snapshot.
+  }
   private async schedule(r: Reminder, existing: boolean, signal: AbortSignal) {
-    const path = this.reminderPath(r.agent.id, r.event, r.id);
-    if (r.agent.background || signal.aborted || this.lifetime.signal.aborted || this.timers.has(path)) return;
+    if (r.agent.background || signal.aborted || this.lifetime.signal.aborted) return;
+    const generation = await this.currentOpenGeneration(r.agent.id);
+    if (signal.aborted || this.lifetime.signal.aborted) return;
+    if (generation === null) {
+      // Don't mint unbound snapshots or block unrelated events. Recheck the
+      // original snapshot on its own lane once the marker can be read again.
+      if (!existing) return;
+      const path = this.reminderPath(r.agent.id, r.event, r.id, r.openId);
+      if (this.timers.has(path)) return;
+      const timer = setTimeout(() => {
+        this.timers.delete(path);
+        void this.enqueue(r.agent.id, async retrySignal => {
+          const stored = await readState<unknown>(path);
+          if (isReminder(stored)) await this.schedule(stored, true, retrySignal);
+        }, isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
+      }, 30000);
+      timer.unref(); this.timers.set(path, timer);
+      return;
+    }
+    const currentOpenId = generation?.id;
+    // Only pre-upgrade opens could have written an unbound reminder. Persist
+    // that boundary across restarts: a queued close may never run its cleanup.
+    const legacyRestore = existing && r.openId === undefined && !generation?.generationBoundReminders;
+    const openId = existing ? r.openId : currentOpenId;
+    const path = this.reminderPath(r.agent.id, r.event, r.id, openId);
+    if (existing && openId !== currentOpenId && !legacyRestore) {
+      await this.forget(path);
+      return;
+    }
+    if (this.timers.has(path)) return;
     const stored = await readState<Reminder>(path);
     if (existing && !stored) return;
-    const state: Reminder = stored ?? { ...r, agent: { id: r.agent.id, background: r.agent.background } };
+    const state: Reminder = stored ?? { ...r, openId, agent: { id: r.agent.id, background: r.agent.background } };
     const eligible = (config: RecoverySettings) => config.enabled ? config.hookRules.filter(rule => rule.enabled && rule.event === r.event && !state.fired?.includes(rule.id)) : [];
     const thresholds = (config: RecoverySettings) => eligible(config).flatMap(rule => rule.tests?.flatMap(group => group.filter(t => t.field === "wait.minutes" && t.op === "gte").map(t => Number(t.value))) ?? []);
     const config = await this.settings();
@@ -403,6 +465,9 @@ export class EventRuntime {
         this.timers.delete(path);
         void this.enqueue(r.agent.id, async signal => {
           if (!await readState(path)) return;
+          const observed = await this.currentOpenGeneration(r.agent.id);
+          if (observed === null) { arm(30000); return; }
+          if (observed?.id !== currentOpenId) { await this.forget(path); return; }
           const current = await this.settings();
           if (!current.enabled) { await this.forget(path); return; }
           let snapshot: PaseoAgent;
@@ -429,6 +494,9 @@ export class EventRuntime {
             { ...eventFields(agent), ...facts }, current.actionLists));
           if (winner) {
             // Stable per-request/turn AND per-rule identity permits escalation and survives reloads.
+            const latest = await this.currentOpenGeneration(r.agent.id);
+            if (latest === null) { arm(30000); return; }
+            if (latest?.id !== currentOpenId) { await this.forget(path); return; }
             await this.dispatch(r.event, agent, JSON.stringify([r.id, winner.id]), facts, signal, winner.id);
             if (signal.aborted) return;
             state.fired = [...(state.fired ?? []), winner.id];
@@ -556,7 +624,7 @@ export class EventRuntime {
       const old = await readState<{ facts?: Facts }>(path);
       const session = this.api ? sessionFor(this.api, agent.id) : undefined;
       const settle = async () => {
-        await this.forget(this.reminderPath(agent.id, "slowRequest", requestId));
+        await this.forgetCurrent(agent.id, "slowRequest", requestId);
         await this.runner.resolved(agent.id, requestId, { behavior: resolution.behavior, selectedActionId: resolution.selectedActionId }, session);
       };
       // Former versions could persist an empty joined snapshot. Its existence
@@ -588,7 +656,7 @@ export class EventRuntime {
   }
   async ended({ agent, turnId, outcome }: PluginHookEvents["agent.turn.after"]) {
     return this.enqueue(agent.id, async signal => {
-      if (turnId) await this.forget(this.reminderPath(agent.id, "slowTurn", turnId));
+      if (turnId) await this.forgetCurrent(agent.id, "slowTurn", turnId);
       await this.watch(agent, signal);
       if (!signal.aborted) this.observers.get(agent.id)?.refresh();
       if (turnId && outcome.kind === "canceled") await this.dispatch("canceled", agent, turnId, projectFields({ turnId, outcome }, eventSpecificKeys("canceled")), signal);
@@ -611,21 +679,31 @@ export class EventRuntime {
     this.runner.cancelAgent(agent.id);
     this.controller.stopAgent(agent.id);
     this.observers.get(agent.id)?.close(); this.observers.delete(agent.id);
+    const openId = this.openIds.get(agent.id);
+    this.openIds.delete(agent.id);
+    // Claim this generation at callback arrival, before reminder I/O, so a later
+    // reopen queues its write after this cleanup instead of being consumed by it.
+    const closingGeneration = this.queueOpenState(agent.id, async () => {
+      const path = this.openPath(agent.id);
+      const closingId = openId ?? (await this.readOpenGeneration(agent.id))?.id;
+      await rm(path, { force: true });
+      return closingId;
+    });
+    void closingGeneration.catch(() => {});
     return this.enqueue(agent.id, async signal => {
+      const closeId = await closingGeneration;
       const dir = join(this.directory, "reminders");
       const names = await readdir(dir).catch((err: NodeJS.ErrnoException) => { if (err.code === "ENOENT") return []; throw err; });
       for (const name of names) {
+        if (!name.endsWith(".json")) continue;
         const path = join(dir, name);
-        if (name.endsWith(".json") && (await readState<Reminder>(path))?.agent.id === agent.id) await this.forget(path);
+        const reminder = await readState<Reminder>(path);
+        if (reminder?.agent.id !== agent.id) continue;
+        // Pre-upgrade snapshots use a separate, generationless path. A new
+        // instance writes only its own path, even for the same request/turn ID.
+        if (reminder.openId === undefined || reminder.openId === closeId) await this.forget(path);
       }
-      await (this.openWrites.get(agent.id) ?? Promise.resolve());
-      const openPath = this.openPath(agent.id);
-      const persisted = await readState<{ id?: unknown }>(openPath).catch(() => undefined);
-      const persistedId = typeof persisted?.id === "string" && persisted.id.length > 0 ? persisted.id : undefined;
-      const closeId = this.openIds.get(agent.id) ?? persistedId ?? "initial";
-      this.openIds.delete(agent.id);
-      await rm(openPath, { force: true });
-      await this.dispatch(archivedAt ? "archived" : "closed", agent, archivedAt ?? closeId, { "archive.time": archivedAt }, signal);
+      await this.dispatch(archivedAt ? "archived" : "closed", agent, archivedAt ?? closeId ?? "initial", { "archive.time": archivedAt }, signal);
     }, agent.id, true);
   }
   async stop() {

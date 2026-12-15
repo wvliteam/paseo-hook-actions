@@ -552,7 +552,7 @@ test("EventRuntime persists agentId in opens/ and usage/, and HookRunner periodi
   assert.equal(maintenanceCalls, callsAtStop, "no periodic maintenance calls may fire after stop()");
 });
 
-test("EventRuntime preserves unresolved requests across restore() and maintenance even for inactive agents", async t => {
+test("EventRuntime removes expired requests only for positively missing agents", async t => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-er-pending-req-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -661,25 +661,18 @@ test("EventRuntime preserves unresolved requests across restore() and maintenanc
     await utimes(path, oldDate, oldDate);
   }
 
-  // restore() via settingsChanged() must prune expired done:true, while preserving all pending/corrupt files.
+  // Restoring hooks does not wait on request retention or prune request files.
   runtime.settingsChanged(config);
   await (runtime as unknown as { changes: Promise<void> }).changes;
 
-  await assert.rejects(() => access(reqDone));
-  for (const path of [reqOpenPath, reqClosedPending, reqArchivedPending, reqMissingPending, reqLegacyPending, reqCorrupt]) {
-    await assert.doesNotReject(() => access(path));
+  await access(reqDone);
+  await access(reqMissingPending);
+  assert.deepEqual(await runtime.pruneMaintenance({ now }), { requests: 2, reminders: 0, usage: 0, opens: 0 });
+  await assert.rejects(() => access(reqDone), { code: "ENOENT" });
+  await assert.rejects(() => access(reqMissingPending), { code: "ENOENT" });
+  for (const path of [reqOpenPath, reqClosedPending, reqArchivedPending, reqLegacyPending, reqCorrupt]) {
+    await access(path);
   }
-
-  // There is no finite deadline for permission.after; inactive and legacy facts remain joined.
-  const pruned = await runtime.pruneMaintenance({ now });
-  assert.deepEqual(pruned, { requests: 0, reminders: 0, usage: 0, opens: 0 });
-
-  await assert.doesNotReject(() => access(reqClosedPending));
-  await assert.doesNotReject(() => access(reqArchivedPending));
-  await assert.doesNotReject(() => access(reqMissingPending));
-  await assert.doesNotReject(() => access(reqOpenPath));
-  await assert.doesNotReject(() => access(reqLegacyPending));
-  await assert.doesNotReject(() => access(reqCorrupt));
 
   // Subsequent resolved() still receives preserved request.* facts and executes the resolved rule.
   await runtime.resolved({ agent: openAgent, requestId: "req-open", resolution: { behavior: "allow" } });
@@ -772,6 +765,55 @@ test("pruneMaintenance does not deadlock or delete expired pending request when 
   assert.equal(stored.done, true);
   assert.equal(stored.facts?.["request.command"], "git status");
 });
+
+for (const sameRequest of [true, false]) {
+  test(`resolution queued during final missing-agent lookup ${sameRequest ? "preserves the matching request facts" : "does not block cleanup of another request"}`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-er-missing-late-resolution-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const config = settingsSchema.parse({ enabled: true, hookRules: [
+      { id: "specific", enabled: true, event: "resolved", providers: ["*"],
+        tests: [[{ field: "request.command", op: "equal", value: "git status" }]],
+        actions: [{ type: "note", text: "original-facts" }] },
+      { id: "fallback", enabled: true, event: "resolved", providers: ["*"], actions: [{ type: "note", text: "fallback" }] },
+    ] });
+    const entered = gate(), release = gate();
+    let lookups = 0;
+    const f = makeRuntime(t, dir, config, { refresh: async () => {
+      if (++lookups === 1) return null;
+      if (lookups === 2) {
+        entered.release();
+        await release.waiting;
+        return null; // The in-flight reply predates the late callback.
+      }
+      return { agent: f.snapshot };
+    } });
+    await (f.runtime as unknown as { changes: Promise<void> }).changes;
+    const request = { id: "old", kind: "tool" as const, name: "bash", provider: "codex", input: { command: "git status" } };
+    await f.runtime.permission({ agent: baseAgent, request });
+    const path = join(f.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, request.id])) + ".json");
+    const expired = new Date(Date.now() - 31 * 86400000);
+    await utimes(path, expired, expired);
+    const requestId = sameRequest ? request.id : "other";
+    if (!sameRequest) await f.runtime.permission({ agent: baseAgent, request: { ...request, id: requestId } });
+
+    const maintenance = f.runtime.pruneMaintenance();
+    await Promise.race([entered.waiting, maintenance]);
+    const resolution = f.runtime.resolved({ agent: baseAgent, requestId, resolution: { behavior: "allow" } });
+    release.release();
+    const [result] = await Promise.all([maintenance, resolution]);
+    assert.deepEqual(f.notes, ["original-facts"]);
+    assert.equal(lookups, 2);
+    assert.equal(result.requests, sameRequest ? 0 : 1);
+    if (sameRequest) {
+      const row = JSON.parse(await readFile(path, "utf8"));
+      assert.equal(row.done, true);
+      assert.equal(row.facts["request.command"], "git status");
+      await utimes(path, expired, expired);
+      assert.equal((await f.runtime.pruneMaintenance()).requests, 1, "the completed request can be pruned later");
+    }
+    await assert.rejects(() => access(path), { code: "ENOENT" });
+  });
+}
 
 test("settled request pruning re-verifies inside requestLane after a late resolved callback refreshes the snapshot", async t => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-er-done-mid-read-"));
@@ -1174,3 +1216,282 @@ for (const invalid of [null, false, 0, ""]) {
     assert.deepEqual(JSON.parse(await readFile(path, "utf8")), invalid);
   });
 }
+
+
+test("a delayed close keeps the next open generation and both closes get distinct identities", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-reopen-generation-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = settingsSchema.parse({ hookRules: [
+    { id: "on-close", enabled: true, event: "closed", providers: ["*"], actions: [{ type: "note", text: "closed" }] },
+  ] });
+  const f = makeRuntime(t, dir, config);
+  const path = join(f.eventsDir, "opens", hash(baseAgent.id) + ".json");
+  await f.runtime.opened(baseAgent.id);
+  const first = JSON.parse(await readFile(path, "utf8")).id;
+  const close = f.runtime.closed(baseAgent);
+  const reopen = f.runtime.opened(baseAgent.id);
+  await Promise.all([close, reopen]);
+  const second = JSON.parse(await readFile(path, "utf8")).id;
+  assert.notEqual(second, first);
+  await f.runtime.closed(baseAgent);
+  await assert.rejects(() => access(path), { code: "ENOENT" });
+  assert.deepEqual(f.notes, ["closed", "closed"]);
+});
+
+for (const secondLookup of ["active", "unknown"] as const) {
+  test(`maintenance preserves expired pending request facts when the second lookup is ${secondLookup}`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-er-orphan-race-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const config = settingsSchema.parse({ hookRules: [] });
+    let lookups = 0;
+    const f = makeRuntime(t, dir, config, { refresh: async () => {
+      if (++lookups === 1) return null;
+      if (secondLookup === "unknown") throw new Error("daemon temporarily unavailable");
+      return { agent: f.snapshot };
+    } });
+    const requestId = "pending";
+    const path = join(f.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, requestId])) + ".json");
+    await writeAtomic(path, { agentId: baseAgent.id, requestId, done: false, facts: {} });
+    const expired = new Date(Date.now() - 31 * 86400000);
+    await utimes(path, expired, expired);
+    assert.equal((await f.runtime.pruneMaintenance()).requests, 0);
+    assert.equal(lookups, 2);
+    await access(path);
+  });
+}
+
+
+const generationReminderRules = settingsSchema.parse({ hookRules: [{
+  id: "slow-request", enabled: true, event: "slowRequest", providers: ["*"],
+  tests: [[{ field: "wait.minutes", op: "gte", value: 60 }]],
+  actions: [{ type: "note", text: "slow" }],
+}] });
+const generationRequest = { id: "same-pending-request", kind: "tool" as const, provider: "codex", name: "read" };
+type ReminderTestRuntime = {
+  changes: Promise<void>;
+  timers: Map<string, unknown>;
+  enqueue(agentId: string, run: () => Promise<void>): Promise<void>;
+};
+function generationReminderPath(eventsDir: string, openId: string) {
+  return join(eventsDir, "reminders", hash(JSON.stringify([baseAgent.id, "slowRequest", generationRequest.id, openId])) + ".json");
+}
+
+test("a queued close clears only old reminders when the reopened session reuses the same request ID", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-reminder-reopen-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const f = makeRuntime(t, dir, generationReminderRules);
+  const runtime = f.runtime as unknown as ReminderTestRuntime;
+  await runtime.changes;
+  const opened = join(f.eventsDir, "opens", hash(baseAgent.id) + ".json");
+  await f.runtime.opened(baseAgent.id);
+  const first = generationReminderPath(f.eventsDir, JSON.parse(await readFile(opened, "utf8")).id);
+  await f.runtime.permission({ agent: baseAgent, request: generationRequest });
+  assert.ok(runtime.timers.has(first));
+
+  const release = gate();
+  const ahead = runtime.enqueue(baseAgent.id, () => release.waiting);
+  const close = f.runtime.closed(baseAgent);
+  let next: string;
+  try {
+    await f.runtime.opened(baseAgent.id);
+    next = generationReminderPath(f.eventsDir, JSON.parse(await readFile(opened, "utf8")).id);
+    assert.notEqual(first, next);
+    await f.runtime.permission({ agent: baseAgent, request: generationRequest });
+    assert.ok(runtime.timers.has(next), "new permission lane arms its timer before old close cleanup");
+  } finally {
+    release.release();
+    await Promise.all([ahead, close]);
+  }
+  assert.equal(runtime.timers.has(first), false);
+  await assert.rejects(() => access(first), { code: "ENOENT" });
+  assert.ok(runtime.timers.has(next));
+  await access(next);
+  await f.runtime.resolved({ agent: baseAgent, requestId: generationRequest.id, resolution: { behavior: "allow" } });
+  assert.equal(runtime.timers.has(next), false);
+  await assert.rejects(() => access(next), { code: "ENOENT" });
+});
+
+test("a restart after an interrupted close cannot adopt a legacy reminder into a new open", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-legacy-reopen-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const eventsDir = join(dir, "events");
+  const opened = join(eventsDir, "opens", hash(baseAgent.id) + ".json");
+  const legacy = join(eventsDir, "reminders", hash(JSON.stringify([baseAgent.id, "slowRequest", generationRequest.id])) + ".json");
+  // Old versions wrote plain open markers but no reminder generation. A clock
+  // adjustment can make their timestamps unsuitable for comparing generations.
+  const start = Date.now() + 10_000;
+  await writeAtomic(opened, { id: "old-open", agentId: baseAgent.id, updatedAt: start + 1 });
+  await writeAtomic(legacy, { agent: { id: baseAgent.id }, event: "slowRequest", id: generationRequest.id, start, facts: {} });
+
+  const first = makeRuntime(t, dir, generationReminderRules);
+  const runtime = first.runtime as unknown as ReminderTestRuntime;
+  await runtime.changes;
+  assert.ok(runtime.timers.has(legacy), "an upgrade alone must not invalidate a legacy reminder");
+
+  const entered = gate(), resume = gate();
+  const ahead = runtime.enqueue(baseAgent.id, () => { entered.release(); return resume.waiting; });
+  await entered.waiting;
+  const closing = first.runtime.closed(baseAgent);
+  let current: string;
+  try {
+    await first.runtime.opened(baseAgent.id);
+    current = generationReminderPath(eventsDir, JSON.parse(await readFile(opened, "utf8")).id);
+    await first.runtime.permission({ agent: baseAgent, request: generationRequest });
+    await access(legacy);
+    await access(current);
+  } finally {
+    const stopping = first.runtime.stop();
+    resume.release();
+    await Promise.all([ahead, closing, stopping]);
+  }
+  await access(legacy); // The queued close never reached the reminders directory.
+  const second = makeRuntime(t, dir, generationReminderRules);
+  const restored = second.runtime as unknown as ReminderTestRuntime;
+  await restored.changes;
+  assert.deepEqual([...restored.timers.keys()], [current], "only the new generation is armed");
+  await assert.rejects(() => access(legacy), { code: "ENOENT" });
+  await access(current);
+});
+
+test("the current reminder generation survives a daemon restart without an interactive reopen", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-reminder-restart-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const first = makeRuntime(t, dir, generationReminderRules);
+  await (first.runtime as unknown as ReminderTestRuntime).changes;
+  await first.runtime.opened(baseAgent.id);
+  await first.runtime.permission({ agent: baseAgent, request: generationRequest });
+  const opened = join(first.eventsDir, "opens", hash(baseAgent.id) + ".json");
+  const reminder = generationReminderPath(first.eventsDir, JSON.parse(await readFile(opened, "utf8")).id);
+  await Promise.all([first.runtime.stop(), first.runner.stop(), first.controller.dispose()]);
+
+  const second = makeRuntime(t, dir, generationReminderRules);
+  const runtime = second.runtime as unknown as ReminderTestRuntime;
+  await runtime.changes;
+  assert.ok(runtime.timers.has(reminder), "reload restores the same generation");
+  await second.runtime.closed(baseAgent);
+  assert.equal(runtime.timers.has(reminder), false);
+  await assert.rejects(() => access(reminder), { code: "ENOENT" });
+});
+
+test("restoring existing reminders does not wait for a blocked orphan lookup in maintenance", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-independent-restore-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const began = gate(), release = gate();
+  let lookups = 0;
+  const f = makeRuntime(t, dir, generationReminderRules, { refresh: async () => {
+    lookups++;
+    began.release();
+    await release.waiting;
+    return null;
+  } });
+  const runtime = f.runtime as unknown as ReminderTestRuntime;
+  await runtime.changes;
+  const orphan = join(f.eventsDir, "requests", hash(JSON.stringify(["old-agent", "old-request"])) + ".json");
+  const reminder = join(f.eventsDir, "reminders", hash(JSON.stringify([baseAgent.id, "slowRequest", "live-request"])) + ".json");
+  await writeAtomic(orphan, { agentId: "old-agent", requestId: "old-request", done: false, facts: {} });
+  await writeAtomic(reminder, { agent: { id: baseAgent.id }, event: "slowRequest", id: "live-request", start: Date.now(), facts: {} });
+  const expired = new Date(Date.now() - 31 * 86400000);
+  await utimes(orphan, expired, expired);
+  let maintenance: ReturnType<EventRuntime["pruneMaintenance"]> | undefined;
+  try {
+    f.runtime.settingsChanged(generationReminderRules);
+    await until(() => runtime.timers.has(reminder));
+    assert.equal(lookups, 0, "restoring settings does not query old permission snapshots");
+
+    maintenance = f.runtime.pruneMaintenance();
+    await Promise.race([began.waiting, maintenance]);
+    assert.equal(lookups, 1);
+    f.runtime.settingsChanged(generationReminderRules);
+    await runtime.changes;
+    assert.ok(runtime.timers.has(reminder));
+    await access(orphan); // Maintenance is genuinely still waiting for its daemon response.
+  } finally {
+    release.release();
+    await maintenance;
+  }
+  await assert.rejects(() => access(orphan), { code: "ENOENT" });
+});
+
+test("unreadable open markers defer restored reminders until a matching generation is verified", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-marker-retry-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const first = makeRuntime(t, dir, generationReminderRules);
+  await (first.runtime as unknown as ReminderTestRuntime).changes;
+  await first.runtime.opened(baseAgent.id);
+  await first.runtime.permission({ agent: baseAgent, request: generationRequest });
+  const opened = join(first.eventsDir, "opens", hash(baseAgent.id) + ".json");
+  const marker = JSON.parse(await readFile(opened, "utf8"));
+  const path = generationReminderPath(first.eventsDir, marker.id);
+  await Promise.all([first.runtime.stop(), first.runner.stop(), first.controller.dispose()]);
+  const due = { ...JSON.parse(await readFile(path, "utf8")), start: Date.now() - 61 * 60000 };
+  await writeAtomic(path, due);
+  await writeFile(opened, "{");
+
+  const second = makeRuntime(t, dir, generationReminderRules);
+  second.snapshot.pendingPermissions = [generationRequest];
+  const runtime = second.runtime as unknown as ReminderTestRuntime;
+  await runtime.changes;
+  await access(path);
+  assert.ok(runtime.timers.has(path), "a retry is scheduled, not an unverified dispatch");
+  for (const invalid of [{ id: 0 }, { ...marker, agentId: "another-session" }, { ...marker, generationBoundReminders: "invalid" }]) {
+    await writeAtomic(opened, invalid);
+    second.runtime.settingsChanged();
+    await runtime.changes;
+    await access(path);
+    assert.ok(runtime.timers.has(path));
+  }
+  assert.deepEqual(second.notes, []);
+  await writeAtomic(opened, marker);
+  second.runtime.settingsChanged();
+  await runtime.changes;
+  await until(async () => second.notes.length === 1 && (await readdir(join(first.eventsDir, "reminders"))).length === 0);
+  assert.deepEqual(second.notes, ["slow"]);
+});
+
+test("a marker read error just before dispatch retries instead of deleting a verified reminder", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-marker-dispatch-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const events = join(dir, "events");
+  const opened = join(events, "opens", hash(baseAgent.id) + ".json");
+  const marker = { id: "current", agentId: baseAgent.id, updatedAt: Date.now() };
+  const path = generationReminderPath(events, marker.id);
+  await writeAtomic(opened, marker);
+  await writeAtomic(path, { agent: { id: baseAgent.id }, event: "slowRequest", id: generationRequest.id,
+    openId: marker.id, start: Date.now() - 61 * 60000, facts: {} });
+  let lookups = 0;
+  const snapshot = { ...baseAgent, status: "idle", pendingPermissions: [generationRequest],
+    activeTurn: null, archivedAt: null } as unknown as PaseoAgent;
+  const f = makeRuntime(t, dir, generationReminderRules, { refresh: async () => {
+    if (++lookups === 1) await writeFile(opened, "{");
+    return { agent: snapshot };
+  } });
+  const runtime = f.runtime as unknown as ReminderTestRuntime;
+  await runtime.changes;
+  await until(() => lookups > 0 && runtime.timers.has(path));
+  assert.deepEqual(f.notes, []);
+  await access(path);
+  await writeAtomic(opened, marker);
+  f.runtime.settingsChanged();
+  await runtime.changes;
+  await until(() => f.notes.length > 0);
+  assert.deepEqual(f.notes, ["slow"]);
+});
+
+test("a missing or superseded open marker still invalidates a generation-bound reminder", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-marker-mismatch-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const replaced of [false, true]) {
+    const workspace = join(dir, replaced ? "replaced" : "missing");
+    const events = join(workspace, "events");
+    if (replaced) await writeAtomic(join(events, "opens", hash(baseAgent.id) + ".json"),
+      { id: "new", agentId: baseAgent.id, updatedAt: Date.now() });
+    const path = generationReminderPath(events, "old");
+    await writeAtomic(path, { agent: { id: baseAgent.id }, event: "slowRequest", id: generationRequest.id,
+      openId: "old", start: Date.now(), facts: {} });
+    const f = makeRuntime(t, workspace, generationReminderRules);
+    const runtime = f.runtime as unknown as ReminderTestRuntime;
+    await runtime.changes;
+    assert.equal(runtime.timers.has(path), false);
+    await assert.rejects(() => access(path), { code: "ENOENT" });
+  }
+});

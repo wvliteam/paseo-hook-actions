@@ -23,7 +23,7 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - run: npm ci --replace-registry-host=always --registry=https://registry.npmjs.org
+      - run: npm ci
       - run: npm run typecheck
       - run: npm test
       - run: npm run build:preview
@@ -65,8 +65,35 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  publish:
+  minimum-paseo:
     needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-package
+          path: output/releases/
+      - name: Check release on the minimum supported daemon
+        run: |
+          minimum=$(node -p 'require("./paseo-plugin.json").requirements.paseo.replace(/^>=/, "")')
+          [[ "$minimum" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          npm install --prefix "$RUNNER_TEMP/paseo" --no-audit --no-fund "@getpaseo/cli@$minimum"
+          export PATH="$RUNNER_TEMP/paseo/node_modules/.bin:$PATH"
+          paseo --version
+          npm run test:package
+          npm run test:smoke
+
+  publish:
+    needs: [verify, minimum-paseo]
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
