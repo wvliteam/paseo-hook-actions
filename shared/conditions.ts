@@ -45,7 +45,10 @@ export function escapeRegex(value: string): string {
   return [...value].map(char => "\\^$.*+?()[]{}|".includes(char) ? "\\" + char : char).join("");
 }
 
-export function matchConditions(groups: RuleCondition[][], provider: string, message: string, codes: string[], facts: Facts = {}): boolean {
+export function matchConditions(
+  groups: RuleCondition[][], provider: string, message: string, codes: string[], facts: Facts = {},
+  candidates: readonly { message: string; codes: string[] }[] = [{ message, codes }],
+): boolean {
   return groups.some(group => group.every(condition => {
     if (!legacyFields.includes(condition.field)) return testPredicate(condition, facts, "failed");
     if (condition.op === "exists" || condition.op === "not_exists") {
@@ -74,7 +77,19 @@ export function matchConditions(groups: RuleCondition[][], provider: string, mes
     }
     if (typeof target !== "string") return false;
     // Providers may wrap an error code in plain text instead of a structured code property.
-    const tokenCode = condition.field === "error.code" && (condition.op === "equal" || condition.op === "not_equal") &&
+    if (condition.field === "error.code" && condition.op === "not_equal") {
+      // Veto on any evidence from this same failure, even if a shorter wrapper
+      // by itself would have satisfied the inequality. Absence is not inequality.
+      for (const key of ["error.code", "outcome.error.code", "error.message"]) {
+        const { status } = readField("failed", key, facts);
+        if (status === "invalid" || status === "unavailable") return false;
+      }
+      const token = new RegExp("(^|[^a-zA-Z0-9_])" + escapeRegex(target) + "($|[^a-zA-Z0-9_])");
+      return candidates.every(({ message, codes }) => typeof message === "string" && !token.test(message.slice(0, 65536)) &&
+        Array.isArray(codes) && codes.every(code => typeof code === "string" && code.length > 0 && code !== target)) &&
+        candidates.some(candidate => candidate.codes.length > 0);
+    }
+    const tokenCode = condition.field === "error.code" && condition.op === "equal" &&
       new RegExp("(^|[^a-zA-Z0-9_])" + escapeRegex(target) + "($|[^a-zA-Z0-9_])").test(message.slice(0, 65536));
     const values = condition.field === "error.code" ? [...codes, ...(tokenCode ? [target] : [])] :
       condition.field === "provider" ? [provider] : [message.slice(0, 65536)];

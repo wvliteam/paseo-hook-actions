@@ -698,6 +698,44 @@ test("unknown run versions and malformed ownership data stop pruning before dele
   }
 });
 
+
+test("pruning rejects unmigratable executions before changing receipts, runs or the previous ledger", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-unmigratable-run-"));
+  const runner = new HookRunner(new Store(directory), async () => startedConfig, () => false);
+  const agent = "unmigratable";
+  const root = join(directory, "hooks", hash(agent));
+  const path = join(root, "runs", "old.json");
+  const good = join(root, "runs", "good.json");
+  const receipt = join(root, "messages", "receipt.json");
+  const ledger = join(root, "dedup.json");
+  try {
+    await writeAtomic(ledger, { "previous-id": { event: "started", ruleId: "previous-rule", at: 1 } });
+    const previousLedger = await readFile(ledger, "utf8");
+    await writeAtomic(good, makeExec("good", "confirmed", 2));
+    for (const fields of [{ ruleId: "" }, { ruleId: "r".repeat(129) }, { id: "" }, { id: "x".repeat(257) }]) {
+      await writeAtomic(path, { ...makeExec("old", "confirmed", 1), ...fields });
+      await writeAtomic(receipt, { execution: "old" });
+      await utimes(receipt, 1, 1);
+      await assert.rejects(runner.pruneHistory(agent), DedupLedgerError);
+      assert.equal(await readFile(ledger, "utf8"), previousLedger);
+      await access(good);
+      await access(path);
+      await access(receipt);
+    }
+    await writeAtomic(path, makeExec("old", "confirmed", 1));
+    const result = await runner.pruneHistory(agent);
+    assert.equal(result.messages, 1);
+    assert.equal(result.runs, 2);
+    assert.deepEqual(JSON.parse(await readFile(ledger, "utf8")), {
+      version: 2,
+      executions: { "previous-id": "previous-rule", good: "r-started", old: "r-started" },
+    });
+  } finally {
+    await runner.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("fresh execution receipt protects accepted execution from pruning, and missing record on late turn() is handled safely", async () => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-retention-receipt-"));
   try {

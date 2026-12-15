@@ -46,9 +46,9 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
         page.entries.some(entry => entry.seqEnd > c.origin.seq && latestInput([entry]) && !messageIds(entry).some(id => prior.has(id)))) {
       throw new Error("已出现新的外部输入或时间线变化");
     }
-    const latest = await c.current();
-    if (!latest?.enabled || signal.aborted) throw new Error("会话、预算或规则已变更");
-    return { page, current: latest };
+    // Never wait on settings *after* the final snapshot and timeline fence.
+    if (signal.aborted) throw new Error("会话、预算或规则已变更");
+    return { page, current };
   };
 
   let release = owned;
@@ -57,6 +57,19 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
   let finishStep: ReturnType<typeof startStepTimer> | undefined;
   const stop = async (error: unknown) => {
     finishStep?.();
+    if (step.submission === "accepted") {
+      // A failed write cannot undo a confirmed side effect. Don't let the
+      // compact worker write over a continuation that already owns this row.
+      if (row.deliveryId !== step.deliveryId) return;
+      const done = index + 1 === c.actions.length;
+      row.state = done ? "confirmed" : "settled";
+      row.reason = done ? step.state : "当前动作已完成，已停止后续步骤";
+      tracker.cancelFor(agent, row);
+      // Retry storage, not delivery. If storage is still unavailable, leave
+      // the pre-dispatch record (or an already-renamed result) intact.
+      await c.save(row).catch(() => console.error("Unable to persist completed success action", { executionId: row.id, stepId: step.stepId }));
+      return;
+    }
     row.state = error instanceof DeliveryUncertain ? "uncertain"
       : error instanceof ActionFailed ? "failed" : signal.aborted ? "canceled" : "skipped";
     row.reason = error instanceof Error ? error.message : "成功规则执行中止";
@@ -64,7 +77,7 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
     else delete step.submission;
     if (error instanceof ActionFailed) step.failed = true;
     step.state = error instanceof DeliveryUncertain || error instanceof ActionFailed ? row.reason : "未提交";
-    tracker.cancelNext(agent);
+    tracker.cancelFor(agent, row);
     await c.save(row);
   };
   try {
@@ -106,12 +119,12 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
         } catch (error) {
           model.attempts = model.attempts.filter(a => a !== reservation);
           delete step.submission;
-          tracker.close(agent, row.id);
+          tracker.close(agent, row.id, delivery);
           throw error;
         }
         if (index + 1 < c.actions.length) {
           const next = index + 1;
-          tracker.continueAfter(agent, delivery, (m, r) => c.runForAgent(s => runSuccessChain(c, m, r, next, s)));
+          tracker.continueAfter(agent, row.id, delivery, (m, r) => c.runForAgent(s => runSuccessChain(c, m, r, next, s)));
         }
         keepPending = true;
         row.prompt.submittedAt = Date.now();
@@ -123,7 +136,6 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
           await c.save(row); return;
         }
         recordPromptDuration(row, step);
-        keepPending = false; tracker.close(agent, row.id);
         step.state = "SDK 已接收，未等待轮次结束";
       } else if (isCompactAction(action)) {
         const compact = c.compact;
@@ -159,6 +171,11 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
         if (action.type === "notify" && action.maxPerHour !== undefined && !await c.reserveNotify(action.maxPerHour)) {
           throw new Error(NOTIFY_QUOTA_EXCEEDED);
         }
+        // As with compact, a process can stop after invoking the host or
+        // Webhook but before saving its result. Record uncertainty before I/O.
+        step.submission = "unknown";
+        await c.save(row);
+        if (signal.aborted || !await c.current() || signal.aborted) throw new Error("已停止尚未提交的自动动作");
         finishStep = startStepTimer(step);
         step.state = await performSessionUpdate(action, {
           session, delivery, config: current, signal, event: "completed", agentId: agent,
@@ -171,9 +188,20 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
       row.reason = step.state;
       row.state = index === c.actions.length - 1 ? "confirmed" : "pending";
       await c.save(row);
+      if (keepPending) {
+        // Only the final accepted-only prompt reaches here. Release after durable ACK.
+        keepPending = false;
+        tracker.close(agent, row.id, delivery);
+      }
     }
   } catch (error) {
-    await stop(error);
+    if (keepPending) {
+      // The SDK was invoked. A failed journal write does not undo delivery. Keep the
+      // reservation and watcher; if this write fails too, the pre-send "unknown" stands.
+      row.state = "pending";
+      row.reason = step.state = "提交结果保存失败，等待轮次核对";
+      await c.save(row).catch(() => {});
+    } else await stop(error);
   } finally {
     try {
       if (!keepPending && model.pending === row.id) { model.pending = null; await tracker.saveModel(agent, model); }

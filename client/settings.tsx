@@ -14,7 +14,7 @@ import { actionLabels } from "./action-parameters";
 import { ActionTemplatePanel } from "./action-template-panel";
 import { catalogState } from "./catalog-state";
 import { useExecutionGuardSettings } from "./execution-guards";
-import { draftActions, eventFromRecovery, hookDraftIssues, recoveryDraftActions, recoveryFromEvent, stepIssue } from "./hook-draft";
+import { blankRecoveryFromEvent, draftActions, eventFromRecovery, hookDraftIssues, recoveryDraftActions, recoveryFromEvent, stepIssue } from "./hook-draft";
 import {
   buildRulePresetDraft,
   collectRuleIds,
@@ -66,6 +66,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const library = catalogState<typeof templateLibrarySchema>(useSettings(actionTemplates), viewTemplates);
   const templates = useMemo(() => library.status === "ready" ? library.values.templates : [],
     [library.status, library.status === "ready" ? library.revision : null]);
+  const targetDependenciesKnown = library.status === "ready" && !library.unavailable?.length && !settings.unavailable?.length;
   const toast = useToast();
   const [activeTab, setActiveTab] = useState<SettingsTab>("rules");
   const [timingCategory, setTimingCategory] = useState<RuleTimingCategory>("all");
@@ -77,6 +78,9 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [actionListsOpen, setActionListsOpen] = useState(false);
   const [targetEdit, setTargetEdit] = useState<{ targets: Target[]; revision: string } | null>(null);
   const [targetError, setTargetError] = useState("");
+  const [saveOrigin, setSaveOrigin] = useState<"rules" | "targets">("rules");
+  const [savingTargetDialog, setSavingTargetDialog] = useState(false);
+  const savingTargets = useRef(false);
   const [dryOpen, setDryOpen] = useState(false);
   const [importExportOpen, setImportExportOpen] = useState(false);
   const [sample, setSample] = useState<RuleSample>({ provider: "codex", error: { code: "session_turn_limit_exceeded", message: "" } });
@@ -92,7 +96,8 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [newHook, setNewHook] = useState<HookRule | null>(null);
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
   const newEventDrafts = useRef(new Map<HookEvent, { rule: HookRule; initial?: HookRule; blocked: string[] }>());
-  const failedDraft = useRef({ edited: false, enabledEdited: false, blocked: [] as string[] });
+  const failedDraft = useRef<{ edited: boolean; enabledEdited: boolean; providers?: string[]; blocked: string[] }>(
+    { edited: false, enabledEdited: false, blocked: [] });
   const [blockedItems, setBlockedItems] = useState<string[]>([]);
   const [newRuleError, setNewRuleError] = useState("");
   const [editRuleError, setEditRuleError] = useState("");
@@ -263,10 +268,11 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const revisionConflict = !!(isEditing && draftBase && draftBase.revision !== settings.revision);
   const saveRules = async () => {
     if (savingRules.current || settings.saving || !draftBase || revisionConflict) return;
-    const parsed = validateRuleSettings({ ...draftBase.values, ...hookDraft, rules: rulesDraft }, templates, settings.values, reservedRuleIds, settings.protectedActionListIds);
+    const parsed = validateRuleSettings({ ...draftBase.values, ...hookDraft, rules: rulesDraft }, templates, settings.values, reservedRuleIds, settings.protectedActionListIds, targetDependenciesKnown);
     if (!parsed.values) { setRulesError(parsed.error); return; }
     setRulesError("");
     savingRules.current = true;
+    executionGuards?.clearSaveStatus();
     try {
       if (await settings.save(parsed.values, draftBase.revision)) {
         setIsEditing(false);
@@ -274,6 +280,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       }
     } finally {
       savingRules.current = false;
+      setSaveOrigin("rules");
     }
   };
 
@@ -363,7 +370,9 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         failedDraft.current.edited = true;
       } else {
         if (newHook && !failedDraft.current.edited) {
-          setNewRuleDraft({ ...newRuleDraft, displayName: newHook.displayName, description: newHook.description });
+          setNewRuleDraft(blankRecoveryFromEvent(newHook, newRuleDraft));
+          failedDraft.current.providers = newHook.providers;
+          failedDraft.current.enabledEdited = true;
         }
         setBlockedItems(failedDraft.current.blocked);
       }
@@ -379,6 +388,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         blank.displayName = (newHook ?? newRuleDraft).displayName;
         blank.description = (newHook ?? newRuleDraft).description;
         if (!newHook && failedDraft.current.enabledEdited) blank.enabled = newRuleDraft.enabled;
+        if (!newHook && failedDraft.current.providers) blank.providers = failedDraft.current.providers;
         if (newHook) Object.assign(blank, { enabled: newHook.enabled, workspaceIds: newHook.workspaceIds, providers: newHook.providers });
         newEventDrafts.current.set(value, { rule: blank, initial: blank, blocked: [] });
         setNewHook(blank);
@@ -541,22 +551,30 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   };
 
   const saveTargets = async () => {
-    if (!targetEdit || settings.saving) return;
-    const removedTarget = templates.find(({ action }) => {
-      if (!("target" in action) || !action.target) return false;
-      const matches = (target: Target) => target.id === action.target && target.kind === (action.type === "notify" ? "webhook" : "mcp");
-      return settings.values.targets.some(matches) && !targetEdit.targets.some(matches);
-    });
-    if (removedTarget) { setTargetError(tx("已保存动作「") + removedTarget.name + tx("」正在使用此目标，请先更换该动作的目标。")); return; }
-    const result = validateRuleSettings({ ...settings.values, targets: targetEdit.targets }, templates, settings.values, reservedRuleIds);
+    if (!targetEdit || settings.saving || savingTargets.current || library.status !== "ready") return;
+    const result = validateRuleSettings({ ...settings.values, targets: targetEdit.targets }, templates, settings.values,
+      reservedRuleIds, settings.protectedActionListIds, targetDependenciesKnown);
     if (!result.values) { setTargetError(result.error); return; }
-    if (await settings.save(result.values, targetEdit.revision)) {
-      setTargetEdit(null);
-      toast.show(tx("目标已保存"), { variant: "success" });
-    } else setTargetError(tx("目标保存失败，请重新打开并核对当前配置。"));
+    savingTargets.current = true;
+    setSaveOrigin("targets");
+    setSavingTargetDialog(true);
+    executionGuards?.clearSaveStatus();
+    try {
+      if (await settings.save(result.values, targetEdit.revision)) {
+        setTargetEdit(null);
+        toast.show(tx("目标已保存"), { variant: "success" });
+      } else setTargetError(tx("目标保存失败，请重新打开并核对当前配置。"));
+    } catch (error) {
+      setTargetError(error instanceof Error && error.message ? error.message : tx("目标保存失败，请重新打开并核对当前配置。"));
+    } finally {
+      savingTargets.current = false;
+      setSavingTargetDialog(false);
+    }
   };
 
-  const activeError = rulesError ? builtin(rulesError) : settings.saveError ? String(settings.saveError) : "";
+  // The host exposes a shared saveError; closing a modal does not clear it.
+  const activeError = rulesError ? builtin(rulesError)
+    : saveOrigin === "rules" && settings.saveError && !executionGuards?.ownsSaveStatus ? String(settings.saveError) : "";
   const targetsChanged = isEditing && draftBase && JSON.stringify(hookDraft.targets) !== JSON.stringify(draftBase.values.targets);
 
   const draftChangeCount = changes.length + (targetsChanged ? 1 : 0);
@@ -684,7 +702,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             targets={settings.values.targets}
             theme={theme}
             compact={compactRules}
-            disabled={editingSessionActive || settings.saving}
+            disabled={editingSessionActive || settings.saving || library.status !== "ready"}
             blockedByDraft={editingSessionActive}
             onManage={() => { setTargetError(""); setTargetEdit({ targets: settings.values.targets, revision: settings.revision }); }}
           />
@@ -755,8 +773,10 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         theme={theme} compact={layout.compact} disabled={settings.saving || library.status !== "ready"}
         change={actionLists => updateExtras({ actionLists })} close={() => setActionListsOpen(false)} />}
 
-      <TargetsModal state={targetEdit} error={builtin(targetError || "")} disabled={settings.saving} theme={theme} compact={layout.compact}
-        change={targets => { setTargetError(""); setTargetEdit(current => current && { ...current, targets }); }} close={() => setTargetEdit(null)} save={() => void saveTargets()} />
+      <TargetsModal state={targetEdit} error={library.status === "ready" ? builtin(targetError || "") : tx("动作库暂不可用，恢复后才能保存目标。")}
+        disabled={settings.saving || library.status !== "ready"} saving={savingTargetDialog} theme={theme} compact={layout.compact}
+        change={targets => { if (!savingTargets.current) { setTargetError(""); setTargetEdit(current => current && { ...current, targets }); } }}
+        close={() => { if (!savingTargets.current) setTargetEdit(null); }} save={() => void saveTargets()} />
       <DraftPreviewModal open={dryOpen} libraryReady={library.status === "ready"} config={config} templates={templates} sample={sample} change={setSample} onOpenChange={setDryOpen} theme={theme} compact={layout.compact} />
       {importExportOpen && draftBase && <RuleImportExportModal
         open

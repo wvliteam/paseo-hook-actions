@@ -61,18 +61,21 @@ export class HistoryLedger {
     const ledger = await this.readDedup(agentDir);
     let changed = false;
     for (const entry of entries) {
-      if (RESERVED_KEYS.has(entry.id)) continue;
+      if (!entry.id.length || entry.id.length > 256 || RESERVED_KEYS.has(entry.id) ||
+          !entry.ruleId.length || entry.ruleId.length > 128) throw new DedupLedgerError();
       if (!Object.hasOwn(ledger, entry.id)) {
         ledger[entry.id] = { ruleId: entry.ruleId };
         changed = true;
       }
     }
-    if (changed) await this.writeDedup(agentDir, ledger);
+    if (changed || Object.values(ledger).some(entry => Object.hasOwn(entry, "event"))) await this.writeDedup(agentDir, ledger);
   }
   private writeDedup(agentDir: string, ledger: DedupLedger) {
     // Only membership and the winning rule are used after detailed logs are retired. Never expire these facts.
     const executions = Object.fromEntries(Object.entries(ledger).map(([id, entry]) => [id, entry.ruleId]));
-    return writeAtomic(this.dedupPath(agentDir), { version: 2, executions });
+    const next = { version: 2, executions };
+    if (!compactLedgerSchema.safeParse(next).success) throw new DedupLedgerError();
+    return writeAtomic(this.dedupPath(agentDir), next);
   }
   /** Maintenance also compacts existing legacy ledgers when no additional execution is retired. */
   async compactDedup(agentDir: string) {

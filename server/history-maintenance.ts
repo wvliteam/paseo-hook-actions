@@ -148,7 +148,7 @@ export class HistoryMaintenance {
       const historyDir = join(this.store.directory, "history", agentHash);
 
       // Validate dedup ledger BEFORE any deletion (messages, runs, or history) so a corrupted ledger leaves all files untouched.
-      await this.ledger.compactDedup(agentDir);
+      await this.ledger.readDedup(agentDir);
       await this.ledger.readAutomatic(agentDir);
 
       const pendingModelId = await this.store.pendingModel(agentHash);
@@ -184,9 +184,9 @@ export class HistoryMaintenance {
         if (record.state === "pending" || record.state === "uncertain") activeExecutionIds.add(record.id);
       }
 
-      // Step 2: Prune expired message receipts (skipping receipts for active/pending executions) and collect still-live execution references.
+      // Step 2: Plan expired message receipts, but keep them until every run selected for migration can be recorded.
       const referencedExecutionIds = new Set<string>();
-      let removedMessages = 0;
+      const expiredReceipts: string[] = [];
       const msgFiles = await readdir(messagesDir).catch((e: NodeJS.ErrnoException) => { if (e.code === "ENOENT") return [] as string[]; throw e; });
       for (const file of msgFiles) {
         if (!file.endsWith(".json")) continue;
@@ -204,8 +204,7 @@ export class HistoryMaintenance {
         const execRef = "execution" in owner ? owner.execution : null;
         const expired = !!info && info.mtimeMs < receiptCutoff;
         if (expired && (!execRef || !activeExecutionIds.has(execRef))) {
-          await rm(path, { force: true });
-          removedMessages++;
+          expiredReceipts.push(path);
         } else if (execRef) {
           referencedExecutionIds.add(execRef);
         }
@@ -223,10 +222,12 @@ export class HistoryMaintenance {
         await this.ledger.recordDedup(agentDir, toPruneRuns.map(({ record }) => ({
           id: record.id, ruleId: record.ruleId, event: record.event, at: record.updatedAt,
         })));
-        for (const entry of toPruneRuns) {
-          await rm(entry.path, { force: true });
-        }
+      } else {
+        await this.ledger.compactDedup(agentDir);
       }
+      for (const path of expiredReceipts) await rm(path, { force: true });
+      const removedMessages = expiredReceipts.length;
+      for (const entry of toPruneRuns) await rm(entry.path, { force: true });
 
       // Step 4: Prune recovery display history/ (recovery idempotency lives in Journal.processed, not history/).
       const historyEntries = await inspectRuns(historyDir);

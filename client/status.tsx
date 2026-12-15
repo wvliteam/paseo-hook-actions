@@ -159,7 +159,10 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
       // An empty inspect gets a fresh timestamp without reading a newer journal record.
       const provisional = value.phase === "idle";
       if (live && live !== statusAtStart && (provisional || value.updatedAt === live.updatedAt)) return live;
-      const authoritative = (!!value.workflowId || provisionalAck.current) && live === statusAtStart;
+      // inspect() may fall back from a completed prompt to an older incident.
+      // Timestamps order updates within an incident, not the server's choice of incident.
+      const authoritative = live === statusAtStart && (!!value.workflowId || provisionalAck.current ||
+        (!!live && live.incidentId !== value.incidentId));
       if (!authoritative && live && value.updatedAt < live.updatedAt) return live;
       provisionalAck.current = false;
       return value;
@@ -186,7 +189,8 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
       const retryAck = kind === "retry" && value.phase === "checking";
       const provisional = value.phase === "idle" || retryAck;
       if (live && live !== statusAtStart && (provisional || value.updatedAt === live.updatedAt)) return;
-      const authoritative = (!!value.workflowId || (kind === "inspect" && provisionalAck.current)) && live === statusAtStart;
+      const authoritative = live === statusAtStart && (!!value.workflowId || (kind === "inspect" &&
+        (provisionalAck.current || (!!live && live.incidentId !== value.incidentId))));
       commitStatus(value, authoritative, retryAck);
       if (kind !== "inspect") void queryClient.invalidateQueries({ queryKey: historyQueryKey });
     },

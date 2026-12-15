@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import type { PaseoAgent } from "@getpaseo/client";
 import { Controller } from "../server/controller";
 import { Store } from "../server/store";
+import { Inbox } from "../server/recovery";
 import { settingsSchema } from "../shared/contracts";
 import type { Entry, Live, Page, Session } from "../server/types";
 
@@ -45,30 +46,40 @@ test("threshold compact requires non-automatic completion", async t => {
   assert.deepEqual(f.sent, ["/compact"]);
 });
 
-for (const mode of ["same-page-error", "settlement-error", "foreign-agent", "turn-canceled", "stream-reset", "final-busy", "final-config"] as const) {
+for (const mode of ["same-page-error", "foreign-agent", "turn-canceled", "stream-reset", "final-busy", "final-config"] as const) {
   test(`threshold compact cannot confirm after ${mode}`, async t => {
     const f = await fixture(t);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    t.after(() => { if (timer) clearTimeout(timer); });
     f.onSend(() => {
       f.add({ type: "compaction", trigger: "manual", status: "completed" });
-      const interrupt = () => {
-        if (mode === "same-page-error" || mode === "settlement-error") f.add({ type: "error", message: "compact failed" });
-        if (mode === "foreign-agent") f.add({ type: "tool_call", callId: "paseo-agent-message:foreign", name: "agent_message", status: "completed",
-          error: null, detail: { type: "plain_text", text: "new task" }, agentMessage: { event: "message", sender: { id: "foreign" }, text: "new task" } });
-        if (mode === "turn-canceled") f.emit({ type: "turn_canceled", provider: "codex", reason: "stop" });
-        if (mode === "stream-reset") f.emit({ type: "replacement", epoch: "new" });
-        if (mode === "final-busy") f.agent.status = "running";
-        if (mode === "final-config") f.agent.cwd = "/different";
-      };
-      if (mode === "settlement-error") timer = setTimeout(interrupt, 5);
-      else interrupt();
+      if (mode === "same-page-error") f.add({ type: "error", message: "compact failed" });
+      if (mode === "foreign-agent") f.add({ type: "tool_call", callId: "paseo-agent-message:foreign", name: "agent_message", status: "completed",
+        error: null, detail: { type: "plain_text", text: "new task" }, agentMessage: { event: "message", sender: { id: "foreign" }, text: "new task" } });
+      if (mode === "turn-canceled") f.emit({ type: "turn_canceled", provider: "codex", reason: "stop" });
+      if (mode === "stream-reset") f.emit({ type: "replacement", epoch: "new" });
+      if (mode === "final-busy") f.agent.status = "running";
+      if (mode === "final-config") f.agent.cwd = "/different";
     });
     await assert.rejects(f.run());
     assert.equal(f.sent.length, 1);
     assert.equal(f.listeners.size, 0);
   });
 }
+
+test("threshold compact rejects an error injected at the first wait after completion", async t => {
+  const f = await fixture(t);
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let settlementWaits = 0;
+  t.mock.method(Inbox.prototype, "waitForChange", async function (this: Inbox) {
+    assert.equal(this.compactEndedAt, now);
+    assert.equal(++settlementWaits, 1);
+    f.add({ type: "error", message: "compact failed while settling" });
+  });
+  await assert.rejects(f.run(), /压缩期间出现错误或取消/);
+  assert.equal(settlementWaits, 1);
+  assert.deepEqual(f.sent, ["/compact"]);
+  assert.equal(f.listeners.size, 0);
+});
 
 test("threshold compact waits for settlement and releases its subscription", async t => {
   const f = await fixture(t);

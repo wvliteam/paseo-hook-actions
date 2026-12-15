@@ -1,6 +1,6 @@
 import { resolveShortcutSettings, shortcutIdFor, type ActionTemplate, type ShortcutIssue } from "../shared/action-templates";
 import { settingsSchema, type RecoverySettings } from "../shared/contracts";
-import { targetSchema, type HookConfig } from "../shared/hook-actions";
+import { findActionTarget, targetSchema, type HookConfig } from "../shared/hook-actions";
 import { actionListCopy } from "./action-list-state";
 import { storedTargetSignature } from "./webhook-test-guard";
 
@@ -53,7 +53,20 @@ export function validateRuleSettings(
   saved: RecoverySettings,
   reservedRuleIds: readonly string[] = [],
   protectedActionListIds: readonly string[] = [],
+  targetDependenciesKnown = true,
 ) {
+  // Both ID and kind belong to a target's identity. Check removals only:
+  // repairing a connection must remain possible without fixing unrelated legacy entries.
+  const removed = saved.targets.filter(old => !config.targets.some(next => next.id === old.id && next.kind === old.kind));
+  if (removed.length) {
+    if (!targetDependenciesKnown) return { error: "无法核对全部动作依赖，暂不能删除目标或更改其标识和种类。" };
+    const entry = entries.find(({ action }) => findActionTarget(action, removed));
+    if (entry) return { error: "已保存动作「" + entry.name + "」正在使用此目标，请先更换该动作的目标。" };
+    // Rule validation does not visit unused chains. A named step's stored
+    // copy may be stale; only its current definition above owns its target.
+    const list = config.actionLists.find(list => list.actions.some(action => !action.shortcutId && findActionTarget(action, removed)));
+    if (list) return { error: "动作链「" + list.name + "」正在使用此目标，请先更换该动作链的目标。" };
+  }
   for (const target of config.targets) {
     // Let an unchanged legacy target survive edits to other settings.
     const previous = saved.targets.find(item => item.id === target.id);

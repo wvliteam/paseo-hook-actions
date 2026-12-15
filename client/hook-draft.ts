@@ -87,6 +87,23 @@ export function recoveryDraftActions(rule: RecoveryRule, lists: ActionList[]) {
   return rule.actionListId ? (lists.find(list => list.id === rule.actionListId)?.actions.filter(recoveryAction) ?? []) : rule.actions;
 }
 
+function failureScope(rule: HookRule, groups: RuleCondition[][]) {
+  const { id, displayName, description, definitionVersion, enabled, workspaceIds, providers } = rule;
+  // Conditional failure rules ignore the legacy providers array. Include the
+  // scope in every OR group; an empty selection must stay visibly invalid.
+  const scope: RuleCondition[] = providers.includes("*") ? [] : [providers.length > 1
+    ? { field: "provider", op: "in", value: providers }
+    : { field: "provider", op: "equal", value: providers[0] ?? "" }];
+  const conditions = groups.map(group => [...scope, ...group]).filter(group => group.length);
+  return { id, displayName, description, definitionVersion, enabled, workspaceIds, providers: ["*"], conditions };
+}
+
+export function blankRecoveryFromEvent(rule: HookRule, blank: RecoveryRule): RecoveryRule {
+  // Do not carry event-specific default tests/actions or a previous provider
+  // conversion into a fresh failure form.
+  return { ...blank, ...failureScope(rule, [[{ field: "error.code", op: "equal", value: "" }]]) };
+}
+
 export function recoveryFromEvent(rule: HookRule, lists: ActionList[]) {
   const blocked: string[] = [];
   const predicates = rule.tests?.length ? rule.tests : [[]];
@@ -96,8 +113,6 @@ export function recoveryFromEvent(rule: HookRule, lists: ActionList[]) {
     blocked.push(`条件组 ${i + 1} 第 ${j + 1} 项 · ${test.field} ${test.op} ${JSON.stringify(test.value)}：失败恢复条件不支持此写法。`);
     return [];
   }));
-  const conditions = (rule.providers.includes("*") ? groups : rule.providers.flatMap(value =>
-    groups.map(group => [{ field: "provider" as const, op: "equal" as const, value }, ...group]))).filter(group => group.length);
   const list = lists.find(item => item.id === rule.actionListId);
   const source = draftActions(rule, lists);
   const actions = source.filter((action, i): action is RecoveryAction => {
@@ -109,7 +124,6 @@ export function recoveryFromEvent(rule: HookRule, lists: ActionList[]) {
     blocked.push(`共享动作链 ${rule.actionListId}${list ? " · 修订 " + list.revision : ""} 无法原样用于失败恢复。移除此引用后，适用步骤将独立保存在当前规则中。`);
   }
   const retainList = !!list && actions.length === source.length;
-  return { rule: { id: rule.id, displayName: rule.displayName, description: rule.description, definitionVersion: rule.definitionVersion, enabled: rule.enabled, workspaceIds: rule.workspaceIds, providers: ["*"],
-    conditions, trigger: { errorCodes: [], messageContains: [] }, actionListId: retainList ? list.id : undefined,
+  return { rule: { ...failureScope(rule, groups), trigger: { errorCodes: [], messageContains: [] }, actionListId: retainList ? list.id : undefined,
     actions: retainList ? [] : actions } satisfies RecoveryRule, blocked };
 }

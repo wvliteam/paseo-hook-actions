@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Deterministic local Codex app-server fixture. Never calls a model or reads credentials.
 import { createInterface } from 'node:readline';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 if (process.argv.includes('--version')) { process.stdout.write('codex-cli 0.150.0\n'); process.exit(0); }
 const threadId = 'recovery-fixture-thread';
 let turns = 0;
@@ -26,10 +26,18 @@ for await (const line of createInterface({ input: process.stdin })) {
     case 'thread/resume': case 'thread/read': result = { thread: { id: threadId, turns: [] } }; break;
     case 'turn/start': {
       const turnId = `fixture-turn-${++turns}`;
+      const gate = JSON.stringify(params).includes('Write custom metadata.')
+        ? process.env.RECOVERY_FIXTURE_METADATA_GATE : undefined;
+      const gateDeadline = Date.now() + 12_000;
       result = { turn: { id: turnId } };
       setTimeout(() => {
         notify('turn/started', { threadId, turnId });
-        setTimeout(() => {
+        const finish = () => {
+          if (gate && !existsSync(gate)) {
+            if (Date.now() < gateDeadline) { setTimeout(finish, 20); return; }
+            notify('turn/completed', { threadId, turn: { id: turnId, status: 'failed', error: { message: 'metadata fixture gate timed out' } } });
+            return;
+          }
           if (!compacted) {
             const message = JSON.stringify({ error: { code: 'session_turn_limit_exceeded', message: 'fixture turn limit' } });
             notify('turn/completed', { threadId, turn: { id: turnId, status: 'failed', error: { message } } });
@@ -37,7 +45,8 @@ for await (const line of createInterface({ input: process.stdin })) {
             notify('item/completed', { threadId, turnId, item: { type: 'agentMessage', id: 'fixture-answer', text: 'RECOVERY_FIXTURE_SUCCESS' } });
             notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed', error: null } });
           }
-        }, 80);
+        };
+        setTimeout(finish, 80);
       }, 10);
       break;
     }

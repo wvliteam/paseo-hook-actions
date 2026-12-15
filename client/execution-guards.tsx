@@ -1,5 +1,5 @@
 import { useI18n } from "./i18n";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { PluginSurfaceProps, SettingsState } from "@getpaseo/plugin/client";
 import { Icon, SettingsCard, SettingsSection, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
@@ -37,6 +37,9 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
     }),
   );
   const [advancedError, setAdvancedError] = useState("");
+  const [ownsSaveStatus, setOwnsSaveStatus] = useState(false);
+  const [saveFailure, setSaveFailure] = useState<{ origin: "toggle" | "timeout" | "advanced"; thrown?: string } | null>(null);
+  const inFlight = useRef(false);
   const [containerWidth, setContainerWidth] = useState(0);
   const compactFields = layout.compact || (containerWidth > 0 && containerWidth < 560);
 
@@ -84,7 +87,27 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
 
   if (settings.status !== "ready") return null;
 
-  const save = (patch: Partial<typeof settings.values>) => { void settings.save({ ...settings.values, ...patch }, settings.revision); };
+  const save = async (origin: "toggle" | "timeout" | "advanced", patch: Partial<typeof settings.values>) => {
+    if (settings.saving || isEditing || inFlight.current) return false;
+    inFlight.current = true;
+    setOwnsSaveStatus(true);
+    setSaveFailure(null);
+    try {
+      const ok = await settings.save({ ...settings.values, ...patch }, settings.revision);
+      if (!ok) setSaveFailure({ origin });
+      return ok;
+    } catch (error) {
+      setSaveFailure({ origin, thrown: error instanceof Error ? error.message : undefined });
+      return false;
+    } finally { inFlight.current = false; }
+  };
+  const saveFailureBanner = (origin: "toggle" | "timeout" | "advanced") => {
+    if (saveFailure?.origin !== origin) return null;
+    const detail = saveFailure.thrown ?? settings.saveError;
+    return <AlertBanner tone="danger" theme={theme}>
+      {tx(origin === "toggle" ? "自动规则开关保存失败" : "执行设置保存失败")}{detail ? " · " + detail : ""}
+    </AlertBanner>;
+  };
 
   const remoteCompactTimeout = String(Math.round(settings.values.compactTimeoutMs / 1000));
   const parsedCompactTimeout = parseCompactTimeoutSeconds(compactTimeoutInput);
@@ -96,7 +119,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
       return;
     }
     setCompactTimeoutError("");
-    if (await settings.save({ ...settings.values, compactTimeoutMs: parsedCompactTimeout.ms }, settings.revision)) {
+    if (await save("timeout", { compactTimeoutMs: parsedCompactTimeout.ms })) {
       const saved = String(Math.round(parsedCompactTimeout.ms / 1000));
       setCompactTimeoutInput(saved);
       setCompactTimeoutBase(saved);
@@ -137,14 +160,13 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
       settleWindowMs: String(parsedSettleWindow.value!),
       maxHookTurnsPerHour: String(parsedMaxHookTurns.value!),
     };
-    if (await settings.save({
-      ...settings.values,
+    if (await save("advanced", {
       maxRecoveriesPerHourPerAgent: parsedMaxRecoveries.value!,
       maxConcurrentCompactions: parsedMaxConcurrent.value!,
       resumeObservationTimeoutMs: parsedResumeObs.value! * 1000,
       settleWindowMs: parsedSettleWindow.value!,
       maxHookTurnsPerHour: parsedMaxHookTurns.value!,
-    }, settings.revision)) {
+    })) {
       setAdvancedState({ draft: nextSaved, base: nextSaved, conflicts: [] });
       toast.show(tx("高级执行保护设置已保存"), { variant: "success" });
     }
@@ -171,9 +193,10 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
           label={tx("启用自动规则")}
           value={settings.values.enabled}
           disabled={settings.saving || isEditing}
-          onValueChange={enabled => save({ enabled })}
+          onValueChange={enabled => void save("toggle", { enabled })}
           hint={globalHint}
         />
+        {saveFailureBanner("toggle")}
       </SettingsCard>
     </SettingsSection>
   );
@@ -238,6 +261,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
                 <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>{tx("保存等待时长")}</Text>
               </Pressable>
             </View>
+            {saveFailureBanner("timeout")}
             {!!compactTimeoutError && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{builtin(compactTimeoutError || "")}</Text>}
             {compactTimeoutConflict && <AlertBanner tone="warning" theme={theme} action={<ActionButton theme={theme} label={tx("采用最新值")} onPress={() => { setCompactTimeoutInput(remoteCompactTimeout); setCompactTimeoutBase(remoteCompactTimeout); setCompactTimeoutConflict(false); setCompactTimeoutError(""); }} />}>{tx("压缩等待时长已在其他位置更新为")}{remoteCompactTimeout} {tx("秒，当前保留你的未保存输入；点击「保存」将覆盖，或采用最新值。")}</AlertBanner>}
           </View>}
@@ -308,6 +332,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
                 <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>{tx("保存保护参数")}</Text>
               </Pressable>
             </View>
+            {saveFailureBanner("advanced")}
             {!!(advancedError || (advancedDirty && advancedValidationError)) && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{builtin(advancedError || advancedValidationError || "")}</Text>}
             {!!advancedConflicts.length && <AlertBanner tone="warning" theme={theme} action={<ActionButton theme={theme} label={tx("采用最新值")} onPress={adoptLatestAdvancedConflicts} />}>{advancedConflicts.map(field => tx(advancedGuardLabels[field])).join("、")}{tx("已在其他位置更新，当前保留你的未保存输入；点击「保存保护参数」将覆盖这些冲突字段，或采用最新值。其他字段的修改已合并。")}</AlertBanner>}
           </View>}
@@ -317,5 +342,6 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
     </SettingsSection>
   );
 
-  return { activationSection, executionSettingsSection };
+  return { activationSection, executionSettingsSection, ownsSaveStatus,
+    clearSaveStatus() { setOwnsSaveStatus(false); setSaveFailure(null); } };
 }

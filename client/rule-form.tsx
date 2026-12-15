@@ -279,8 +279,8 @@ export function RuleForm({ id, idError, displayName, description, onDetails, ena
   </View>;
 }
 
-export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme, tone = "accent" }: {
-  label: string; error: string; disabled: boolean; onCancel(): void; onConfirm(): void; theme: PluginSurfaceProps["theme"]; tone?: "accent" | "danger";
+export function RuleFooter({ label, error, disabled, cancelDisabled = false, onCancel, onConfirm, theme, tone = "accent" }: {
+  label: string; error: string; disabled: boolean; cancelDisabled?: boolean; onCancel(): void; onConfirm(): void; theme: PluginSurfaceProps["theme"]; tone?: "accent" | "danger";
 }) {
   const { tx } = useI18n();
   const colors = theme.colors;
@@ -288,7 +288,7 @@ export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme,
   return <>
     {!!error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12, lineHeight: 18 }}>{error}</Text>}
     <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8, paddingTop: 14, borderTopWidth: 1, borderColor: colors.border }}>
-      <Pressable accessibilityRole="button" onPress={onCancel}
+      <Pressable accessibilityRole="button" disabled={cancelDisabled} onPress={onCancel}
         style={state => {
           const hovered = isHovered(state);
           return {
@@ -298,6 +298,7 @@ export function RuleFooter({ label, error, disabled, onCancel, onConfirm, theme,
             borderRadius: 8,
             borderWidth: 1,
             borderColor: colors.border,
+            opacity: cancelDisabled ? 0.5 : 1,
             backgroundColor: state.pressed ? colors.surface2 : hovered ? colors.surface1 : colors.surface0,
           };
         }}>

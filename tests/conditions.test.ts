@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { conditionGroupsSchema, matchConditions } from "../shared/conditions";
 import { DEFAULT_RECOVERY_RULES, initialConditions, recoveryRulesSchema, ruleExpression, ruleProviderSummary } from "../shared/rules";
+import { correlatedFailure, LIMIT_CODE } from "../shared/error";
 import { matchRecoveryRule } from "../server/recovery";
 
 test("groups use AND within a group and OR between groups", () => {
@@ -96,4 +97,33 @@ test("new failure condition fields share typed operators and preserve old unvers
   assert.equal(recoveryRulesSchema.safeParse([{ ...versioned, conditions }]).success, false);
   assert.equal(conditionGroupsSchema.safeParse([[{field: "error.code", op: "equal", value: false}]]).success, false);
   assert.equal(conditionGroupsSchema.safeParse([[{field: "error.message", op: "regex", value: ""}]]).success, false);
+});
+
+test("a wrapped code vetoes a higher-priority inequality for that failure only", () => {
+  const negative = (value: string) => recoveryRulesSchema.parse([{
+    ...DEFAULT_RECOVERY_RULES[0], id: "other", conditions: [[{ field: "error.code", op: "not_equal", value }]],
+  }])[0];
+  const rules = [negative(LIMIT_CODE), ...DEFAULT_RECOVERY_RULES];
+  const outer = { code: "invalid_request_error", message: "too many turns" };
+  const wrapped = JSON.stringify({ error: { message: outer.message, code: LIMIT_CODE } });
+  for (const message of [wrapped, outer.message + ": " + LIMIT_CODE]) {
+    const { candidates } = correlatedFailure(outer, message);
+    assert.equal(matchRecoveryRule(rules, "codex", candidates)?.id, "codex-turn-limit");
+    assert.equal(matchRecoveryRule([rules[0]], "codex", candidates), undefined);
+  }
+  const { candidates } = correlatedFailure(outer, wrapped);
+  assert.equal(matchRecoveryRule([negative(outer.code)], "codex", candidates), undefined);
+  assert.equal(matchRecoveryRule([negative("unrelated")], "codex", candidates)?.id, "other");
+  const unrelated = correlatedFailure(outer, "earlier failure: " + LIMIT_CODE);
+  assert.equal(matchRecoveryRule(rules, "codex", unrelated.candidates)?.id, "other");
+  const missing = correlatedFailure({ message: "retry" }, "proxy: retry");
+  assert.equal(matchRecoveryRule(rules, "codex", missing.candidates), undefined);
+});
+
+test("invalid evidence cannot establish code inequality", () => {
+  const groups = conditionGroupsSchema.parse([[{ field: "error.code", op: "not_equal", value: "limit" }]]);
+  for (const invalid of ["", 42, null]) {
+    assert.equal(matchConditions(groups, "codex", "failed", [invalid] as string[]), false);
+  }
+  assert.equal(matchConditions(groups, "codex", "failed", ["busy"], { "outcome.error.code": {} }), false);
 });

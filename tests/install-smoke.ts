@@ -4,6 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { stopOnClose } from "./smoke-helpers";
 
 // A release checkout has no development dependencies. Exercise the host's real
 // bundler from outside this repository so ancestor node_modules cannot hide bugs.
@@ -24,6 +25,7 @@ await new Promise<void>(resolve => socket.close(() => resolve()));
 await writeFile(join(home, "config.json"), JSON.stringify({ pluginsEnabled: true, daemon: { listen: `127.0.0.1:${port}`, relay: { enabled: false } } }));
 const env = { ...process.env, PASEO_HOME: home, PASEO_LISTEN: `127.0.0.1:${port}`, PASEO_RELAY_ENABLED: "false" };
 const daemon = spawn("paseo", ["daemon", "run", "--home", home], { env, stdio: ["ignore", "pipe", "pipe"] });
+const stopDaemon = stopOnClose(daemon);
 let output = "";
 daemon.stdout.on("data", chunk => { output = (output + chunk).slice(-20000); });
 daemon.stderr.on("data", chunk => { output = (output + chunk).slice(-20000); });
@@ -49,8 +51,6 @@ try {
   console.error(output);
   throw error;
 } finally {
-  daemon.kill("SIGTERM");
-  await Promise.race([new Promise(resolve => daemon.once("exit", resolve)), pause(5000)]);
-  if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill("SIGKILL");
+  await stopDaemon();
   await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

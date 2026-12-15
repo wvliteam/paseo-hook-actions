@@ -41,13 +41,22 @@ function usePreviewDocument<S extends z.ZodType>(key: string, schema: S, default
   const revision = useRef(0);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-  const commit = (next: z.output<S>) => {
+  const accept = (next: z.output<S>) => {
     revision.current += 1;
     setValues(() => next);
     setSaveError(null);
-    try { localStorage.setItem(key, JSON.stringify(next)); } catch { /* Memory only. */ }
   };
-  const resetDemo = () => { commit(defaults()); setSaved(false); };
+  const persist = (next: z.output<S>) => {
+    try { localStorage.setItem(key, JSON.stringify(next)); }
+    catch {
+      setSaved(false);
+      setSaveError("无法写入预览存储。请允许浏览器使用站点存储后重试。");
+      return false;
+    }
+    accept(next);
+    return true;
+  };
+  const resetDemo = () => { setSaved(false); return persist(defaults()); };
   const state: SettingsState<S> = {
     status: "ready", values, revision: String(revision.current), saving: false, saveError,
     async save(next, expectedRevision) {
@@ -59,25 +68,26 @@ function usePreviewDocument<S extends z.ZodType>(key: string, schema: S, default
       if (!parsed.success) { setSaveError(parsed.error.message); return false; }
       const json = z.json().safeParse(parsed.data);
       if (!json.success) { setSaveError(json.error.issues.map(issue => issue.message).join("\n")); return false; }
-      commit(parsed.data);
+      if (!persist(parsed.data)) return false;
       setSaved(true);
       return true;
     },
-    async reset() { resetDemo(); return true; },
-    async reload() { commit(loadValues()); },
+    async reset() { return resetDemo(); },
+    async reload() { accept(loadValues()); setSaved(false); },
   };
   return { state, resetDemo, saved };
 }
 
 type PreviewSettings = {
   recovery: SettingsState<typeof recoveryCatalog.schema>; library: SettingsState<typeof templateCatalog.schema>;
-  resetDemo(): void; saved: boolean;
+  resetDemo(): void; saved: boolean; saveFailed: boolean;
 };
 const PreviewContext = createContext<PreviewSettings | null>(null);
 export function PreviewSettingsProvider({ children }: { children: ReactNode }) {
   const recovery = usePreviewDocument(storageKey, recoveryCatalog.schema, () => recoveryCatalog.schema.parse(demoValues()));
   const library = usePreviewDocument("paseo-action-templates-h5-preview-v1", templateCatalog.schema, () => templateCatalog.schema.parse({}));
   return <PreviewContext.Provider value={{ recovery: recovery.state, library: library.state, saved: recovery.saved || library.saved,
+    saveFailed: !!(recovery.state.saveError || library.state.saveError),
     resetDemo() { recovery.resetDemo(); library.resetDemo(); } }}>{children}</PreviewContext.Provider>;
 }
 

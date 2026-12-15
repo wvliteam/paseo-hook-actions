@@ -31,6 +31,8 @@ export function createSettingsCoordinator(
   let libraryAvailable = false;
   let recoveryChanges = 0;
   let actionChanges = 0;
+  let readSequence = 0;
+  let lastAppliedRead = 0;
 
   const applyRecovery = (state: SettingsReadState) => {
     recovery = state.status === "ready" ? viewRecovery(state.values).values : null;
@@ -38,8 +40,11 @@ export function createSettingsCoordinator(
 
   const applyLibrary = (state: LibraryReadState) => {
     if (state.status === "ready") {
-      actions = viewTemplates(state.values).values.templates;
-      libraryAvailable = true;
+      const view = viewTemplates(state.values);
+      // A newer whole document supersedes the snapshot. Its empty projection
+      // is not evidence that linked actions were deleted.
+      actions = view.frozen === undefined ? view.values.templates : null;
+      libraryAvailable = actions !== null;
       return;
     }
     libraryAvailable = false;
@@ -73,6 +78,7 @@ export function createSettingsCoordinator(
   };
 
   const readSettings = async (): Promise<RecoverySettings> => {
+    const sequence = ++readSequence;
     const previousRecovery = recoveryChanges;
     const previousActions = actionChanges;
     const [stored, catalog] = await Promise.all([
@@ -82,11 +88,15 @@ export function createSettingsCoordinator(
         return null;
       }),
     ]);
-    // A subscription may already have delivered a newer revision while the other read was pending.
-    if (previousRecovery === recoveryChanges) applyRecovery(stored);
-    if (previousActions === actionChanges) {
-      if (catalog !== null) applyLibrary(catalog);
-      else libraryAvailable = false;
+    // A later read or subscription can finish first. Never restore an old
+    // snapshot over that result, especially after observing a frozen catalog.
+    if (sequence > lastAppliedRead) {
+      lastAppliedRead = sequence;
+      if (previousRecovery === recoveryChanges) applyRecovery(stored);
+      if (previousActions === actionChanges) {
+        if (catalog !== null) applyLibrary(catalog);
+        else libraryAvailable = false;
+      }
     }
 
     const resolved = resolveCurrent();

@@ -109,6 +109,20 @@ async page => {
     await page.getByText("已核对并解除", { exact: true }).waitFor();
     if (await release.count()) throw new Error("解除后仍显示旧执行入口");
     results.push({ name: "按所选执行解除占用，证据不足时保留入口和原因", status: "passed" });
+    await page.evaluate(() => window.host.open("F"));
+    await waitForRequest(14);
+    await resolve(13, { ...snapshot("recovered", 10, "old recovery", "F"), incidentId: "recovery-A" });
+    await page.getByText("old recovery", { exact: true }).waitFor();
+    await button("检查状态").click();
+    await waitForRequest(15);
+    await resolve(14, { ...snapshot("resume_waiting", 20, "waiting for prompt", "F"), incidentId: "prompt-B" });
+    await page.getByText("waiting for prompt", { exact: true }).waitFor();
+    await button("检查状态").click();
+    await waitForRequest(16);
+    await resolve(15, { ...snapshot("recovered", 10, "old recovery", "F"), incidentId: "recovery-A" });
+    await page.getByText("old recovery", { exact: true }).waitFor({ timeout: 3000 });
+    if (await cancel.isEnabled()) throw new Error("完成的提示还占用取消入口");
+    results.push({ name: "提示结束后接受另一任务的较旧权威历史，并移除取消入口", status: "passed" });
     return results;
   } finally {
     await page.unroute(adapters);

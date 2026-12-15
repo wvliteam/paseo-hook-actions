@@ -8,6 +8,8 @@ import { runSuccessChain, type OwnedCompact } from "./success-chain";
 import { NOTIFY_QUOTA_EXCEEDED, performSessionUpdate } from "./feedback";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { opendir } from "node:fs/promises";
+import { setTimeout as wait } from "node:timers/promises";
 import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { createBuiltinTools } from "./builtin-tools";
 import { isCompactAction, stepIdentity, type RecoveryRule } from "../shared/rules";
@@ -18,9 +20,9 @@ import type { RecoverySettings } from "../shared/contracts";
 import { hash, Store, writeAtomic } from "./store";
 import { assertIdle, assertUsable, bounded, latestInput, ruleVersion, sessionConfigHash } from "./recovery";
 import { hookExecutionStatusForRecord, publishHookExecutionSafely } from "./paseo-session";
-import type { Page, Session, TurnEvent } from "./types";
+import type { Entry, Page, Session, TurnEvent } from "./types";
 
-import { isCompletePage, PromptTracker, messageIds, readJson } from "./prompt-tracker";
+import { isCompletePage, PromptTracker, messageIds, readJson, rememberAutomaticTurn } from "./prompt-tracker";
 import { ActionFailed, DeliveryUncertain } from "./types";
 import { mcpConnection } from "./targets";
 import { startStepTimer } from "./step-duration";
@@ -133,12 +135,30 @@ export class HookRunner {
   historyPage(agent: string, options?: Parameters<HistoryReader["page"]>[1]) {
     return this.historyReader.page(agent, options);
   }
-  private async origin(agent: string, turn: string | null, page: Page) {
+  private turnInput(turn: string | null, page?: Page) {
     if (!turn || !isCompletePage(page)) return;
-    const entries = page.entries.filter(e => e.turnId === turn);
-    const inputs = entries.filter(e => latestInput([e]));
-    if (inputs.length !== 1) return;
-    const input = inputs[0];
+    const inputs = page.entries.filter(e => e.turnId === turn && latestInput([e]));
+    if (inputs.length === 1) return inputs[0];
+  }
+  // Accepted-only and recovery messages need not have a pending model pointer.
+  // Only probe receipts for an ambiguous turn. Bound the work and fail closed
+  // when a large directory prevents us from ruling out an automatic submission.
+  private async possibleAutomatic(agent: string) {
+    const dir = join(this.dir(agent), "messages");
+    const files = await opendir(dir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!files) return false;
+    let checked = 0;
+    for await (const file of files) {
+      if (++checked > 16) return true;
+      if (!file.name.endsWith(".json")) continue;
+      const receipt = await readJson(join(dir, file.name)) as Receipt | null;
+      if (receipt && !("user" in receipt)) return true;
+    }
+    return false;
+  }
+  private async origin(agent: string, turn: string, input: Entry) {
     let user: { id: string; issuedAt?: number } | undefined;
     for (const id of messageIds(input)) {
       const receipt = await readJson(this.receipt(agent, id)) as Receipt | null;
@@ -164,13 +184,38 @@ export class HookRunner {
       const model = await this.prompts.model(agent);
       if (event.turnId && (await readJson(this.prompts.terminalPath(agent, event.turnId)) ||
         await this.historyLedger.isAutomatic(this.dir(agent), event.turnId))) return true;
-      if (!model.pending && !model.attempts.length && !rule && event.outcome.kind === "completed") return false;
-      const page = await this.read(session.page()).catch(() => undefined);
-      const origin = page && await this.origin(agent, event.turnId, page);
+      // A disabled rule can still receive the first terminal for a recovery message.
+      let candidate = !!model.pending || this.busy(agent);
+      if (!candidate && !rule && event.outcome.kind === "completed") {
+        candidate = await this.possibleAutomatic(agent);
+        if (!candidate) return false;
+      }
+      let page = await this.read(session.page()).catch(() => undefined);
+      let input = this.turnInput(event.turnId, page);
+      const incomplete = () => !input || (!!model.pending && !messageIds(input).length);
+      let deferred = !!terminal && incomplete() && (candidate || await this.possibleAutomatic(agent));
+      for (const delay of [15, 45]) {
+        if (!deferred) break;
+        // Give the canonical projection a short bounded chance to acquire its turn
+        // ID. Old automatic receipts alone must not discard a newly identifiable turn.
+        await wait(delay, undefined, { signal }).catch(() => {});
+        if (signal.aborted) return true;
+        page = await bounded(session.page(), signal, 250).catch(() => undefined);
+        if (signal.aborted) return true;
+        input = this.turnInput(event.turnId, page);
+        deferred = incomplete();
+      }
+      const origin = input && terminal && await this.origin(agent, terminal.turnId, input);
       const pending = await this.prompts.reconcile(session, model, page, terminal,
         origin && "user" in origin.receipt ? { seq: origin.input.seqEnd, issuedAt: origin.receipt.issuedAt } : undefined);
       if (pending?.prompt?.observedTurnId && pending.prompt.observedTurnId === event.turnId) return true;
-      if (origin && "recovery" in origin.receipt) return true;
+      // Suppress fall-through without claiming a permanent turn or writing a
+      // feedback dedup record. A later, identified user callback is still eligible.
+      if (deferred) return true;
+      if (origin && "recovery" in origin.receipt && terminal) {
+        await rememberAutomaticTurn(this.store.directory, agent, terminal.turnId, "recovery");
+        return true;
+      }
       if (origin && "execution" in origin.receipt && terminal) {
         const raw = await readJson(this.path(agent, origin.receipt.execution));
         const parsed = raw ? executionSchema.safeParse(raw) : null;
@@ -178,9 +223,14 @@ export class HookRunner {
           const record = parsed.data;
           if ((record.state === "pending" || record.state === "uncertain" || record.state === "settled") &&
               record.deliveryId && messageIds(origin.input).includes(record.deliveryId)) {
-            await this.prompts.finish(session, agent, model, record, terminal);
+            // The current owner is reconciled above with epoch and cursor checks.
+            // A late callback may only finish the corresponding older delivery.
+            if (model.pending !== record.id) await this.prompts.finish(session, agent, model, record, terminal);
+            return true;
           }
         }
+        // An SDK-accepted or retired execution is not pending, but its turn is automatic.
+        await rememberAutomaticTurn(this.store.directory, agent, terminal.turnId, origin.receipt.execution);
         return true;
       }
       if (!config || !rule || event.outcome.kind !== "completed") return false;
@@ -241,6 +291,8 @@ export class HookRunner {
           },
         }, model, record, 0, signal);
       } catch (error) {
+        // A cleanup error after delivery must not overwrite a submitted journal.
+        if (record.steps.some(step => step.submission)) throw error;
         return skip(error instanceof Error ? error.message : "无法执行成功规则");
       }
       return false;

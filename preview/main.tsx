@@ -48,7 +48,7 @@ function App() {
   const tx = (source: string) => uiText(source, language);
   const [appearance, setAppearance] = useState<"light" | "dark">("light");
   const [compact, setCompact] = useState(() => window.innerWidth < 720);
-  const { resetDemo, saved } = usePreviewSettings();
+  const { resetDemo, saved, saveFailed } = usePreviewSettings();
   useEffect(() => {
     const query = window.matchMedia("(max-width: 719px)");
     const update = () => setCompact(query.matches);
@@ -63,7 +63,7 @@ function App() {
       <div className="preview-toolbar-inner">
         <span className="preview-env-pill"><span className="preview-dot" />{tx("H5 预览")}<span className="preview-note">{tx(" · 浏览器演示数据")}</span></span>
         <div className="preview-actions">
-          <span role="status" className={`save-status${saved ? " is-saved" : ""}`}>{tx(saved ? "已保存预览数据" : "独立预览环境")}</span>
+          <span role="status" className={`save-status${saved && !saveFailed ? " is-saved" : ""}`}>{tx(saveFailed ? "预览数据未保存" : saved ? "已保存预览数据" : "独立预览环境")}</span>
           <button aria-label={tx("切换语言")} onClick={() => setLanguage(current => current === "en" ? "zh-CN" : "en")}>{language === "en" ? "简体中文" : "English"}</button>
           <button onClick={resetDemo}>{tx("重置演示")}</button>
           <button aria-label={tx("切换配色")} aria-pressed={appearance === "dark"} onClick={() => setAppearance(appearance === "light" ? "dark" : "light")}>{tx(appearance === "light" ? "深色模式" : "浅色模式")}</button>

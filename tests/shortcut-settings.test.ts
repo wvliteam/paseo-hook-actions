@@ -150,3 +150,36 @@ test("an incompatible shared shortcut stays editable from the original failure r
   assert.equal(validateShortcutChange(note, changed, [note], [original]), undefined);
   assert.deepEqual(validateRuleSettings(original, [changed], original).values?.actionLists[0].actions, [bindShortcut(changed, "keep")]);
 });
+
+test("unknown target dependencies forbid deleting or changing identities but not connection repairs", () => {
+  const target = { id: "ops", kind: "webhook" as const, url: "https://example.org/alert" };
+  const saved = settingsSchema.parse({ rules: [], targets: [target] });
+  const validate = (targets: typeof saved.targets) =>
+    validateRuleSettings({ ...saved, targets }, [], saved, [], [], false);
+  assert.match(validate([]).error ?? "", /目标/);
+  assert.match(validate([{ ...target, id: "other" }]).error ?? "", /目标/);
+  assert.match(validate([{ ...target, kind: "mcp", transport: "http" }]).error ?? "", /目标/);
+  assert.ok(validate([{ ...target, url: "https://example.org/repaired" }]).values);
+  assert.ok(validate([target, { ...target, id: "extra" }]).values);
+  assert.ok(validateRuleSettings({ ...saved, targets: [] }, [], saved).values);
+});
+
+test("named actions and unused inline chains guard target IDs and kinds, not stale shortcut copies", () => {
+  const webhook = { id: "ops", kind: "webhook" as const, url: "https://example.org/alert" };
+  const mcp = { ...webhook, kind: "mcp" as const, transport: "http" as const };
+  for (const target of [webhook, mcp]) {
+    const otherKind = target === webhook ? mcp : webhook;
+    const entry: ActionTemplate = { id: "live", name: "Live", action: target.kind === "webhook"
+      ? { type: "notify", target: target.id, text: "sample" } : { type: "mcp", target: target.id } };
+    const list = { id: "list", name: "Shared", revision: 1, actions: [entry.action] };
+    const saved = settingsSchema.parse({ targets: [target], actionLists: [list], rules: [] });
+    const plain = { ...saved, actionLists: [] };
+    for (const targets of [[], [otherKind], [{ ...target, id: "changed" }]]) {
+      assert.match(validateRuleSettings({ ...plain, targets }, [entry], plain).error ?? "", /Live/);
+      assert.match(validateRuleSettings({ ...saved, targets }, [], saved).error ?? "", /Shared/);
+    }
+    const stale = { ...saved, actionLists: [{ ...list, actions: [bindShortcut(entry)] }] };
+    const replaced = { ...note, id: entry.id };
+    assert.ok(validateRuleSettings({ ...stale, targets: [] }, [replaced], stale).values);
+  }
+});

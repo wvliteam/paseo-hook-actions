@@ -16,15 +16,17 @@ import { UiButton, AlertBanner, isHovered, primaryButtonFill, SegmentedControl }
 
 type Theme = PluginSurfaceProps["theme"];
 
-export function TargetsModal({ state, error, disabled, theme, compact, change, close, save }: {
-  state: { targets: Target[] } | null; error: string; disabled: boolean; theme: Theme; compact: boolean; change(targets: Target[]): void; close(): void; save(): void;
+export function TargetsModal({ state, error, disabled, saving, theme, compact, change, close, save }: {
+  state: { targets: Target[] } | null; error: string; disabled: boolean; saving: boolean; theme: Theme; compact: boolean; change(targets: Target[]): void; close(): void; save(): void;
 }) {
   const { tx, locale, builtin } = useI18n();
-  return <Modal title={tx("通知目标和 MCP 服务")} open={!!state} onOpenChange={open => { if (!open && !disabled) close(); }}>
+  return <Modal title={tx("通知目标和 MCP 服务")} open={!!state} onOpenChange={open => { if (!open && !saving) close(); }}>
     <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
       {state && <RuleEditorScroll theme={theme} compact={compact}>
-        <TargetEditor expanded targets={state.targets} theme={theme} change={change} />
-        <RuleFooter theme={theme} label={tx("保存目标")} error={builtin(error || "")} disabled={disabled} onCancel={close} onConfirm={save} />
+        {saving
+          ? <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted }}>{tx("正在保存…")}</Text>
+          : <TargetEditor expanded targets={state.targets} theme={theme} change={change} />}
+        <RuleFooter theme={theme} label={tx("保存目标")} error={builtin(error || "")} disabled={disabled || saving} cancelDisabled={saving} onCancel={close} onConfirm={save} />
       </RuleEditorScroll>}
     </Modal.Content>
   </Modal>;
@@ -171,7 +173,7 @@ export function RuleImportExportModal({
               </Pressable>
             </View>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-              {tx("仅导出失败规则、事件规则与共享动作链，不包含通知目标 URL 与本地凭据。")}
+              {tx("独立的目标配置不会导出；分享前请检查内联提示、环境变量和已保存动作的参数快照。")}
             </Text>
             {exportSelection && <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 18 }}>
               {tx("建议使用合并模式导入所选规则。替换会删除文件中未包含的规则和动作链。")}

@@ -20,8 +20,8 @@ export const useRpc = () => async () => {
   throw new Error(host.raw);
 };
 export const SettingsCard = ({ children }) => <div>{children}</div>;
-export const SettingsSection = ({ title, children }) => <section><h2>{title}</h2>{children}</section>;
-export const SettingsSwitch = () => null;
+export const SettingsSection = ({ title, trailing, children }) => <section><h2>{title}</h2>{trailing}{children}</section>;
+export const SettingsSwitch = ({ label, value, onValueChange, disabled }) => <button role="switch" aria-checked={value} disabled={disabled} onClick={() => onValueChange(!value)}>{label}</button>;
 export const SettingsAction = ({ actionLabel, onPress, disabled }) => <button onClick={onPress} disabled={disabled}>{actionLabel}</button>;
 export const Icon = () => null;
 export const useToast = () => ({ show() {} });
@@ -56,6 +56,18 @@ export const host = {
     let scene;
     if (kind === "settings-save") {
       this.recovery.saveError = raw;
+      scene = <RecoverySettingsScreen theme={theme} layout={layout} />;
+    } else if (kind === "guard-save" || kind === "target-save") {
+      this.resolveTargetSave = null;
+      if (kind === "target-save") this.recovery.values = recoveryCatalog.schema.parse({ rules: [{
+        id: "fixture-rule", enabled: true, providers: ["codex"], trigger: { errorCodes: ["fixture"] },
+        actions: [{ type: "note", text: "fixture" }],
+      }] });
+      this.recovery.save = kind === "guard-save" ? async () => { this.recovery.saveError = raw; return false; }
+        : () => new Promise(resolve => { this.resolveTargetSave = ok => {
+          if (!ok) this.recovery.saveError = "fixture target write rejected";
+          resolve(ok);
+        }; });
       scene = <RecoverySettingsScreen theme={theme} layout={layout} />;
     } else if (kind.startsWith("library")) {
       if (kind === "library-load") this.library = { status: "error", error: raw, async reload() {} };

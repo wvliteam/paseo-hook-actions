@@ -448,3 +448,64 @@ test("unavailable templates ignore disabled and unconsumed references, then fail
     await assert.rejects(() => coordinator.readSettings(), /动作模板库暂不可用/);
   }
 });
+
+test("a frozen library pauses active consumers rather than selecting a fallback or reusing stale actions", async t => {
+  t.mock.method(console, "error", () => {});
+  const frozen: LibraryReadState = {
+    status: "ready", revision: "2",
+    values: templateCatalog.schema.parse({ definitionVersion: 999, templates: [preset] }),
+  };
+  const linked = failureRule("linked", [{ type: "note", text: "old", shortcutId: preset.id }]);
+  const fallback = failureRule("fallback", [{ type: "note", text: "fallback" }]);
+  const settings = mockSource(async () => readySettings({ rules: [linked, fallback] }));
+  let catalog: LibraryReadState = frozen;
+  const library = mockSource<LibraryReadState>(async () => catalog);
+  const coordinator = createSettingsCoordinator(settings.source, library.source);
+  const changes: Array<RecoverySettings | null> = [];
+  t.after(coordinator.subscribe(settings => changes.push(settings)));
+
+  await assert.rejects(coordinator.readSettings(), /动作模板库/);
+  assert.equal(coordinator.effectiveSettings(), null);
+  library.emit(readyLibrary([preset]));
+  assert.equal(changes.at(-1)?.rules[0].id, "linked");
+  library.emit(frozen);
+  assert.equal(changes.at(-1), null);
+  library.emit({ status: "loading" });
+  assert.equal(changes.at(-1), null);
+
+  settings.emit(readySettings({ rules: [fallback], hookRules: [hookRule("via-list", [], "shared")],
+    actionLists: [{ id: "shared", name: "Shared", revision: 1, actions: [bindShortcut(preset)] }] }));
+  library.emit(frozen);
+  assert.equal(changes.at(-1), null);
+  settings.emit(readySettings({ rules: [{ ...linked, enabled: false }, fallback] }));
+  assert.equal(changes.at(-1)?.rules[0].id, "fallback");
+
+  // A known empty library or a single unavailable entry still isolates only invalid references.
+  for (const values of [{ templates: [] }, { templates: [{ ...preset, definitionVersion: 999 }] }]) {
+    catalog = { status: "ready", revision: "3", values: templateCatalog.schema.parse(values) };
+    assert.equal((await coordinator.readSettings()).rules[0].id, "fallback");
+  }
+  catalog = readyLibrary([preset]);
+  assert.equal((await coordinator.readSettings()).rules[0].id, "linked");
+});
+
+test("an older read cannot revive stale actions after a newer read sees a frozen library", async () => {
+  const settings = mockSource(async () => readySettings({
+    rules: [failureRule("linked", [{ type: "note", text: "old", shortcutId: preset.id }]),
+      failureRule("fallback", [{ type: "note", text: "fallback" }])],
+  }));
+  let release!: (value: LibraryReadState) => void;
+  let current = new Promise<LibraryReadState>(resolve => { release = resolve; });
+  const library = mockSource(() => current);
+  const coordinator = createSettingsCoordinator(settings.source, library.source);
+  const earlier = coordinator.readSettings();
+  current = Promise.resolve({
+    status: "ready", revision: "2", values: templateCatalog.schema.parse({ definitionVersion: 999 }),
+  });
+  await assert.rejects(coordinator.readSettings(), /动作模板库/);
+  release(readyLibrary([preset]));
+  await assert.rejects(earlier, /动作模板库/);
+  assert.equal(coordinator.effectiveSettings(), null);
+  current = Promise.resolve(readyLibrary([preset]));
+  assert.equal((await coordinator.readSettings()).rules[0].id, "linked");
+});

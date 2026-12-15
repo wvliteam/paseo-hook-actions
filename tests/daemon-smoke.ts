@@ -13,6 +13,7 @@ import type { Execution } from "../shared/hook-actions";
 import { CUSTOM_METADATA_PREFIX, CUSTOM_STATUS_KEY } from "../shared/plugin-id";
 import { PLUGIN_ID, STATUS_KEY, settingsSchema, type HistoryPage } from "../shared/contracts";
 import { actionTemplates } from "../shared/action-templates";
+import { metadataNoteDelivered, stopOnClose } from "./smoke-helpers";
 
 const home = await mkdtemp(join(tmpdir(), "paseo-recovery-daemon-"));
 const server = createServer();
@@ -20,13 +21,15 @@ await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
 const port = (server.address() as { port: number }).port;
 await new Promise<void>((r, reject) => server.close(e => e ? reject(e) : r()));
 const log = join(home, "fixture-methods.jsonl");
+const metadataGate = join(home, "metadata-fixture-ready");
 const config = { pluginsEnabled: true, daemon: { listen: `127.0.0.1:${port}`, relay: { enabled: false } }, agents: { providers: {
-  codex: { command: [process.execPath, resolve("tests/fake-codex.mjs")], env: { RECOVERY_FIXTURE_LOG: log } },
+  codex: { command: [process.execPath, resolve("tests/fake-codex.mjs")], env: { RECOVERY_FIXTURE_LOG: log, RECOVERY_FIXTURE_METADATA_GATE: metadataGate } },
   claude: { enabled: false }, opencode: { enabled: false }, copilot: { enabled: false }, pi: { enabled: false }, antigravity: { enabled: false }, muse: { enabled: false },
 } } };
 await writeFile(join(home, "config.json"), JSON.stringify(config));
 await mkdir(join(home, "workspace"));
 const child = spawn("paseo", ["daemon", "run", "--home", home], { env: { ...process.env, PASEO_HOME: home, PASEO_LISTEN: `127.0.0.1:${port}`, PASEO_RELAY_ENABLED: "false" }, stdio: ["ignore", "pipe", "pipe"] });
+const stopChild = stopOnClose(child);
 let output = "";
 child.stdout.on("data", b => { output = (output + b).slice(-20000); });
 child.stderr.on("data", b => { output = (output + b).slice(-20000); });
@@ -276,17 +279,22 @@ try {
   await agent.send("Write custom metadata.");
   for (let i = 0; i < 50; i++) {
     await agent.refresh();
-    if (agent.metadata?.[CUSTOM_STATUS_KEY] === "ready-for-review" && !agent.activeTurn) break;
+    if (agent.metadata?.[CUSTOM_STATUS_KEY] === "ready-for-review") break;
     await pause(150);
   }
   assert.equal(agent.metadata?.[CUSTOM_STATUS_KEY], "ready-for-review");
   assert.equal(agent.metadata?.[CUSTOM_METADATA_PREFIX + "counter"], 0);
   assert.equal(agent.metadata?.[obsolete], undefined);
   assert.ok(agent.metadata?.[STATUS_KEY], "internal recovery status must survive a custom patch");
-  let ordinaryCompleted = false;
+  // The real callback snapshots metadata at turn completion; release the mock
+  // turn only after its independent started rule has demonstrably written it.
+  await writeFile(metadataGate, "ready");
+  let ordinaryCompleted: Execution | undefined;
+  const metadataHistory = () => daemon.invokePluginRpc(PLUGIN_ID, "hooks.history", { agentId: agent.id }) as Promise<Execution[]>;
   for (let i = 0; i < 50; i++) {
-    const history = await daemon.invokePluginRpc(PLUGIN_ID, "hooks.history", { agentId: agent.id }) as { ruleId: string; state: string }[];
-    if (history.some(row => row.ruleId === "read-custom-state" && row.state === "confirmed")) { ordinaryCompleted = true; break; }
+    const history = await metadataHistory();
+    ordinaryCompleted = history.find(row => row.ruleId === "read-custom-state" && row.state === "confirmed" && !!row.turnId);
+    if (ordinaryCompleted) break;
     await pause(100);
   }
   assert.ok(ordinaryCompleted, "ordinary input must trigger completed feedback without /hook-input");
@@ -294,10 +302,10 @@ try {
   await agent.send("Read custom metadata.", { messageId: String(metadataReceipt) });
   let foundMetadataNote = false;
   for (let i = 0; i < 50; i++) {
-    const page = await agent.timeline.refetch({ direction: "tail", limit: 100, projection: "canonical" });
-    if (page.entries.some(e => e.item.type === "plugin" && e.item.kind === "hook-note" && JSON.stringify(e.item.data).includes("ready-for-review"))) {
-      foundMetadataNote = true; break;
-    }
+    const [history, page] = await Promise.all([
+      metadataHistory(), agent.timeline.refetch({ direction: "tail", limit: 100, projection: "canonical" }),
+    ]);
+    if (metadataNoteDelivered(history, page.entries, ordinaryCompleted)) { foundMetadataNote = true; break; }
     await pause(150);
   }
   assert.ok(foundMetadataNote, "the next user turn must read custom metadata and use it as the note parameter");
@@ -309,8 +317,6 @@ try {
   throw error;
 } finally {
   await daemon.close().catch(() => {});
-  child.kill("SIGTERM");
-  await Promise.race([new Promise<void>(r => child.once("exit", () => r())), pause(5000)]);
-  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  await stopChild();
   if (process.env.KEEP_RECOVERY_SMOKE !== "1") await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

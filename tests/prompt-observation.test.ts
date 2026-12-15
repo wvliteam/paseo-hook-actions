@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import fs, { mkdtemp, rm } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PaseoAgent } from "@getpaseo/client";
@@ -11,12 +12,12 @@ import { hash, Store, writeAtomic } from "../server/store";
 import type { Entry, Live, Page, Session, TurnEvent } from "../server/types";
 import { settingsSchema } from "../shared/contracts";
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, onSettingsRead?: () => void) {
   const dir = await mkdtemp(join(tmpdir(), "hook-prompt-"));
   const config = settingsSchema.parse({ rules: [], hookRules: [{ event: "completed", enabled: true, id: "next", providers: ["*"], workspaceIds: ["w"], actions: [{ type: "prompt", prompt: "next" }] }] });
   config.resumeObservationTimeoutMs = 2000;
   const store = new Store(dir);
-  const start = () => new Controller(store, async () => config, 2);
+  const start = () => new Controller(store, async () => { onSettingsRead?.(); return config; }, 2);
   let controller = start();
   const agent = { id: "a", workspaceId: "w", title: null, cwd: "/", metadata: {}, provider: "codex", parentAgentId: null, background: false };
   const snapshot = { ...agent, activeTurn: null, pendingPermissions: [], status: "idle" } as unknown as PaseoAgent;
@@ -347,4 +348,297 @@ test("a rejected notification before continue appears in failed history with its
   const page = await reader.page("a", { limit: 10, filter: { state: "failed" } });
   assert.deepEqual(page.records.map(record => record.id), [row.id]);
   assert.equal(failureCategory(page.records[0]), "notification");
+});
+
+for (const mode of ["ack", "lost-ack", "accepted-only"] as const) {
+  test(`post-send journal failure retains the prompt reservation, evidence and budget: ${mode}`, async t => {
+    const f = await setup(t);
+    f.config.maxHookTurnsPerHour = 1;
+    if (mode === "accepted-only") f.config.hookRules[0].actions = [{ type: "prompt", prompt: "next", completion: "accepted" }];
+    f.session.send = async (_text, id) => {
+      f.sent.push(id);
+      if (mode === "lost-ack") throw new Error("ack lost");
+    };
+    const rename = fs.rename;
+    let injected = false;
+    try {
+      fs.rename = async (from, to) => {
+        if (f.sent.length && !injected && String(to).startsWith(join(f.dir, "hooks", hash("a"), "runs") + "/")) {
+          injected = true;
+          throw new Error("temporary journal failure");
+        }
+        return rename(from, to);
+      };
+      syncBuiltinESMExports();
+      await f.user("source");
+    } finally {
+      fs.rename = rename;
+      syncBuiltinESMExports();
+    }
+    assert.ok(injected);
+    await f.reload();
+    const tracker = f.controller.hooks.prompts;
+    const row = await tracker.pending("a");
+    assert.ok(row && (row.state === "pending" || row.state === "uncertain"));
+    assert.ok(row.steps[0].submission === "unknown" || row.steps[0].submission === "accepted");
+    assert.equal(row.steps[0].deliveryId, f.sent[0]);
+    assert.deepEqual((await tracker.model("a")).attempts.map(a => a.execution), [row.id]);
+    await assert.rejects(f.controller.store.claimWorkflow("a", "compact"), /提示结果待确认/);
+    await f.turn("source");
+    f.input(f.sent[0], "owned");
+    assert.equal(await f.turn("owned"), true);
+    await f.user("later");
+    assert.equal((await tracker.model("a")).attempts.length, 1);
+    assert.equal(f.sent.length, 1);
+  });
+}
+
+for (const { kind, failures, only } of [
+  { kind: "compact", failures: 1, only: false },
+  { kind: "compact", failures: 2, only: false },
+  { kind: "compact", failures: 1, only: true },
+  { kind: "webhook", failures: 1, only: false },
+  { kind: "webhook", failures: 2, only: false },
+] as const) {
+  test(`success ${kind}${only ? " as final step" : ""} retains submission when its result write fails ${failures} time(s)`, async t => {
+    const f = await setup(t);
+    f.config.settleWindowMs = 1;
+    f.config.hookRules[0].actions = [
+      kind === "compact" ? { type: "compact" } : { type: "notify", text: "fixture", target: "ops" },
+      ...(!only ? [{ type: "prompt", prompt: "must not send", completion: "accepted" } as const] : []),
+    ];
+    f.config.targets = [{ kind: "webhook", id: "ops", url: "https://example.invalid" }];
+    let effects = 0;
+    let writes = 0;
+    const modelMessages: string[] = [];
+    const priorStates: unknown[] = [];
+    if (kind === "webhook") t.mock.method(globalThis, "fetch", async () => {
+      effects++;
+      return new Response(null, { status: 204 });
+    });
+    f.session.send = async (text, id) => {
+      if (text !== "/compact") { modelMessages.push(id); return; }
+      assert.equal(kind, "compact");
+      effects++;
+      f.input(id, "out-of-band");
+      for (const listener of f.listeners) listener({ agentId: "a", epoch: "e", seq: 3, event: {
+        type: "timeline", provider: "codex", item: { type: "compaction", status: "completed", trigger: "manual" },
+      } } as Live);
+    };
+    const rename = fs.rename;
+    try {
+      fs.rename = async (from, to) => {
+        if (effects && writes < failures && String(to).startsWith(join(f.dir, "hooks", hash("a"), "runs") + "/")) {
+          writes++;
+          priorStates.push(JSON.parse(await fs.readFile(to, "utf8")).steps[0].submission);
+          throw new Error("fixture write failure after the effect");
+        }
+        return rename(from, to);
+      };
+      syncBuiltinESMExports();
+      await f.user("source");
+      const deadline = Date.now() + 3000;
+      while (f.controller.hooks.hasAgentWork("a") && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      assert.equal(f.controller.hooks.hasAgentWork("a"), false);
+    } finally {
+      fs.rename = rename;
+      syncBuiltinESMExports();
+    }
+    const [row] = await f.controller.hooks.history("a");
+    assert.equal(writes, failures);
+    assert.deepEqual(priorStates, Array(failures).fill("unknown"));
+    assert.equal(row.steps[0].submission, failures === 1 ? "accepted" : "unknown");
+    assert.equal(row.state, failures === 1 ? only ? "confirmed" : "settled" : "pending");
+    assert.equal(row.steps[1]?.submission, undefined);
+    await f.reload();
+    await f.turn("source");
+    assert.equal(effects, 1);
+    assert.deepEqual(modelMessages, []);
+    assert.equal(await f.controller.hooks.prompts.pending("a"), undefined);
+    assert.deepEqual((await f.controller.hooks.prompts.model("a")).attempts, []);
+  });
+}
+
+for (const change of ["external-input", "active-turn", "permissions", "model"] as const) {
+  test(`the last settings read cannot open a success send window for ${change}`, async t => {
+    let reads = 0;
+    let intervene: (() => void) | undefined;
+    const f = await setup(t, () => { reads++; intervene?.(); });
+    // Locate the last read before SDK invocation without prescribing guard internals.
+    let lastRead = 0;
+    f.session.send = async (_text, id) => { lastRead = reads; f.sent.push(id); f.input(id, "auto-first"); };
+    await f.user("first");
+    await f.turn("auto-first");
+    assert.ok(lastRead > 0);
+    reads = 0;
+    let intervened = false;
+    intervene = () => {
+      if (reads !== lastRead) return;
+      intervened = true;
+      if (change === "external-input") f.input("other", "external");
+      if (change === "active-turn") f.snapshot.activeTurn = { turnId: "other", startedAt: null };
+      if (change === "permissions") Object.assign(f.snapshot, { pendingPermissions: [{ id: "permission" }] });
+      if (change === "model") Object.assign(f.snapshot, { model: "changed" });
+    };
+    await f.user("second");
+    assert.ok(intervened);
+    assert.equal(f.sent.length, 1);
+    const model = await f.controller.hooks.prompts.model("a");
+    assert.equal(model.pending, null);
+    assert.equal(model.attempts.length, 1);
+  });
+}
+
+for (const kind of ["completed", "failed"] as const) {
+  test(`a terminal ahead of the projected prompt input cannot escape to ordinary feedback: ${kind}`, async t => {
+    const f = await setup(t);
+    await f.user("source");
+    const notes: string[] = [];
+    f.session.appendNote = async (_id, text) => { notes.push(text); };
+    f.config.hookRules[0].actions = [{ type: "note", text: "ordinary" }];
+    await f.reload();
+    assert.equal(await f.turn("late", kind), true);
+    assert.deepEqual(notes, []);
+    const tracker = f.controller.hooks.prompts;
+    assert.equal((await tracker.pending("a"))?.prompt?.outcomes?.[0]?.turnId, "late");
+    await assert.rejects(fs.access(tracker.terminalPath("a", "late")), { code: "ENOENT" });
+    f.input("ordinary-client", "ordinary");
+    assert.equal(await f.turn("ordinary"), false);
+    assert.deepEqual(notes, ["ordinary"]);
+    f.input(f.sent[0], "late");
+    await f.controller.inspect("a", f.session);
+    assert.equal(await tracker.pending("a"), undefined);
+    assert.equal(await f.turn("late", kind), true);
+    assert.deepEqual(notes, ["ordinary"]);
+    const source = (await f.controller.hooks.history("a")).find(row => row.turnId === "source");
+    assert.equal(source?.state, kind === "completed" ? "confirmed" : "failed");
+    assert.equal(f.sent.length, 1);
+  });
+}
+
+for (const owner of ["recovery", "accepted"] as const) {
+  test(`${owner} ownership survives missing projection, disabled rules, receipt expiry and marker compaction`, async t => {
+    const f = await setup(t);
+    if (owner === "accepted") {
+      f.config.hookRules[0].actions = [{ type: "prompt", prompt: "next", completion: "accepted" }];
+      f.session.send = async (_text, id) => { f.sent.push(id); };
+      await f.user("source");
+    } else {
+      await f.controller.store.rememberRecoveryMessage("a", "resume-1");
+    }
+    const id = f.sent[0] ?? "resume-1";
+    f.config.hookRules[0].actions = [{ type: "note", text: "ordinary" }];
+    const notes: string[] = [];
+    f.session.appendNote = async (_id, text) => { notes.push(text); };
+    await f.reload();
+    assert.equal(await f.turn("autonomous"), true);
+    assert.deepEqual(notes, []);
+    f.input(id, "autonomous");
+    f.config.enabled = false;
+    assert.equal(await f.turn("autonomous"), true);
+    const hooks = f.controller.hooks;
+    await fs.access(hooks.prompts.terminalPath("a", "autonomous"));
+    await hooks.pruneHistory("a", { now: Date.now() + 100 * 86400000, maxRecords: 0 });
+    await assert.rejects(fs.access(join(hooks.prompts.dir("a"), "messages", hash(id) + ".json")), { code: "ENOENT" });
+    await assert.rejects(fs.access(hooks.prompts.terminalPath("a", "autonomous")), { code: "ENOENT" });
+    f.config.enabled = true;
+    await f.reload();
+    assert.equal(await f.turn("autonomous"), true);
+    assert.equal(await f.turn("autonomous", "failed"), true);
+    assert.deepEqual(notes, []);
+    f.input("unrelated-message", "ordinary");
+    assert.equal(await f.turn("ordinary"), false);
+    assert.deepEqual(notes, ["ordinary"]);
+  });
+}
+
+test("an old automatic receipt does not lose an ordinary terminal while input projection catches up", async t => {
+  const f = await setup(t);
+  await f.controller.store.rememberRecoveryMessage("a", "earlier-recovery");
+  const notes: string[] = [];
+  f.session.appendNote = async (_id, text) => { notes.push(text); };
+  f.config.hookRules[0].actions = [{ type: "note", text: "ordinary" }];
+  const page = f.session.page.bind(f.session);
+  let reads = 0;
+  f.session.page = async () => {
+    if (++reads === 3) f.input("ordinary-client", "current");
+    return page();
+  };
+  assert.equal(await f.turn("current"), false);
+  assert.deepEqual(notes, ["ordinary"]);
+  await assert.rejects(fs.access(f.controller.hooks.prompts.terminalPath("a", "current")), { code: "ENOENT" });
+  await f.turn("current");
+  assert.deepEqual(notes, ["ordinary"]);
+});
+
+test("a released prompt's late terminal leaves its successor's live continuation intact", async t => {
+  const f = await setup(t);
+  const notes: string[] = [];
+  f.session.appendNote = async (_id, text) => { notes.push(text); };
+  f.session.send = async (_text, id) => { f.sent.push(id); f.input(id, "auto-" + f.sent.length); };
+  f.config.hookRules[0].actions.push({ type: "note", text: "after B" });
+  await f.user("A");
+  const status = await f.controller.cancel("a", f.session);
+  await f.controller.releaseWorkflow(f.session, status.incidentId);
+  await f.user("B");
+  assert.equal(f.sent.length, 2);
+  assert.equal(await f.turn("auto-1"), true);
+  assert.deepEqual(notes, []);
+  assert.equal((await f.controller.hooks.prompts.pending("a"))?.turnId, "B");
+  assert.equal(await f.turn("auto-2"), true);
+  assert.equal(await f.turn("auto-2"), true);
+  assert.deepEqual(notes, ["after B"]);
+  const row = (await f.controller.hooks.history("a")).find(row => row.turnId === "B");
+  assert.equal(row?.steps[1].submission, "accepted");
+});
+
+test("a stopped runner ignores callbacks already captured by the old subscription", async t => {
+  const f = await setup(t);
+  await f.user("source");
+  const [late] = f.listeners;
+  const old = f.controller.hooks;
+  await old.stop();
+  assert.equal(f.listeners.size, 0);
+  const model = t.mock.method(old.prompts, "model");
+  late({ agentId: "a", event: { type: "turn_completed", provider: "codex", turnId: "late" } } as Live);
+  await old.stop();
+  assert.equal(model.mock.callCount(), 0);
+});
+
+test("pending ownership waits for message identity; a later ordinary replay remains eligible", async t => {
+  const f = await setup(t);
+  await f.user("source");
+  const notes: string[] = [];
+  f.config.hookRules[0].actions = [{ type: "note", text: "ordinary" }];
+  f.session.appendNote = async (_id, text) => { notes.push(text); };
+  f.input("", "delayed");
+  const entry = (await f.session.page()).entries.at(-1)!;
+  assert.equal(await f.turn("delayed"), true);
+  assert.deepEqual(notes, []);
+  Object.assign(entry.item, { clientMessageId: "external-client" });
+  assert.equal(await f.turn("delayed"), false);
+  assert.equal(await f.turn("delayed"), false);
+  assert.deepEqual(notes, ["ordinary"]);
+  assert.equal((await f.controller.hooks.prompts.pending("a"))?.turnId, "source");
+});
+
+test("an unprojected terminal stays unclaimed on a transient page failure", async t => {
+  const f = await setup(t);
+  await f.user("source");
+  const notes: string[] = [];
+  f.config.hookRules[0].actions = [{ type: "note", text: "ordinary" }];
+  f.session.appendNote = async (_id, text) => { notes.push(text); };
+  const page = f.session.page;
+  f.session.page = async () => { throw new Error("projection offline"); };
+  assert.equal(await f.turn("automatic"), true);
+  assert.deepEqual(notes, []);
+  f.session.page = page;
+  f.input(f.sent[0], "automatic");
+  await f.reload();
+  const [row] = await f.controller.hooks.history("a");
+  assert.equal(row.state, "confirmed");
+  assert.equal(row.steps[0].observation?.turnId, "automatic");
+  assert.deepEqual(notes, []);
 });

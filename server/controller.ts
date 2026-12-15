@@ -1,6 +1,6 @@
 import { snapshotContract } from "../shared/execution-contract";
 import { correlatedFailure } from "../shared/error";
-import { completionFor } from "../shared/action-bindings";
+import { canonicalType, completionFor, isModelAction } from "../shared/action-bindings";
 import { HookRunner } from "./hook-runner";
 import { isCompletePage, messageIds } from "./prompt-tracker";
 import { boundList, failureFields, renderActions, resolveFailure } from "../shared/hook-actions";
@@ -8,7 +8,7 @@ import { runThresholdCompact } from "./compact";
 import { randomUUID } from "node:crypto";
 import type { PaseoApi } from "./sdk-types";
 import { STATUS_KEY, type HookExecutionStatus, type RecoverySettings, type RecoveryStatus } from "../shared/contracts";
-import { isCompactAction, isSessionUpdate, matchesRuleError, stepIdentity } from "../shared/rules";
+import { isSessionUpdate, matchesRuleError, stepIdentity } from "../shared/rules";
 import { assertIdle, assertUsable, bounded, hasUnconfirmedSubmission, Inbox, inputTurnId, latestInput, matchRecoveryRule, ruleVersion, runRecovery, sessionConfigHash, Stop, userSeq } from "./recovery";
 import { hash, Store, terminal, type Journal } from "./store";
 import { hookExecutionStatusForRecovery, publishHookExecutionSafely, sessionFor } from "./paseo-session";
@@ -35,6 +35,44 @@ type Retrying = {
 
 function publishHookReminder(session: Session, status: HookExecutionStatus) {
   publishHookExecutionSafely(session, status);
+}
+
+async function hasRetryEvidence(
+  record: Journal, session: Session, signal: AbortSignal, matchesFailure: (message: string) => boolean,
+) {
+  // Do not fall back to an earlier model step if the last submission was feedback.
+  const step = record.steps?.findLast(s => s.submission !== undefined);
+  if (record.steps) {
+    if (!step?.deliveryId || step.state === "已完成" || !isModelAction({ type: step.type })) return false;
+    if (record.steps.some(s => s !== step && s.submission !== undefined && s.state !== "已完成")) return false;
+  } else if (record.rule?.actions.some(isSessionUpdate)) return false;
+
+  // Pre-step journals only had the command/prompt IDs. Require the same
+  // delivery-specific timeline proof for them as for current records.
+  const compact = step ? canonicalType({ type: step.type }) === "command" : record.resumeSentAt === null;
+  const delivery = compact ? record.compactMessageId : record.resumeMessageId;
+  if (!delivery || (step && step.deliveryId !== delivery)) return false;
+  if (compact ? record.compactSentAt === null || record.resumeSentAt !== null : record.resumeSentAt === null) return false;
+  const observation = step?.observation;
+  const cursor = observation?.baselineSeq ?? record.baselineSeq;
+  if (!Number.isSafeInteger(cursor) || cursor < record.baselineSeq ||
+      (observation?.epoch !== undefined && observation.epoch !== record.epoch)) return false;
+  const page = await bounded(session.after(record.epoch, cursor), signal);
+  if (!isCompletePage(page) || page.epoch !== record.epoch) throw new Error("仍无法确认上次操作结果，请先检查原会话");
+
+  const input = latestInput(page.entries);
+  if (!input || input.seqEnd <= cursor || !messageIds(input).includes(delivery) ||
+      (observation?.inputSeq !== undefined && observation.inputSeq !== input.seqEnd)) return false;
+  const turnId = input.turnId ?? (observation?.inputSeq === input.seqEnd ? observation.turnId : undefined);
+  if (observation?.turnId && turnId !== observation.turnId) return false;
+  if (compact) {
+    return page.entries.some(e => e.seqStart > input.seqEnd && e.item.type === "compaction" &&
+      e.item.trigger === "manual" && e.item.status === "completed" && (!turnId || !e.turnId || e.turnId === turnId));
+  }
+  if (!turnId || (record.resumeTurnId && record.resumeTurnId !== turnId) ||
+      (record.resumeUserSeq !== null && record.resumeUserSeq !== input.seqEnd)) return false;
+  return page.entries.some(e => e.seqStart > input.seqEnd && e.turnId === turnId &&
+    e.item.type === "error" && matchesFailure(e.item.message));
 }
 
 export class Controller {
@@ -135,21 +173,35 @@ export class Controller {
   }
   private async reconcile(session: (id: string) => Session, agents: PaseoApi["agents"]) {
     await this.hooks.prompts.restore(session, agents);
-    for (const record of await this.store.list()) {
-      if (terminal.has(record.phase)) continue;
+    for (const candidate of await this.store.list()) {
+      if (this.stopped) return;
       try {
-        const release = await this.store.acquire(record.agentId);
-        try {
-          record.phase = hasUnconfirmedSubmission(record) ? "uncertain" : "paused";
-          record.reason = "插件重新加载后已暂停，先核对原会话状态；未自动重发消息";
-          record.updatedAt = Date.now();
-          await this.store.write(record);
-          void session(record.agentId).publish(record).catch(() => {});
-        } finally { await release(); }
+        await this.pauseInterrupted(candidate, "reload", session);
       } catch {
-        console.error("Skipped recovery journal during reconcile", { agentId: record.agentId });
+        console.error("Skipped recovery journal during reconcile", { agentId: candidate.agentId });
       }
     }
+  }
+  private async pauseInterrupted(candidate: Journal, source: "reload" | "cancel", session: (id: string) => Session | undefined) {
+    const release = await this.store.acquire(candidate.agentId);
+    try {
+      const record = await this.store.read(candidate.agentId);
+      if (this.stopped || !record || record.incidentId !== candidate.incidentId) return;
+      if (terminal.has(record.phase)) {
+        if (source === "reload") await this.store.pruneExpired(record);
+        return;
+      }
+      record.phase = hasUnconfirmedSubmission(record) ? "uncertain" : "paused";
+      record.reason = source === "reload"
+        ? "插件重新加载后已暂停，先核对原会话状态；未自动重发消息"
+        : "已取消自动续执行；已提交的操作可能继续运行";
+      record.updatedAt = Date.now();
+      await this.store.write(record);
+      if (this.stopped) return;
+      const published = session(record.agentId)?.publish(record);
+      if (source === "cancel") await published;
+      else void published?.catch(() => {});
+    } finally { await release(); }
   }
   busy(agentId: string) {
     const worker = this.running.get(agentId);
@@ -356,16 +408,17 @@ export class Controller {
       }
       releaseWorkflow ??= await this.store.claimWorkflow(session.id, "recovery");
       const attempts = (old?.attempts ?? []).filter(at => Date.now() - at < 3600000);
-      if (attempts.length >= settings.maxRecoveriesPerHourPerAgent) {
-        if (old) { old.phase = "tripped"; old.reason = "已达到每小时恢复次数限制"; old.updatedAt = Date.now(); await this.store.write(old); await session.publish(old); onPublished?.(); }
-        return;
-      }
+      // A blocked failure still owns its history entry and replay key. It
+      // neither consumes another attempt nor inherits the prior receipts.
+      const limited = attempts.length >= settings.maxRecoveriesPerHourPerAgent;
       const list = boundList(matchedRule, settings.actionLists);
       const configuredRule = { ...rule, actions: rule.actions };
       let preflightError: string | undefined;
-      try {
-        rule.actions = renderActions(rule.actions, facts);
-      } catch (e) { preflightError = (e as Error).message; }
+      if (limited) preflightError = "已达到每小时恢复次数限制";
+      else {
+        try { rule.actions = renderActions(rule.actions, facts); }
+        catch (e) { preflightError = (e as Error).message; }
+      }
       const incidentId = manual ? `${key}-${randomUUID()}` : key;
       const record: Journal = {
         schemaVersion: 1, agentId: session.id, provider: agent.provider, incidentId, phase: "detected",
@@ -384,7 +437,7 @@ export class Controller {
         startedAt: Date.now(), updatedAt: Date.now(), reason: "",
       };
       if (preflightError) {
-        record.phase = "paused"; record.reason = preflightError; record.attempts = attempts;
+        record.phase = limited ? "tripped" : "paused"; record.reason = preflightError; record.attempts = attempts;
         await this.store.write(record); await session.publish(record); onPublished?.(); return;
       }
       await this.store.write(record);
@@ -496,13 +549,9 @@ export class Controller {
         turnId = input.turnId ?? null;
       }
       if (old?.phase === "uncertain") {
-        const page = await bounded(session.after(old.epoch, old.baselineSeq), abort.signal);
-        if (!isCompletePage(page) || page.epoch !== old.epoch) throw new Error("仍无法确认上次操作结果，请先检查原会话");
         const previousRule = old.rule ?? resolveFailure(rule, settings.actionLists);
-        const requiresCompact = previousRule.actions.some(isCompactAction);
-        const confirmed = old.resumeSentAt
-          ? page.entries.some(e => e.seqEnd > (old.resumeUserSeq ?? Infinity) && e.item.type === "error" && matchesRuleError(previousRule, { message: e.item.message }, agent.provider, facts))
-          : requiresCompact && page.entries.some(e => e.item.type === "compaction" && e.item.trigger === "manual" && e.item.status === "completed");
+        const confirmed = await hasRetryEvidence(old, session, abort.signal, message =>
+          matchesRuleError(previousRule, { message }, agent.provider, facts));
         if (!confirmed) throw new Error("上次命令是否结束尚不确定，不能重复提交");
       }
       if (abort.signal.aborted) throw new Stop("paused", "自动续执行已取消；已提交的操作可能继续运行");
@@ -555,10 +604,7 @@ export class Controller {
     await this.running.get(agentId)?.done;
     const record = await this.store.read(agentId);
     if (record && !terminal.has(record.phase)) {
-      record.phase = hasUnconfirmedSubmission(record) ? "uncertain" : "paused";
-      record.reason = "已取消自动续执行；已提交的操作可能继续运行"; record.updatedAt = Date.now();
-      await this.store.write(record);
-      if (session) await session.publish(record);
+      await this.pauseInterrupted(record, "cancel", () => session);
     }
     if (session) await this.hooks.prompts.inspect(session, "cancel");
     return this.inspect(agentId);
@@ -571,7 +617,7 @@ export class Controller {
   async dispose() {
     this.stopped = true;
     this.disable();
-    await Promise.all([this.hooks.stop(), this.waitIdle()]);
+    await Promise.all([this.hooks.stop(), this.waitIdle(), this.bootstrap?.catch(() => {})]);
   }
   async waitIdle() {
     await Promise.allSettled([

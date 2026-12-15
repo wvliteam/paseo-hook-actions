@@ -31,10 +31,26 @@ function activeStep(row: Execution) {
   return row.steps.find(step => step.deliveryId === row.deliveryId) ?? row.steps[0];
 }
 
-type NextStep = { delivery: string; run: (model: Model, row: Execution) => Promise<void> };
+function automaticTurnPath(directory: string, agent: string, turn: string) {
+  return join(directory, "hooks", hash(agent), "automatic-turns", hash(turn) + ".json");
+}
+
+// Receipts expire. The turn marker survives their cleanup, including after compaction.
+export function rememberAutomaticTurn(directory: string, agent: string, turn: string, owner: string) {
+  return writeAtomic(automaticTurnPath(directory, agent, turn), owner);
+}
+
+type NextStep = { execution: string; delivery: string; run: (model: Model, row: Execution) => Promise<void> };
 export class PromptTracker {
   private nextSteps = new Map<string, NextStep>();
-  continueAfter(agent: string, delivery: string, run: NextStep["run"]) { this.nextSteps.set(agent, { delivery, run }); }
+  continueAfter(agent: string, execution: string, delivery: string, run: NextStep["run"]) {
+    this.nextSteps.set(agent, { execution, delivery, run });
+  }
+  cancelFor(agent: string, row: Execution, expected = this.nextSteps.get(agent)) {
+    if (!expected || expected.execution !== row.id || expected.delivery !== row.deliveryId ||
+        this.nextSteps.get(agent) !== expected) return false;
+    return this.nextSteps.delete(agent);
+  }
   cancelNext(agent: string) { this.nextSteps.delete(agent); }
   cancelAllNext() { this.nextSteps.clear(); }
   private restoring?: Promise<void>;
@@ -44,7 +60,7 @@ export class PromptTracker {
 
   dir(agent: string) { return join(this.directory, "hooks", hash(agent)); }
   path(agent: string, id: string) { return join(this.dir(agent), "runs", hash(id) + ".json"); }
-  terminalPath(agent: string, turn: string) { return join(this.dir(agent), "automatic-turns", hash(turn) + ".json"); }
+  terminalPath(agent: string, turn: string) { return automaticTurnPath(this.directory, agent, turn); }
   async model(agent: string): Promise<Model> {
     return (await readJson(join(this.dir(agent), "model.json")) as Model | null) ?? { pending: null, attempts: [] };
   }
@@ -78,6 +94,8 @@ export class PromptTracker {
     if (this.lifetime.aborted || row.state !== "pending") return;
     this.watches.get(agent)?.close();
     const update = (outcome?: Outcome, expired = false) => {
+      // A host can deliver a callback it captured before subscription.close().
+      if (this.lifetime.aborted) return;
       void this.serial(agent, async () => {
         const model = await this.model(agent);
         if (model.pending !== row.id || this.lifetime.aborted) { this.close(agent, row.id, delivery); return; }
@@ -129,7 +147,7 @@ export class PromptTracker {
       }
       model.pending = null;
       await this.saveModel(agent, model);
-      this.close(agent, row.id);
+      this.close(agent, row.id, row.deliveryId);
       return;
     }
     const previous = JSON.stringify([row.prompt, row.state]);
@@ -166,12 +184,12 @@ export class PromptTracker {
     }
     const terminal = evidence.outcomes?.find(entry => entry.turnId === evidence.observedTurnId);
     if (terminal && sameTimeline) {
-      if (Date.now() >= evidence.deadlineAt) this.cancelNext(agent);
+      if (Date.now() >= evidence.deadlineAt) this.cancelFor(agent, row);
       await this.finish(session, agent, model, row, terminal);
       return row;
     }
     if (Date.now() >= evidence.deadlineAt && row.state === "pending") {
-      this.cancelNext(agent);
+      this.cancelFor(agent, row);
       row.state = "uncertain";
       row.reason = step.state = "成功提示观察已超时，提交结果待核对";
       recordPromptDuration(row, step, evidence.deadlineAt);
@@ -180,13 +198,13 @@ export class PromptTracker {
       await this.save(agent, row);
       this.publishExecutionStatus(session, row);
     }
-    if (row.state === "uncertain") this.close(agent, row.id);
+    if (row.state === "uncertain") this.close(agent, row.id, row.deliveryId);
     else this.watch(session, row);
     return row;
   }
 
   async finish(session: Session, agent: string, model: Model, row: Execution, terminal: Outcome) {
-    this.close(agent, row.id);
+    this.close(agent, row.id, row.deliveryId);
     const step = activeStep(row);
     if (terminal.observedAt !== undefined && step.completion !== "accepted") {
       recordPromptDuration(row, step, terminal.observedAt);
@@ -205,10 +223,10 @@ export class PromptTracker {
     }
     await this.save(agent, row);
     this.publishExecutionStatus(session, row);
-    await writeAtomic(this.terminalPath(agent, terminal.turnId), row.id);
-    const canContinue = next && this.nextSteps.get(agent) === next && next.delivery === row.deliveryId && !this.lifetime.aborted;
-    this.cancelNext(agent);
-    if (hasNext && terminal.kind === "completed" && model.pending === row.id && canContinue) {
+    await rememberAutomaticTurn(this.directory, agent, terminal.turnId, row.id);
+    // A late callback from an explicitly released run must not take a newer continuation.
+    const claimed = next && this.cancelFor(agent, row, next);
+    if (claimed && hasNext && terminal.kind === "completed" && model.pending === row.id && !this.lifetime.aborted) {
       await next.run(model, row);
       return;
     }
@@ -225,8 +243,8 @@ export class PromptTracker {
       const row = await this.reconcile(session, model, page);
       if (!row || !model.pending) return;
       if (action === "cancel") {
-        this.cancelNext(agent);
-        this.close(agent, row.id);
+        this.cancelFor(agent, row);
+        this.close(agent, row.id, row.deliveryId);
         const step = activeStep(row);
         row.state = "uncertain";
         row.reason = step.state = "成功提示观察已取消，提交结果待核对";
@@ -242,7 +260,8 @@ export class PromptTracker {
           throw new Error("缺少可核对的轮次证据。请检查原会话，或完成一次带来源凭据的用户轮次后再解除占用。");
         }
         // Releasing ownership establishes neither successful completion nor retraction of the sent prompt.
-        this.close(agent, row.id);
+        this.cancelFor(agent, row);
+        this.close(agent, row.id, row.deliveryId);
         row.state = "settled"; row.reason = activeStep(row).state = "已人工核对并解除占用，原轮次结果未知";
         await this.save(agent, row);
         this.publishExecutionStatus(session, row);

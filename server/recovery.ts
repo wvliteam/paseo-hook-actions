@@ -1,9 +1,9 @@
 import { chainIssue } from "../shared/action-bindings";
 import type { Facts } from "../shared/event-catalog";
 import { boundList, failureFields, type ActionList } from "../shared/hook-actions";
-import { evaluateRecoveryRule, isCompactAction, isSessionUpdate, matchesRuleError, stepIdentity, type RecoveryRule, type RuleError } from "../shared/rules";
+import { evaluateRecoveryRule, isCompactAction, isSessionUpdate, stepIdentity, type RecoveryRule, type RuleError } from "../shared/rules";
 import { NOTIFY_QUOTA_EXCEEDED, performSessionUpdate } from "./feedback";
-import { isCompletePage } from "./prompt-tracker";
+import { isCompletePage, messageIds, rememberAutomaticTurn } from "./prompt-tracker";
 import { DeliveryUncertain } from "./types";
 import type { PaseoAgent } from "./sdk-types";
 import { COMPACT_ABSOLUTE_CAP_MS, type Phase, type RecoverySettings } from "../shared/contracts";
@@ -89,17 +89,52 @@ export class Inbox {
   compactStartedAt: number | null = null;
   compactEndedAt: number | null = null;
   private latestSeq = -1;
+  get currentSeq() { return Math.max(this.record.baselineSeq, this.latestSeq); }
   private compactAfterSeq = Infinity;
   private compactInputSeq: number | null = null;
   beginCompact() {
     this.compactStartedAt = null;
     this.compactEndedAt = null;
     this.compactInputSeq = null;
-    this.compactAfterSeq = Math.max(this.record.baselineSeq, this.latestSeq);
+    this.compactAfterSeq = this.currentSeq;
   }
   compactError = false;
   foreignInput = false;
-  readonly outcomes: Array<{ turnId: string | null; outcome: TurnEvent["outcome"]; observedAt: number }> = [];
+  private readonly outcomes = new Map<string, { outcome: TurnEvent["outcome"]; observedAt: number }>();
+  private readonly finishedTurns = new Set<string>();
+  private resume?: { afterSeq: number; candidate?: string; ambiguous?: boolean };
+
+  beginResume() {
+    // Start the correlation window at the SDK call, not at the earlier journal write.
+    this.outcomes.clear();
+    this.resume = { afterSeq: this.currentSeq };
+  }
+  private observeOutcome(turnId: string | null, outcome: TurnEvent["outcome"]) {
+    if (!this.resume || !turnId || turnId === this.record.failedTurnId || this.finishedTurns.has(turnId)) return;
+    const prior = this.outcomes.get(turnId);
+    if (prior) {
+      if (prior.outcome.kind !== outcome.kind) this.lost = true;
+    } else if (this.outcomes.size >= 64) this.lost = true;
+    else this.outcomes.set(turnId, { outcome, observedAt: performance.now() });
+  }
+  resumeOwner() {
+    const { resumeUserSeq, resumeTurnId } = this.record;
+    if (!this.resume || this.foreignInput || this.lost || resumeUserSeq === null) return;
+    const turnId = resumeTurnId ?? (this.resume.ambiguous ? undefined : this.resume.candidate);
+    if (!turnId || turnId === this.record.failedTurnId || this.finishedTurns.has(turnId)) return;
+    if (!resumeTurnId && !this.outcomes.has(turnId)) return;
+    return { turnId, baselineSeq: this.resume.afterSeq, inputSeq: resumeUserSeq };
+  }
+  resumeTerminal() {
+    const owner = this.resumeOwner();
+    if (!owner) return;
+    const terminal = this.outcomes.get(owner.turnId);
+    if (!terminal) return;
+    this.record.resumeTurnId = owner.turnId;
+    this.finishedTurns.add(owner.turnId);
+    this.resume = undefined;
+    return { ...terminal, ...owner };
+  }
   private waiters = new Set<() => void>();
   constructor(
     readonly record: Pick<Journal, "epoch" | "baselineSeq" | "failedTurnId" | "compactMessageId" | "resumeMessageId" | "resumeSentAt" | "resumeTurnId" | "resumeUserSeq">,
@@ -119,8 +154,7 @@ export class Inbox {
   }
   turn(event: TurnEvent) {
     if (!this.armed || (event.turnId && event.turnId === this.record.failedTurnId)) return;
-    this.outcomes.push({ turnId: event.turnId, outcome: event.outcome, observedAt: performance.now() });
-    if (this.outcomes.length > 64) this.lost = true;
+    this.observeOutcome(event.turnId, event.outcome);
     if (this.rule.actions.some(isCompactAction) && !this.record.resumeSentAt && event.outcome.kind !== "completed") this.compactError = true;
     this.changed();
   }
@@ -134,41 +168,41 @@ export class Inbox {
         : e.type === "turn_canceled" ? { kind: "canceled", reason: e.reason } : { kind: "completed" };
       // The normalized lifecycle hook supplies the authoritative turn id.
       if (this.rule.actions.some(isCompactAction) && !this.record.resumeSentAt && outcome.kind !== "completed") this.compactError = true;
-      if (e.turnId) this.outcomes.push({ turnId: e.turnId, outcome, observedAt: performance.now() });
+      if (e.turnId) this.observeOutcome(e.turnId, outcome);
       this.changed();
     }
-    if (this.record.resumeSentAt && e.type === "turn_started" && e.turnId && !this.record.resumeTurnId) {
-      // Codex /compact is out-of-band and does not allocate a model turn. The first
-      // subsequently started turn is therefore the one prompted by our continuation.
-      this.record.resumeTurnId = e.turnId;
-      this.changed();
+    if (this.resume && e.type === "turn_started" && e.turnId &&
+        e.turnId !== this.record.failedTurnId && !this.finishedTurns.has(e.turnId)) {
+      // Agent message projections may lack a turn id. Only an unambiguous start
+      // AFTER our input can supply one; an explicit input id always wins.
+      const { candidate } = this.resume;
+      if (this.record.resumeUserSeq === null || (candidate ? candidate !== e.turnId : this.outcomes.has(e.turnId))) {
+        this.resume.ambiguous = true;
+      } else this.resume.candidate = e.turnId;
     }
     if (e.type === "timeline" && "seq" in event && typeof event.seq === "number") {
-      if (event.epoch && event.epoch !== this.record.epoch) { this.lost = true; this.changed(); return; }
-      this.item(e.item, event.seq, e.turnId);
+      if (!Number.isSafeInteger(event.seq) || event.epoch && event.epoch !== this.record.epoch) {
+        this.lost = true; this.changed(); return;
+      }
+      this.item(e.item, event.seq, e.turnId, event.epoch === this.record.epoch);
     }
   }
-  item(item: Entry["item"], seq: number, turnId?: string) {
+  item(item: Entry["item"], seq: number, turnId?: string, sameEpoch = true) {
     if (!this.armed || seq <= this.record.baselineSeq) return;
     this.latestSeq = Math.max(this.latestSeq, seq);
-    if (item.type === "user_message") {
-      if (item.clientMessageId === this.record.compactMessageId || item.messageId === this.record.compactMessageId) this.compactInputSeq = seq;
-      const own = [this.record.compactMessageId, this.record.resumeMessageId].some(id => item.clientMessageId === id || item.messageId === id);
-      if (!own) this.foreignInput = true;
-      else if (item.clientMessageId === this.record.resumeMessageId || item.messageId === this.record.resumeMessageId) {
-        this.record.resumeUserSeq = seq;
-        if (turnId) this.record.resumeTurnId = turnId;
+    if (item.type === "user_message" || item.type === "tool_call" && item.agentMessage?.event === "message") {
+      const ids = messageIds({ item });
+      if (ids.includes(this.record.compactMessageId)) this.compactInputSeq = seq;
+      else if (!ids.includes(this.record.resumeMessageId) || (!this.resume && seq !== this.record.resumeUserSeq)) this.foreignInput = true;
+      else if (sameEpoch && this.resume && seq > this.resume.afterSeq) {
+        if ((this.record.resumeUserSeq !== null && this.record.resumeUserSeq !== seq) ||
+            (turnId && this.record.resumeTurnId && this.record.resumeTurnId !== turnId)) this.lost = true;
+        else {
+          this.record.resumeUserSeq = seq;
+          if (turnId) this.record.resumeTurnId = turnId;
+        }
       }
-    }
-    if (item.type === "tool_call" && item.agentMessage?.event === "message") {
-      const ownCompact = item.callId === `paseo-agent-message:${this.record.compactMessageId}`;
-      const ownResume = item.callId === `paseo-agent-message:${this.record.resumeMessageId}`;
-      if (ownCompact) this.compactInputSeq = seq;
-      if (!ownCompact && !ownResume) this.foreignInput = true;
-      if (ownResume) {
-        this.record.resumeUserSeq = seq;
-        if (turnId) this.record.resumeTurnId = turnId;
-      }
+      this.changed();
     }
     if (this.record.resumeSentAt) return;
     if (!this.rule.actions.some(isCompactAction)) return;
@@ -194,7 +228,7 @@ export function timelineScanner(session: Session, inbox: Inbox, signal: AbortSig
   return async () => {
     for (let pages = 0; pages < 20; pages++) {
       const page = await bounded(session.after(epoch, cursor), signal);
-      if (!isCompletePage(page, { allowNewer: true }) || page.epoch !== epoch ||
+      if (!isCompletePage(page, { allowNewer: true }) || page.epoch !== epoch || (page.agentId && page.agentId !== session.id) ||
           (page.endCursor && (page.endCursor.epoch !== epoch || !Number.isSafeInteger(page.endCursor.seq)))) {
         throw new Stop("uncertain", "时间线窗口已失效，未继续发送消息");
       }
@@ -207,7 +241,12 @@ export function timelineScanner(session: Session, inbox: Inbox, signal: AbortSig
       next = Math.max(next, page.endCursor?.seq ?? cursor);
       if (page.hasNewer && next <= cursor) break;
       cursor = next;
-      if (!page.hasNewer) return;
+      if (!page.hasNewer) {
+        // A canonical projection can acquire its turn id later without advancing seq.
+        const { resumeUserSeq, resumeTurnId } = inbox.record;
+        if (resumeUserSeq !== null && !resumeTurnId) cursor = Math.min(cursor, resumeUserSeq - 1);
+        return;
+      }
     }
     throw new Stop("uncertain", "时间线变化过多，无法可靠核对恢复结果");
   };
@@ -294,29 +333,15 @@ export async function runRecovery(
     if (signal.aborted) throw new Stop("paused", "自动恢复已取消");
     return settings;
   };
-  const prepareSend = async (index: number, id: string) => {
-    await store.rememberRecoveryMessage(session.id, id);
-    const status = record.steps?.[index];
-    if (status) {
-      status.deliveryId = id;
-      status.submission = "unknown";
-      status.state = "提交结果待确认";
-      await store.write(record);
-    }
-    try {
-      await checkSettings();
-      inbox.guard();
-    } catch (error) {
-      if (status) { status.state = "未提交"; delete status.submission; }
-      throw error;
-    }
-  };
+  let awaitingResume = false;
   const fence = async () => {
     inbox.guard();
     const settings = await checkSettings();
     const agent = await read(session.snapshot());
     assertUsable(agent, settings);
-    if (rule.workspaceIds && !rule.workspaceIds.includes(agent.workspaceId ?? "")) throw new Stop("paused", "会话工作区发生变化");
+    if (agent.id !== session.id || agent.id !== record.agentId) throw new Stop("paused", "会话身份发生变化");
+    if ((record.contract && (record.contract.workspaceId ?? null) !== (agent.workspaceId ?? null)) ||
+        (rule.workspaceIds && !rule.workspaceIds.includes(agent.workspaceId ?? ""))) throw new Stop("paused", "会话工作区发生变化");
     if (sessionConfigHash(agent) !== record.configHash) throw new Stop("paused", "会话配置发生变化，已暂停自动续执行");
     await scan(); inbox.guard();
     return agent;
@@ -335,11 +360,12 @@ export async function runRecovery(
     const invalidChain = chainIssue("failed", rule.actions);
     if (invalidChain) throw new Stop("paused", invalidChain);
     await step("checking");
-    const observation = session.observe(event => inbox.live(event));
+    const observation = session.observe(event => { if (event.agentId === session.id) inbox.live(event); });
     unsubscribe = observation.close;
     await read(observation.ready);
     const initial = await read(session.page());
-    if (initial.error || initial.epoch !== record.epoch || userSeq(initial.entries) !== record.userSeq) throw new Stop("paused", "失败后出现了新输入或时间线变化");
+    if (!isCompletePage(initial, { allowNewer: true }) || initial.epoch !== record.epoch ||
+        userSeq(initial.entries) !== record.userSeq) throw new Stop("paused", "失败后出现了新输入或时间线变化");
     inbox.armed = true;
     assertIdle(await fence());
     const settings = await readSettings();
@@ -388,40 +414,80 @@ export async function runRecovery(
         record.compactMessageId = "tlr-compact-" + record.incidentId + "-" + (stepRecord?.stepId ?? actionIndex);
         record.resumeMessageId = "tlr-resume-" + record.incidentId + "-" + (stepRecord?.stepId ?? actionIndex);
       }
-      if (needsCompact) {
-        const releaseCompact = await acquireCompact();
-        try {
-          await executeCompact(session, record.compactMessageId, settings, signal, inbox, pollMs, fence, {
-            prepare: async () => {
-              record.compactSentAt = Date.now();
-              await step("compact_dispatching");
-              await prepareSend(actionIndex, record.compactMessageId);
-            },
-            submitting: () => startStepTimer(stepRecord),
-            accepted: async () => {
-              if (stepRecord) stepRecord.submission = "accepted";
-              await step("compact_waiting");
-            },
-            settling: () => step("settling"),
-            absoluteCapMs: options.compactAbsoluteCapMs,
-          });
-        } finally { releaseCompact(); }
+      const stamp = needsCompact ? "compactSentAt" : "resumeSentAt";
+      const previousStamp = record[stamp];
+      const id = needsCompact ? record.compactMessageId : record.resumeMessageId;
+      const prepare = async () => {
+        record[stamp] = Date.now();
+        await step(needsCompact ? "compact_dispatching" : "resume_dispatching");
+        await store.rememberRecoveryMessage(session.id, id);
+        if (stepRecord) {
+          stepRecord.deliveryId = id;
+          stepRecord.submission = "unknown";
+          stepRecord.state = "提交结果待确认";
+          stepRecord.observation = { epoch: record.epoch, baselineSeq: inbox.currentSeq };
+          await store.write(record);
+        }
+      };
+      let submitted = false;
+      const submitting = () => {
+        submitted = true;
+        return startStepTimer(stepRecord);
+      };
+      try {
+        if (needsCompact) {
+          const releaseCompact = await acquireCompact();
+          try {
+            await executeCompact(session, id, settings, signal, inbox, pollMs, fence, {
+              prepare, submitting,
+              accepted: async () => {
+                if (stepRecord) stepRecord.submission = "accepted";
+                await step("compact_waiting");
+              },
+              settling: () => step("settling"),
+              absoluteCapMs: options.compactAbsoluteCapMs,
+            });
+          } finally { releaseCompact(); }
+          if (stepRecord) stepRecord.state = "已完成";
+          continue;
+        }
+        if (action.type !== "continue" && action.type !== "prompt") throw new Stop("paused", "不支持的动作类型");
+        await prepare();
+        // The SDK queues on busy sessions. Revalidate after every durable write,
+        // then leave no asynchronous preparation between the guard and send.
+        assertIdle(await fence());
+        inbox.guard();
+        if (signal.aborted) throw new Stop("paused", "自动恢复已取消");
+      } catch (error) {
+        // A persisted reservation is not proof of an SDK call. A crash, unlike
+        // this local rejection, still leaves the conservative unknown marker.
+        if (!submitted) {
+          record[stamp] = previousStamp;
+          if (stepRecord) {
+            stepRecord.state = "未提交";
+            delete stepRecord.submission;
+            delete stepRecord.deliveryId;
+            delete stepRecord.observation;
+          }
+          if (error instanceof Stop && error.phase === "uncertain") throw new Stop("paused", error.message);
+        }
+        throw error;
       }
-      if (needsCompact) { if (record.steps) record.steps[actionIndex].state = "已完成"; continue; }
-      if (action.type !== "continue" && action.type !== "prompt") throw new Stop("paused", "不支持的动作类型");
-      const continuation = action;
       let completed = false;
-      record.resumeSentAt = Date.now();
-      await step("resume_dispatching");
-      inbox.guard();
-      await checkSettings();
-      inbox.guard();
-      await prepareSend(actionIndex, record.resumeMessageId);
-      finishStep = startStepTimer(stepRecord);
-      await read(session.send(continuation.prompt, record.resumeMessageId));
+      finishStep = submitting();
+      inbox.beginResume();
+      awaitingResume = true;
+      await read(session.send(action.prompt, id));
       if (stepRecord) stepRecord.submission = "accepted";
-      if (continuation.completion === "accepted") {
+      if (action.completion === "accepted") {
         finishStep();
+        // Do not wait for a turn, but retain any identity already verified at ACK.
+        const owner = inbox.resumeOwner();
+        if (owner) {
+          record.resumeTurnId = owner.turnId;
+          if (stepRecord) stepRecord.observation = { epoch: record.epoch, ...owner };
+          await rememberAutomaticTurn(store.directory, session.id, owner.turnId, record.incidentId);
+        }
         if (stepRecord) stepRecord.state = "SDK 已接收，未等待轮次结束";
         await step("accepted", "已达到此步骤的接收条件，轮次结果尚未确认");
         return;
@@ -430,36 +496,32 @@ export async function runRecovery(
       const resumeDeadline = Date.now() + settings.resumeObservationTimeoutMs;
       while (Date.now() < resumeDeadline) {
         const agent = await fence();
-        // Correlate terminal hooks with the actual submitted user row, not just the next turn.
-        if (record.resumeTurnId) {
-          const terminal = inbox.outcomes.find(value => value.turnId === record.resumeTurnId);
-          if (terminal) {
-            finishStep(terminal.observedAt);
-            const { outcome } = terminal;
-            if (stepRecord) stepRecord.observation = { epoch: record.epoch, baselineSeq: record.baselineSeq,
-              inputSeq: record.resumeUserSeq ?? undefined, turnId: record.resumeTurnId, outcome: outcome.kind };
-            if (outcome.kind === "completed") { completed = true; break; }
-            if (stepRecord) {
-              stepRecord.state = outcome.kind === "failed" ? "失败" : "已取消";
-              if (outcome.kind === "failed") stepRecord.failed = true;
-            }
-            if (outcome.kind === "failed" && record.resumeUserSeq !== null) {
-              record.lastFailure = {
-                turnId: record.resumeTurnId, inputSeq: record.resumeUserSeq,
-                messageHash: hash(outcome.error.message), code: outcome.error.code,
-              };
-            }
-            if (outcome.kind === "failed") {
-              const evidence = correlatedFailure(outcome.error, agent.lastError);
-              const errorCandidates = evidence.candidates;
-              const facts = failureFields({ ...agent, turnId: record.resumeTurnId,
-                error: evidence.error });
-              if (errorCandidates.some(candidate => matchesRuleError(rule, candidate, record.provider, facts))) {
-                throw new Stop("tripped", "续执行仍命中此恢复规则，已停止自动循环");
-              }
-            }
-            throw new Stop("paused", outcome.kind === "canceled" ? "续执行已被取消" : "续执行出现其他错误，未自动重试");
+        const terminal = inbox.resumeTerminal();
+        if (terminal) {
+          finishStep(terminal.observedAt);
+          awaitingResume = false;
+          const { outcome, baselineSeq, inputSeq, turnId } = terminal;
+          if (stepRecord) stepRecord.observation = { epoch: record.epoch, baselineSeq, inputSeq, turnId, outcome: outcome.kind };
+          await rememberAutomaticTurn(store.directory, session.id, turnId, record.incidentId);
+          if (outcome.kind === "completed") { completed = true; break; }
+          if (stepRecord) {
+            stepRecord.state = outcome.kind === "failed" ? "失败" : "已取消";
+            if (outcome.kind === "failed") stepRecord.failed = true;
           }
+          if (outcome.kind === "failed") {
+            record.lastFailure = {
+              turnId, inputSeq,
+              messageHash: hash(outcome.error.message), code: outcome.error.code,
+            };
+            const evidence = correlatedFailure(outcome.error, agent.lastError);
+            const errorCandidates = evidence.candidates;
+            const facts = failureFields({ ...agent, turnId,
+              error: evidence.error });
+            if (evaluateRecoveryRule(rule, record.provider, errorCandidates, agent.workspaceId, facts).matches) {
+              throw new Stop("tripped", "续执行仍命中此恢复规则，已停止自动循环");
+            }
+          }
+          throw new Stop("paused", outcome.kind === "canceled" ? "续执行已被取消" : "续执行出现其他错误，未自动重试");
         }
         const phase = agent.pendingPermissions.length ? "awaiting_permission" : "resume_waiting";
         if (record.phase !== phase) await step(phase);
@@ -475,7 +537,7 @@ export async function runRecovery(
     const unconfirmed = hasUnconfirmedSubmission(record);
     const abortedOrDisabled = signal.aborted || (error instanceof Stop && error.message === "自动恢复已关闭");
     const phase = error instanceof Stop
-      ? (error.phase === "paused" && unconfirmed && abortedOrDisabled ? "uncertain" : error.phase)
+      ? (error.phase === "paused" && unconfirmed && (awaitingResume || abortedOrDisabled) ? "uncertain" : error.phase)
       : (unconfirmed ? "uncertain" : "paused");
     const reason = error instanceof Stop
       ? (phase === "uncertain" && error.phase === "paused" ? "已停止自动续执行，但已提交的操作结果待确认，请核对原会话" : error.message)

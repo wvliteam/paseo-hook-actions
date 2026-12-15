@@ -188,9 +188,11 @@ export function evaluateRecoveryRule(rule: RecoveryRule, provider: string, error
   if (!rule.enabled) return { matches: false, reason: "已停用" };
   if (rule.workspaceIds && !rule.workspaceIds.includes(workspaceId ?? "")) return { matches: false, reason: "工作区不匹配" };
   if (rule.conditions) {
-    for (const error of errors) {
-      const codes = [...errorCodes(error)];
-      const index = rule.conditions.findIndex(group => matchConditions([group], provider, error.message, codes, facts));
+    // Only correlated representations of one failure enter this matcher.
+    // Keep positive comparisons and message predicates local to each candidate.
+    const candidates = errors.map(error => ({ message: error.message, codes: [...errorCodes(error)] }));
+    for (const { message, codes } of candidates) {
+      const index = rule.conditions.findIndex(group => matchConditions([group], provider, message, codes, facts, candidates));
       if (index >= 0) return { matches: true, reason: `条件组 ${index + 1} 通过` };
     }
     return { matches: false, reason: "没有条件组通过" };

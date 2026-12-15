@@ -8,7 +8,7 @@ import type { PaseoApi, PaseoAgent, AgentPermissionRequest, AgentPermissionRespo
 import type { PluginHookAgent, PluginHookEvents } from "@getpaseo/plugin/server";
 import type { RecoverySettings, RecoveryStatus } from "../shared/contracts";
 import { eventFields, hookActions, hookMatches } from "../shared/hook-actions";
-import { eventSpecificKeys, isObserverEvent, isRequestLaneEvent, projectFields, readField, requestFieldKeys, type HookEvent, type Facts } from "../shared/event-catalog";
+import { eventSpecificKeys, isObserverEvent, isRequestLaneEvent, projectFields, readField, requestFieldKeys, testPredicate, type Predicate, type HookEvent, type Facts } from "../shared/event-catalog";
 import { failedToolDetails, PERMISSION_FIELDS_VERSION } from "../shared/event-projection";
 import type { Controller } from "./controller";
 import { requestLane, type HookRunner } from "./hook-runner";
@@ -22,6 +22,8 @@ import type { Entry, Session } from "./types";
 type RequestEvent = PluginHookEvents["agent.permission.before"];
 type ReminderAgent = { id: string; background?: boolean };
 type Reminder = { agent: ReminderAgent; event: "slowRequest" | "slowTurn"; id: string; start: number; facts: Facts; fired?: string[]; openId?: string };
+// As for readOpenGeneration: null means unreadable, undefined means confirmed absent.
+type DeferredReminder = { reminder: Reminder; openId: string | null | undefined };
 type Observer = { close(): void; refresh(): void };
 function requestFacts(request: AgentPermissionRequest): Facts {
   return { ...projectFields({ request }, requestFieldKeys), "$requestFieldsVersion": PERMISSION_FIELDS_VERSION };
@@ -115,6 +117,24 @@ function isReminder(value: unknown): value is Reminder {
     (reminder.openId === undefined || typeof reminder.openId === "string" && reminder.openId.length > 0) &&
     (reminder.fired === undefined || Array.isArray(reminder.fired) && reminder.fired.every(id => typeof id === "string"));
 }
+// Each valid AND group has a positive gte. Other numeric tests can delay
+// activation or exclude individual instants. Only these four comparisons can
+// turn true as time advances; use the shared matcher for all bounds (incl. lt/lte).
+function waitBoundaries(group: Predicate[], event: Reminder["event"]) {
+  const waits = group.filter(test => test.field === "wait.minutes");
+  const candidates = new Set<number>();
+  for (const { op, value } of waits) {
+    if (op !== "gte" && op !== "gt" && op !== "equal" && op !== "not_equal") continue;
+    const minutes = Number(value);
+    const ms = Math.round(minutes * 60_000);
+    if (!Number.isSafeInteger(ms)) continue;
+    // Compare on the same millisecond clock as hookMatches, including fractional
+    // minutes whose multiplication by 60000 rounds just above/below an integer.
+    const reached = op === "gt" || op === "not_equal" ? ms / 60_000 > minutes : ms / 60_000 >= minutes;
+    candidates.add(reached ? ms : ms + 1);
+  }
+  return [...candidates].filter(ms => waits.every(test => testPredicate(test, { "wait.minutes": ms / 60_000 }, event)));
+}
 const EVENT_RETENTION_MS = 30 * 86400000;
 type AgentActivity = "active" | "inactive" | "missing" | "unknown";
 
@@ -122,12 +142,16 @@ export class EventRuntime {
   private permissionGuards = new Map<string, (settings: RecoverySettings | null) => void>();
   private observers = new Map<string, Observer>();
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
+  // New reminders stay in memory until both the open marker and settings are readable.
+  private waitingForOpen = new Map<string, DeferredReminder>();
+  private settingsRetry?: ReturnType<typeof setTimeout>;
   private tasks = new Map<string, Promise<void>>();
   private maintenanceTasks = new Set<Promise<unknown>>();
   private lifetime = new AbortController();
   private api?: PaseoApi;
   private openIds = new Map<string, string>();
   private openWrites = new Map<string, Promise<void>>();
+  private removingRequests = new Map<string, { facts?: Facts }>();
   private requestFiles = {
     stat: (path: string) => stat(path),
     read: (path: string) => readState<{ agentId?: unknown; requestId?: unknown; done?: unknown; facts?: Facts }>(path),
@@ -152,15 +176,37 @@ export class EventRuntime {
     void this.runner.prompts.restore(id => sessionFor(paseo, id), paseo.agents).catch(() => console.error("Unable to restore hook prompt observers"));
     this.settingsChanged();
   }
+  private async reminderSettings() {
+    try { return await this.settings(); } catch { return undefined; }
+  }
+  private retrySettings() {
+    if (this.settingsRetry || this.lifetime.signal.aborted) return;
+    this.settingsRetry = setTimeout(() => {
+      this.settingsRetry = undefined;
+      this.settingsChanged();
+    }, 30_000);
+    this.settingsRetry.unref();
+  }
   settingsChanged(settings?: RecoverySettings | null) {
     if (settings !== undefined) for (const check of this.permissionGuards.values()) check(settings);
-    if (settings === null || !this.api || this.lifetime.signal.aborted) return;
+    if (!this.api || this.lifetime.signal.aborted) return;
+    if (settings === null) return this.retrySettings();
     this.changes = this.changes.then(async () => {
       if (this.lifetime.signal.aborted) return;
-      const config = await this.settings();
+      const config = await this.reminderSettings();
+      if (this.lifetime.signal.aborted) return;
+      if (!config) {
+        console.error("Unable to read hook settings; will retry observer refresh");
+        this.retrySettings();
+        return;
+      }
+      clearTimeout(this.settingsRetry);
+      this.settingsRetry = undefined;
       for (const timer of this.timers.values()) clearTimeout(timer);
       this.timers.clear();
-      await this.restore();
+      // Retry independently: one failed lane must not prevent observer restoration.
+      const retries = Array.from(this.waitingForOpen, ([key, r]) => this.retryOpen(key, r));
+      await Promise.all([this.restore(), Promise.allSettled(retries)]);
       const rules = config.enabled ? config.hookRules.filter(r => r.enabled && isObserverEvent(r.event)) : [];
       if (!rules.length) {
         for (const observer of this.observers.values()) observer.close();
@@ -188,6 +234,7 @@ export class EventRuntime {
   }
   opened(agentId: string) {
     if (this.lifetime.signal.aborted) return Promise.resolve();
+    this.cancelOpenRetries(agentId);
     const id = randomUUID();
     this.openIds.set(agentId, id);
     return this.queueOpenState(agentId, () => writeAtomic(this.openPath(agentId), { id, agentId, updatedAt: Date.now(), generationBoundReminders: true }))
@@ -197,18 +244,19 @@ export class EventRuntime {
   // Only ENOENT proves absence. A damaged or unreadable marker (null) cannot
   // establish that a persisted generation is obsolete.
   private async readOpenGeneration(agentId: string) {
-    const persisted = await readState<{ id?: unknown; agentId?: unknown; generationBoundReminders?: unknown }>(
+    const persisted = await readState<{ id?: unknown; agentId?: unknown; generationBoundReminders?: unknown; updatedAt?: unknown }>(
       this.openPath(agentId),
     ).catch(() => null);
     if (persisted === undefined) return undefined;
     if (typeof persisted?.id !== "string" || !persisted.id ||
         (persisted.agentId !== undefined && persisted.agentId !== agentId) ||
         (persisted.generationBoundReminders !== undefined && typeof persisted.generationBoundReminders !== "boolean")) return null;
-    return { id: persisted.id, generationBoundReminders: persisted.generationBoundReminders === true };
+    return { id: persisted.id, generationBoundReminders: persisted.generationBoundReminders === true,
+      updatedAt: typeof persisted.updatedAt === "number" ? persisted.updatedAt : undefined };
   }
   private currentOpenGeneration(agentId: string) {
     const current = this.openIds.get(agentId);
-    return current ? Promise.resolve({ id: current, generationBoundReminders: true })
+    return current ? Promise.resolve({ id: current, generationBoundReminders: true, updatedAt: undefined })
       : this.queueOpenState(agentId, () => this.readOpenGeneration(agentId));
   }
   private async agentActivity(agentId: string): Promise<AgentActivity> {
@@ -262,11 +310,16 @@ export class EventRuntime {
         // A late callback can queue behind this task while the daemon or disk
         // lookup is pending. Leave its facts in place before releasing the lane.
         if (isLaneTail && !isLaneTail()) return false;
+        // A resolution arriving during unlink captures this snapshot before
+        // joining the same lane. Never restore it over a newer file.
+        if (pending) this.removingRequests.set(path, latest);
         try {
           await this.requestFiles.remove(path);
           return true;
         } catch {
           return false;
+        } finally {
+          if (pending) this.removingRequests.delete(path);
         }
       };
       if (agentId && hasActiveLane(agentId, requestId)) continue;
@@ -381,8 +434,13 @@ export class EventRuntime {
     return task;
   }
   private async restore() {
-    // Restore notifications before doing any slow or uncertain daemon lookups.
     // Request retention runs independently during periodic maintenance.
+    await this.forEachReminder(async r => {
+      await this.enqueue(r.agent.id, async signal => { await this.schedule(r, true, signal); },
+        isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
+    });
+  }
+  private async forEachReminder(visit: (r: Reminder, path: string) => Promise<void>) {
     const dir = join(this.directory, "reminders");
     let names: string[];
     try { names = await readdir(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return; }
@@ -391,16 +449,14 @@ export class EventRuntime {
       try {
         const value = await readState<unknown>(path);
         if (value === undefined) continue;
-        if (!isReminder(value)) {
+        if (!isReminder(value) || this.reminderPath(value.agent.id, value.event, value.id, value.openId) !== path) {
           console.error("Skipped invalid persisted hook reminder", { file: name });
           continue;
         }
-        const r = value;
-        await this.enqueue(r.agent.id, signal => this.schedule(r, true, signal),
-          isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
+        await visit(value, path);
       } catch {
-        // One damaged reminder must not prevent restoration of other reminders or active observers.
-        console.error("Unable to restore persisted hook reminder", { file: name });
+        // A damaged record or an unlink failure must not block unrelated records or events.
+        console.error("Unable to process persisted hook reminder", { file: name });
       }
     }
   }
@@ -412,33 +468,101 @@ export class EventRuntime {
     clearTimeout(this.timers.get(path)); this.timers.delete(path);
     await rm(path, { force: true });
   }
+  private cancelOpenRetry(key: string) {
+    if (!this.waitingForOpen.delete(key)) return;
+    clearTimeout(this.timers.get(key));
+    this.timers.delete(key);
+  }
+  private cancelOpenRetries(agentId: string) {
+    for (const [key, { reminder }] of this.waitingForOpen) if (reminder.agent.id === agentId) this.cancelOpenRetry(key);
+  }
+  private retryOpen(key: string, pending: DeferredReminder) {
+    const r = pending.reminder;
+    const openAtArrival = this.openIds.get(r.agent.id);
+    return this.enqueue(r.agent.id, async signal => {
+      // Settings refresh, cancellation or an earlier retry may already have consumed it.
+      if (this.waitingForOpen.get(key) === pending) await this.schedule(r, false, signal, openAtArrival);
+    }, isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
+  }
   private async forgetCurrent(agentId: string, event: Reminder["event"], id: string) {
+    this.cancelOpenRetry(JSON.stringify([agentId, event, id]));
     const generation = await this.currentOpenGeneration(agentId);
     if (generation === null) return;
     const openId = generation?.id;
     await this.forget(this.reminderPath(agentId, event, id, openId));
     if (openId) await this.forget(this.reminderPath(agentId, event, id)); // Pre-upgrade snapshot.
   }
-  private async schedule(r: Reminder, existing: boolean, signal: AbortSignal) {
-    if (r.agent.background || signal.aborted || this.lifetime.signal.aborted) return;
+  private async schedule(r: Reminder, existing: boolean, signal: AbortSignal, openAtArrival?: string, deferSettings = false) {
+    // closed() aborts the lane; opened() changes the cached ID synchronously,
+    // including while the initial marker read or an automatic retry is in flight.
+    const stillCurrent = () => !signal.aborted && !this.lifetime.signal.aborted &&
+      (existing || this.openIds.get(r.agent.id) === openAtArrival);
+    if (r.agent.background || !stillCurrent()) return;
+    const key = JSON.stringify([r.agent.id, r.event, r.id]);
+    const waiting = existing ? undefined : this.waitingForOpen.get(key);
+    if (waiting) r = waiting.reminder; // Duplicate callbacks must not restart the wait or replace the original facts.
     const generation = await this.currentOpenGeneration(r.agent.id);
-    if (signal.aborted || this.lifetime.signal.aborted) return;
-    if (generation === null) {
-      // Don't mint unbound snapshots or block unrelated events. Recheck the
-      // original snapshot on its own lane once the marker can be read again.
-      if (!existing) return;
-      const path = this.reminderPath(r.agent.id, r.event, r.id, r.openId);
+    if (!stillCurrent()) return;
+    const retry = () => {
+      if (!stillCurrent()) return;
+      const pending = waiting ?? {
+        reminder: { ...r, agent: { id: r.agent.id, background: r.agent.background } },
+        openId: generation === null ? null : generation?.id,
+      };
+      if (!existing) this.waitingForOpen.set(key, pending);
+      const path = existing ? this.reminderPath(r.agent.id, r.event, r.id, r.openId) : key;
       if (this.timers.has(path)) return;
       const timer = setTimeout(() => {
+        if (this.timers.get(path) !== timer) return;
         this.timers.delete(path);
+        if (!existing) { void this.retryOpen(key, pending); return; }
         void this.enqueue(r.agent.id, async retrySignal => {
           const stored = await readState<unknown>(path);
           if (isReminder(stored)) await this.schedule(stored, true, retrySignal);
         }, isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
       }, 30000);
       timer.unref(); this.timers.set(path, timer);
+    };
+    if (generation === null) {
+      if (!existing && !deferSettings && !this.timers.has(key)) {
+        // A failed settings read is not evidence that the rule was disabled.
+        const config = await this.reminderSettings();
+        if (!stillCurrent()) return;
+        if (config && (!config.enabled || !config.hookRules.some(rule => rule.enabled && rule.event === r.event))) {
+          this.cancelOpenRetry(key);
+          return;
+        }
+      }
+      retry();
       return;
     }
+    if (waiting) {
+      // A missing marker after a read failure is not a legacy open. Once an
+      // ID (or genuine absence) has been seen, require it on every retry.
+      if (waiting.openId === null ? !generation || (generation.updatedAt !== undefined && generation.updatedAt > r.start)
+        : waiting.openId !== generation?.id) {
+        this.cancelOpenRetry(key);
+        return;
+      }
+      waiting.openId = generation?.id;
+    }
+    if (deferSettings) { retry(); return "deferred"; }
+    try {
+      if (await this.scheduleVerified(r, existing, generation, stillCurrent, !!waiting) === "deferred") {
+        retry();
+        return "deferred";
+      }
+    } catch (error) {
+      if (!waiting) throw error;
+      retry();
+      return "deferred";
+    }
+    if (waiting && this.waitingForOpen.get(key) === waiting) this.cancelOpenRetry(key);
+  }
+  private async scheduleVerified(
+    r: Reminder, existing: boolean, generation: { id: string; generationBoundReminders: boolean } | undefined,
+    stillCurrent: () => boolean, deferred: boolean,
+  ) {
     const currentOpenId = generation?.id;
     // Only pre-upgrade opens could have written an unbound reminder. Persist
     // that boundary across restarts: a queued close may never run its cleanup.
@@ -454,21 +578,37 @@ export class EventRuntime {
     if (existing && !stored) return;
     const state: Reminder = stored ?? { ...r, openId, agent: { id: r.agent.id, background: r.agent.background } };
     const eligible = (config: RecoverySettings) => config.enabled ? config.hookRules.filter(rule => rule.enabled && rule.event === r.event && !state.fired?.includes(rule.id)) : [];
-    const thresholds = (config: RecoverySettings) => eligible(config).flatMap(rule => rule.tests?.flatMap(group => group.filter(t => t.field === "wait.minutes" && t.op === "gte").map(t => Number(t.value))) ?? []);
-    const config = await this.settings();
-    if (!thresholds(config).length) { if (existing) await this.forget(path); return; }
-    if (signal.aborted) return;
+    const thresholds = (config: RecoverySettings) => eligible(config).flatMap(rule =>
+      rule.tests?.flatMap(group => waitBoundaries(group, r.event)) ?? []);
+    const config = await this.reminderSettings();
+    if (!config) return "deferred";
+    // An unavailable first permission read skipped the request snapshot. Join
+    // later resolutions to the original facts, never rerun the permission action.
+    if (deferred && r.event === "slowRequest" && config.enabled && config.hookRules.some(rule => rule.enabled && isRequestLaneEvent(rule.event))) {
+      const request = this.requestPath(r.agent.id, r.id);
+      if (await readState(request) === undefined && stillCurrent()) {
+        await writeAtomic(request, { agentId: r.agent.id, requestId: r.id, done: false, facts: r.facts });
+      }
+    }
+    const initial = thresholds(config);
+    if (!initial.length) { if (existing) await this.forget(path); return; }
+    if (!stillCurrent()) return;
     if (!existing) await writeAtomic(path, state);
-    const arm = (after: number) => {
-      if (signal.aborted || this.lifetime.signal.aborted) return;
+    const arm = (after: number, sameSample?: number) => {
+      if (!stillCurrent()) return;
       const timer = setTimeout(() => {
+        if (this.timers.get(path) !== timer) return;
         this.timers.delete(path);
+        // Measure before queue and host I/O. A sibling due at this instant
+        // keeps the same time sample but must recheck liveness and generation.
+        const elapsed = sameSample ?? Date.now() - state.start;
         void this.enqueue(r.agent.id, async signal => {
           if (!await readState(path)) return;
           const observed = await this.currentOpenGeneration(r.agent.id);
           if (observed === null) { arm(30000); return; }
           if (observed?.id !== currentOpenId) { await this.forget(path); return; }
-          const current = await this.settings();
+          const current = await this.reminderSettings();
+          if (!current) { if (!signal.aborted) arm(30000); return; }
           if (!current.enabled) { await this.forget(path); return; }
           let snapshot: PaseoAgent;
           try { snapshot = await sessionFor(this.api!, r.agent.id).snapshot(); }
@@ -482,19 +622,21 @@ export class EventRuntime {
           }
           const pending = r.event === "slowTurn" ? snapshot.activeTurn?.turnId === r.id : snapshot.pendingPermissions.some(p => p.id === r.id);
           if (!pending || snapshot.archivedAt || snapshot.status === "closed") { await this.forget(path); return; }
-          const minutes = (Date.now() - state.start) / 60000;
-          const facts = { ...r.facts, "wait.minutes": minutes };
+          const facts = { ...state.facts, "wait.minutes": elapsed / 60_000 };
           const agent = asHookAgent(snapshot);
-          const remaining = thresholds(current);
           // Permission waits defer, rather than consume, elapsed wall-clock thresholds.
-          if (r.event === "slowTurn" && snapshot.pendingPermissions.length && remaining.length) {
-            arm(Math.min(1000, Math.max(10, Math.min(...remaining) * 60000))); return;
+          if (r.event === "slowTurn" && snapshot.pendingPermissions.length) {
+            const remaining = thresholds(current);
+            if (!remaining.length) { await this.forget(path); return; }
+            arm(Math.min(1000, Math.max(10, Math.min(...remaining)))); return;
           }
-          const winner = eligible(current).find(rule => hookMatches(rule, r.event, agent.provider, agent.workspaceId,
-            { ...eventFields(agent), ...facts }, current.actionLists));
+          const fields = { ...eventFields(agent), ...facts };
+          const due = () => eligible(current).find(rule => hookMatches(rule, r.event, agent.provider, agent.workspaceId, fields, current.actionLists));
+          const winner = due();
           if (winner) {
             // Stable per-request/turn AND per-rule identity permits escalation and survives reloads.
             const latest = await this.currentOpenGeneration(r.agent.id);
+            if (signal.aborted || !stillCurrent()) return;
             if (latest === null) { arm(30000); return; }
             if (latest?.id !== currentOpenId) { await this.forget(path); return; }
             await this.dispatch(r.event, agent, JSON.stringify([r.id, winner.id]), facts, signal, winner.id);
@@ -502,18 +644,16 @@ export class EventRuntime {
             state.fired = [...(state.fired ?? []), winner.id];
             await writeAtomic(path, state);
           }
-          const next = thresholds(current).filter(t => t > minutes).sort((a,b) => a-b)[0];
-          const due = eligible(current).some(rule => hookMatches(rule, r.event, agent.provider, agent.workspaceId,
-            { ...eventFields(agent), ...facts }, current.actionLists));
           if (signal.aborted) return;
-          if (due) arm(1);
-          else if (next !== undefined) arm((next - minutes) * 60000);
+          if (winner && due()) { arm(1, elapsed); return; }
+          const next = Math.min(...thresholds(current).filter(ms => ms > elapsed));
+          if (Number.isFinite(next)) arm(state.start + next - Date.now());
           else await this.forget(path);
         }, isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
       }, Math.min(2147483647, Math.max(1, Math.ceil(after))));
       timer.unref(); this.timers.set(path, timer);
     };
-    arm(state.start + Math.min(...thresholds(config)) * 60000 - Date.now());
+    arm(state.start + Math.min(...initial) - Date.now());
   }
   private dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, facts: Facts, signal?: AbortSignal, ruleId?: string, initialRequestVersion?: string) {
     if (signal?.aborted) return Promise.resolve();
@@ -603,25 +743,31 @@ export class EventRuntime {
     const captured = captureRequest(safeEvent.request);
     if (!captured) return;
     const { request, requestId } = captured;
+    const start = Date.now(), openAtArrival = this.openIds.get(safeEvent.agent.id);
     return this.enqueue(safeEvent.agent.id, async signal => {
       const { agent } = safeEvent;
-      const config = await this.settings();
-      if (agent.background || !config.enabled || !config.hookRules.some(r => r.enabled && isRequestLaneEvent(r.event))) return;
+      if (agent.background) return;
+      const config = await this.reminderSettings();
+      if (config && (!config.enabled || !config.hookRules.some(r => r.enabled && isRequestLaneEvent(r.event)))) return;
       const path = this.requestPath(agent.id, requestId);
       if ((await readState<{ done?: boolean }>(path))?.done) return;
       const facts = requestFacts(request);
-      await writeAtomic(path, { agentId: agent.id, requestId, done: false, facts });
-      await this.schedule({ agent, event: "slowRequest", id: requestId, start: Date.now(), facts }, false, signal);
+      if (config) await writeAtomic(path, { agentId: agent.id, requestId, done: false, facts });
+      const scheduled = await this.schedule({ agent, event: "slowRequest", id: requestId, start, facts }, false, signal, openAtArrival, !config);
+      if (!config || scheduled === "deferred") return;
       await this.dispatch("permission", agent, requestId, facts, signal, undefined, captured.requestVersion);
     }, requestLane(safeEvent.agent.id, requestId));
   }
   private requestPath(agent: string, id: string) { return join(this.directory, "requests", hash(JSON.stringify([agent,id])) + ".json"); }
   async resolved(event: PluginHookEvents["agent.permission.after"]) {
-    this.permissionGuards.get(requestLane(event.agent.id, event.requestId))?.(null);
-    return this.enqueue(event.agent.id, async signal => {
-      const { agent, requestId, resolution } = event;
-      const path = this.requestPath(agent.id, requestId);
-      const old = await readState<{ facts?: Facts }>(path);
+    const { agent, requestId, resolution } = event;
+    const lane = requestLane(agent.id, requestId);
+    this.permissionGuards.get(lane)?.(null);
+    const path = this.requestPath(agent.id, requestId);
+    const removing = this.removingRequests.get(path);
+    return this.enqueue(agent.id, async signal => {
+      const stored = await readState<{ facts?: Facts }>(path);
+      let old = stored === undefined ? removing : stored;
       const session = this.api ? sessionFor(this.api, agent.id) : undefined;
       const settle = async () => {
         await this.forgetCurrent(agent.id, "slowRequest", requestId);
@@ -634,23 +780,25 @@ export class EventRuntime {
           old.facts["request.id"] !== requestId ||
           readField("permission", "request.kind", old.facts).status !== "value")) return settle();
       if (!old) {
-        const config = await this.settings();
-        if (agent.background || !config.enabled || !config.hookRules.some(r => r.enabled && isRequestLaneEvent(r.event))) return settle();
+        const config = await this.reminderSettings();
+        if (agent.background || !config?.enabled || !config.hookRules.some(r => r.enabled && isRequestLaneEvent(r.event))) return settle();
         if (await this.agentActivity(agent.id) !== "active") return settle();
+        old = this.waitingForOpen.get(JSON.stringify([agent.id, "slowRequest", requestId]))?.reminder;
       }
       await writeAtomic(path, { agentId: agent.id, requestId, done: true, facts: old?.facts });
       await settle();
       const resolutionKeys = eventSpecificKeys("resolved").filter(k => !requestFieldKeys.includes(k));
       await this.dispatch("resolved", agent, requestId, { ...old?.facts, "request.id": requestId,
         ...projectFields({ resolution }, resolutionKeys) }, signal);
-    }, requestLane(event.agent.id, event.requestId), true);
+    }, lane, true);
   }
   async started({ agent, turnId }: PluginHookEvents["agent.turn.before"]) {
+    const start = Date.now(), openAtArrival = this.openIds.get(agent.id);
     return this.enqueue(agent.id, async signal => {
       await this.watch(agent, signal);
       const facts = { "turn.id": turnId };
       if (!turnId) return;
-      await this.schedule({ agent, event: "slowTurn", id: turnId, start: Date.now(), facts }, false, signal);
+      await this.schedule({ agent, event: "slowTurn", id: turnId, start, facts }, false, signal, openAtArrival);
       await this.dispatch("started", agent, turnId, facts, signal);
     });
   }
@@ -676,6 +824,7 @@ export class EventRuntime {
     });
   }
   async closed(agent: PluginHookAgent, archivedAt?: string) {
+    this.cancelOpenRetries(agent.id);
     this.runner.cancelAgent(agent.id);
     this.controller.stopAgent(agent.id);
     this.observers.get(agent.id)?.close(); this.observers.delete(agent.id);
@@ -686,28 +835,23 @@ export class EventRuntime {
     const closingGeneration = this.queueOpenState(agent.id, async () => {
       const path = this.openPath(agent.id);
       const closingId = openId ?? (await this.readOpenGeneration(agent.id))?.id;
-      await rm(path, { force: true });
+      await rm(path, { force: true }).catch(() => console.error("Unable to remove session open id", { agentId: agent.id }));
       return closingId;
     });
-    void closingGeneration.catch(() => {});
     return this.enqueue(agent.id, async signal => {
       const closeId = await closingGeneration;
-      const dir = join(this.directory, "reminders");
-      const names = await readdir(dir).catch((err: NodeJS.ErrnoException) => { if (err.code === "ENOENT") return []; throw err; });
-      for (const name of names) {
-        if (!name.endsWith(".json")) continue;
-        const path = join(dir, name);
-        const reminder = await readState<Reminder>(path);
-        if (reminder?.agent.id !== agent.id) continue;
-        // Pre-upgrade snapshots use a separate, generationless path. A new
-        // instance writes only its own path, even for the same request/turn ID.
-        if (reminder.openId === undefined || reminder.openId === closeId) await this.forget(path);
-      }
+      await this.forEachReminder(async (r, path) => {
+        // Legacy paths are disjoint from generation-bound files, even after a reopen.
+        if (r.agent.id === agent.id && (r.openId === undefined || r.openId === closeId)) await this.forget(path);
+      }).catch(() => console.error("Unable to scan reminders during close", { agentId: agent.id }));
       await this.dispatch(archivedAt ? "archived" : "closed", agent, archivedAt ?? closeId ?? "initial", { "archive.time": archivedAt }, signal);
     }, agent.id, true);
   }
   async stop() {
     this.lifetime.abort();
+    clearTimeout(this.settingsRetry);
+    this.settingsRetry = undefined;
+    this.waitingForOpen.clear();
     for (const timer of this.timers.values()) clearTimeout(timer);
     for (const o of this.observers.values()) o.close();
     this.observers.clear(); this.timers.clear();
@@ -715,6 +859,12 @@ export class EventRuntime {
     await Promise.allSettled([...this.tasks.values(), ...this.openWrites.values(), ...this.maintenanceTasks.values()]);
   }
   async watch(agent: PluginHookAgent, signal: AbortSignal = this.lifetime.signal) {
+    try { await this.subscribe(agent, signal); }
+    catch {
+      if (!signal.aborted && !this.lifetime.signal.aborted) console.error("Unable to subscribe to hook events", { agentId: agent.id });
+    }
+  }
+  private async subscribe(agent: PluginHookAgent, signal: AbortSignal) {
     if (this.observers.has(agent.id) || agent.background || this.lifetime.signal.aborted) return;
     const config = await this.settings();
     if (!config.enabled || !config.hookRules.some(r => r.enabled && isObserverEvent(r.event) && ruleInScope(r, agent.provider, agent.workspaceId))) return;
@@ -760,12 +910,13 @@ export class EventRuntime {
       await this.dispatch("contextHigh", asHookAgent(snapshot), next.id, facts, signal);
     };
     const onUpdate = sdk.subscribe(update => {
-      if (update.kind === "upsert") {
+      if (active && update.kind === "upsert") {
         agent = asHookAgent(update.agent);
         void this.enqueue(agent.id, signal => sample(update.agent, signal));
       }
     });
-    const timeline = session.observe(event => {
+    const onTimeline: Parameters<typeof session.observe>[0] = event => {
+      if (!active) return;
       void this.enqueue(agent.id, async signal => {
         if (!active) return;
         const e = event.event;
@@ -786,15 +937,37 @@ export class EventRuntime {
         } else if (e.type === "replacement") { counts.clear(); seen.clear(); cursor = undefined; }
         else if (e.type === "turn_started") { counts.clear(); seen.clear(); }
       });
-    });
-    const refresh = () => { void this.enqueue(agent.id, async signal => { if (active) await sample(await session.snapshot(), signal); }); };
-    const observer = { close: () => { active = false; onUpdate(); timeline.close(); }, refresh };
+    };
+    let timeline: ReturnType<typeof session.observe>;
+    try { timeline = session.observe(onTimeline); }
+    catch (error) { active = false; onUpdate(); throw error; }
+
+    // Registration is serialized, but waiting for the host must never occupy
+    // the turn lane. A late ready/rejection belongs only to this subscription.
+    const pending = new AbortController();
+    let ready = false;
+    const observer: Observer = {
+      close: () => {
+        if (!active) return;
+        active = false;
+        pending.abort();
+        if (this.observers.get(agent.id) === observer) this.observers.delete(agent.id);
+        try { onUpdate(); } catch { console.error("Unable to unsubscribe from agent updates", { agentId: agent.id }); }
+        try { timeline.close(); } catch { console.error("Unable to unsubscribe from timeline", { agentId: agent.id }); }
+      },
+      refresh: () => {
+        if (active && ready) void this.enqueue(agent.id, async signal => { if (active) await sample(await session.snapshot(), signal); });
+      },
+    };
     this.observers.set(agent.id, observer);
-    try { await bounded(timeline.ready, this.lifetime.signal); if (!signal.aborted) refresh(); }
-    catch (error) {
+    void bounded(timeline.ready, pending.signal).then(() => {
+      if (!active || signal.aborted || this.lifetime.signal.aborted) return observer.close();
+      ready = true;
+      observer.refresh();
+    }).catch(() => {
+      if (!active) return;
       observer.close();
-      if (this.observers.get(agent.id) === observer) this.observers.delete(agent.id);
-      throw error;
-    }
+      console.error("Timeline subscription failed", { agentId: agent.id });
+    });
   }
 }

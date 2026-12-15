@@ -160,6 +160,10 @@ export type Journal = z.infer<typeof journalSchema>;
 export const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 export const terminal = new Set(["recovered", "accepted", "paused", "uncertain", "tripped"]);
 
+function expired(record: Journal) {
+  return ["recovered", "accepted", "paused"].includes(record.phase) && Date.now() - record.updatedAt > 30 * 86400000;
+}
+
 const thresholdSchema = z.object({
   messageId: z.string().min(1), epoch: z.string().min(1), baselineSeq: z.number().int(), startedAt: z.number(),
 });
@@ -397,7 +401,7 @@ export class Store {
   private async archive(record: Journal) {
     const path = join(this.directory, "history", hash(record.agentId), hash(record.incidentId) + ".json");
     const phase = record.phase;
-    const state: Execution["state"] = phase === "recovered" || phase === "accepted" ? "confirmed" : phase === "uncertain" ? "pending"
+    const state: Execution["state"] = phase === "recovered" || phase === "accepted" ? "confirmed" : phase === "uncertain" ? "uncertain"
       : phase === "paused" || phase === "tripped" ? "failed" : "pending";
     const entry: Execution = { schemaVersion: record.contract ? 3 : 2, contract: record.contract,
       cursor: { epoch: record.epoch, baselineSeq: record.baselineSeq, observedTurnId: record.resumeTurnId, inputSeq: record.resumeUserSeq }, id: record.incidentId, event: "failed", source: "unknown", turnId: record.failedTurnId,
@@ -405,6 +409,10 @@ export class Store {
       revision: record.revision, steps: record.steps ?? [], state, reason: record.reason || phaseLabels[phase] || phase,
       startedAt: record.startedAt, updatedAt: record.updatedAt };
     await writeAtomic(path, entry);
+  }
+  // As with write(), the caller must hold the agent lock and supply the current journal.
+  async pruneExpired(record: Journal) {
+    if (expired(record)) await unlink(this.path(record.agentId));
   }
   async list(): Promise<Journal[]> {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
@@ -418,9 +426,9 @@ export class Store {
       const parsed = journalSchema.safeParse(value);
       if (!parsed.success) continue;
       const record = parsed.data;
-      if (["recovered", "accepted", "paused"].includes(record.phase) && Date.now() - record.updatedAt > 30 * 86400000) {
-        await unlink(join(this.directory, name));
-      } else result.push(record);
+      // Only nominate candidates here; by the time we take the lock even an
+      // expired terminal record can have been replaced by a live submission.
+      if (name === hash(record.agentId) + ".json" && (!terminal.has(record.phase) || expired(record))) result.push(record);
     }
     return result;
   }

@@ -195,6 +195,290 @@ test("same agent compact then exactly one correlated continuation", async t => {
   assert.equal((await store.read(session.id))?.phase, "recovered");
   assert.equal(session.listeners.size, 0);
 });
+
+function recoveryGate() {
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  return { waiting, release };
+}
+
+test("recovery ownership: unrelated lifecycle during send cannot complete a continuation or run its note", async t => {
+  const { controller, session, store, settings } = await setup(t);
+  settings.rules[0].actions.push({ type: "note", text: "after" });
+  const send = session.send.bind(session);
+  const ack = recoveryGate();
+  session.send = async (text, id) => {
+    if (text === "/compact") return send(text, id);
+    session.sent.push({ text, id });
+    await ack.waiting;
+  };
+  controller.turn(session.event(), session);
+  try {
+    await waitFor(() => session.sent.length === 2, "continuation not sent");
+    session.emit({ type: "turn_started", provider: "codex", turnId: "other" });
+    session.emit({ type: "turn_completed", provider: "codex", turnId: "other" });
+    controller.turn(session.event("other", { kind: "completed" }), session);
+  } finally { ack.release(); }
+  await controller.waitIdle();
+  controller.turn(session.event(), session);
+  await controller.waitIdle();
+  const record = await store.read(session.id);
+  assert.deepEqual(session.sent.map(message => message.text), ["/compact", RESUME_PROMPT]);
+  assert.deepEqual(session.notes, []);
+  assert.equal(record?.phase, "uncertain");
+  assert.equal(record.resumeTurnId, null);
+  assert.equal(record.resumeUserSeq, null);
+  assert.equal(record.steps?.[1].submission, "accepted");
+  assert.deepEqual(record.steps?.[0].observation, { epoch: "epoch", baselineSeq: 2 });
+  assert.deepEqual(record.steps?.[1].observation, { epoch: "epoch", baselineSeq: 4 });
+  await assert.rejects(stat(controller.hooks.prompts.terminalPath(session.id, "other")), { code: "ENOENT" });
+  assert.equal(record.steps?.[2].submission, undefined);
+  assert.equal(session.listeners.size, 0);
+});
+
+
+function resumeInput(projection: "user" | "agent", id: string, text: string): Entry["item"] {
+  if (projection === "user") return { type: "user_message", text, messageId: id };
+  return { type: "tool_call", callId: `paseo-agent-message:${id}`, name: "agent_message",
+    status: "completed", error: null, detail: { type: "plain_text", text },
+    agentMessage: { event: "message", sender: { id: "agent-test" }, text } };
+}
+
+for (const projection of ["user", "agent"] as const) {
+  for (const order of ["early terminal", "missing turn id", "later canonical id"]) {
+    test(`recovery ownership: ${projection} with ${order} advances exactly once`, async t => {
+      const { controller, session, store, settings } = await setup(t, { resumeObservationTimeoutMs: 500 });
+      settings.rules[0].actions = [{ type: "continue", prompt: "go" }, { type: "note", text: "after" }];
+      const after = session.after.bind(session);
+      session.after = async (epoch, seq) => {
+        const page = await after(epoch, seq);
+        if (order === "later canonical id" && page.entries.some(e => e.seqEnd === 3)) {
+          // A later refetch enriches the same canonical row, with no second live event.
+          session.rows[2] = { ...session.rows[2], turnId: "mine" };
+        }
+        return page;
+      };
+      session.send = async (text, id) => {
+        session.sent.push({ text, id });
+        const completed = () => controller.turn(session.event("mine", { kind: "completed" }), session);
+        if (order !== "missing turn id") completed();
+        session.add(resumeInput(projection, id, text), order === "early terminal" ? "mine" : undefined);
+        if (order === "missing turn id") {
+          session.emit({ type: "turn_started", provider: "codex", turnId: "mine" });
+          completed();
+        }
+        session.emit({ type: "turn_completed", provider: "codex", turnId: "mine" });
+        controller.turn(session.event("unrelated", { kind: "completed" }), session);
+      };
+      controller.turn(session.event(), session);
+      await controller.waitIdle();
+      const record = await store.read(session.id);
+      assert.equal(record?.phase, "recovered");
+      assert.equal(record.resumeTurnId, "mine");
+      assert.equal(record.resumeUserSeq, 3);
+      assert.deepEqual(record.steps?.[0].observation,
+        { epoch: "epoch", baselineSeq: 2, inputSeq: 3, turnId: "mine", outcome: "completed" });
+      assert.deepEqual(session.notes.map(note => note.text), ["after"]);
+      assert.equal(session.sent.length, 1);
+    });
+  }
+}
+
+for (const conflict of ["stale start", "two starts", "wrong epoch", "missing epoch", "wrong session", "inconsistent inputs"]) {
+  test(`recovery ownership: ${conflict} cannot establish the turn`, async t => {
+    const { controller, session, store, settings } = await setup(t);
+    settings.rules[0].actions = [{ type: "continue", prompt: "go" }, { type: "note", text: "after" }];
+    session.send = async (text, id) => {
+      session.sent.push({ text, id });
+      const item = resumeInput("agent", id, text);
+      const start = (turnId: string) => session.emit({ type: "turn_started", provider: "codex", turnId });
+      if (conflict === "stale start") {
+        start("other");
+        session.add(item);
+      } else if (conflict === "two starts") {
+        session.add(item);
+        start("other");
+        start("mine");
+      } else if (conflict === "inconsistent inputs") {
+        session.add(item, "mine");
+        session.add(item, "other");
+      } else {
+        for (const listener of session.listeners) listener({
+          agentId: conflict === "wrong session" ? "unrelated" : session.id, seq: 3,
+          epoch: conflict === "missing epoch" ? undefined : conflict === "wrong epoch" ? "other" : "epoch",
+          timestamp: new Date().toISOString(), event: { type: "timeline", provider: "codex", item, turnId: "other" },
+        } as Live);
+      }
+      session.emit({ type: "turn_completed", provider: "codex", turnId: "other" });
+    };
+    controller.turn(session.event(), session);
+    await controller.waitIdle();
+    const record = await store.read(session.id);
+    assert.equal(record?.phase, "uncertain");
+    assert.deepEqual(record.steps?.[0].observation, { epoch: "epoch", baselineSeq: 2 });
+    assert.deepEqual(session.notes, []);
+  });
+}
+
+test("recovery ownership: accepted needs only the SDK receipt, not a guessed turn", async t => {
+  const { controller, session, store, settings } = await setup(t);
+  settings.rules[0].actions = [{ type: "continue", prompt: "go", completion: "accepted" }];
+  session.send = async (text, id) => {
+    session.sent.push({ text, id });
+    session.emit({ type: "turn_started", provider: "codex", turnId: "other" });
+  };
+  controller.turn(session.event(), session);
+  await controller.waitIdle();
+  const record = await store.read(session.id);
+  assert.equal(record?.phase, "accepted");
+  assert.equal(record.resumeTurnId, null);
+  assert.equal(record.steps?.[0].submission, "accepted");
+  assert.deepEqual(record.steps?.[0].observation, { epoch: "epoch", baselineSeq: 2 });
+});
+
+
+for (const change of ["permission", "active turn", "model", "workspace", "session", "silent input", "broken window", "write fault", "compact busy"]) {
+  test(`recovery dispatch: ${change} after reservation prevents SDK submission`, async t => {
+    const { controller, session, store, settings } = await setup(t);
+    const compact = change === "compact busy";
+    settings.rules[0].workspaceIds = ["workspace", "also-allowed"];
+    settings.rules[0].actions = [{ type: "note", text: "before" },
+      compact ? { type: "compact" } : { type: "prompt", prompt: "go" }];
+    const write = store.write.bind(store);
+    const gate = recoveryGate();
+    let reserved = false;
+    store.write = async record => {
+      await write(record);
+      if (reserved || record.steps?.[1].submission !== "unknown") return;
+      reserved = true;
+      await gate.waiting;
+      if (change === "write fault") throw new Error("lost reservation write acknowledgement");
+    };
+    controller.turn(session.event(), session);
+    try {
+      await waitFor(() => reserved, "missing durable reservation");
+      assert.equal((await store.read(session.id))?.steps?.[1].submission, "unknown");
+      assert.equal(session.sent.length, 0);
+      switch (change) {
+        case "permission": session.agent.pendingPermissions = [{ id: "new" }] as PaseoAgent["pendingPermissions"]; break;
+        case "active turn": session.agent.activeTurn = { turnId: "busy", startedAt: null }; break;
+        case "model": session.agent.model = "new-model"; break;
+        case "workspace": session.agent.workspaceId = "also-allowed"; break;
+        case "session": session.agent = { ...session.agent, id: "different" }; break;
+        case "silent input":
+          session.rows.push({ ...session.rows[0], seqStart: 3, seqEnd: 3, turnId: "human", item: { type: "user_message", text: "new task" } });
+          break;
+        case "broken window": session.after = async () => ({ ...session.data([]), gap: true }); break;
+        case "compact busy": session.agent.status = "running"; break;
+      }
+    } finally { gate.release(); }
+    await controller.waitIdle();
+    const record = await store.read(session.id);
+    assert.deepEqual(session.notes.map(note => note.text), ["before"]);
+    assert.deepEqual(session.sent, []);
+    assert.equal(record?.phase, "paused");
+    assert.equal(record.steps?.[0].submission, "accepted");
+    assert.equal(record.steps?.[0].state, "已完成");
+    assert.equal(record.steps?.[1].state, "未提交");
+    assert.equal(record.steps?.[1].submission, undefined);
+    assert.equal(record.steps?.[1].durationMs, undefined);
+    assert.equal(record.resumeSentAt, null);
+    assert.equal(record.compactSentAt, null);
+    assert.equal(await store.workflowBlock(session.id, "prompt"), undefined);
+  });
+}
+
+for (const failure of ["lost ack", "write after ack", "model after ack"]) {
+  test(`recovery dispatch: ${failure} preserves the submitted prompt and blocks another workflow`, async t => {
+    const { controller, session, store, settings } = await setup(t);
+    settings.rules[0].actions = [{ type: "continue", prompt: "go" }];
+    session.send = async (text, id) => {
+      session.sent.push({ text, id });
+      if (failure === "lost ack") throw new Error("transport gone");
+      if (failure === "model after ack") session.agent.model = "changed";
+    };
+    const write = store.write.bind(store);
+    store.write = async record => {
+      if (failure === "write after ack" && record.phase === "resume_waiting") throw new Error("disk unavailable");
+      return write(record);
+    };
+    controller.turn(session.event(), session);
+    await controller.waitIdle();
+    controller.turn(session.event(), session);
+    await controller.waitIdle();
+    const record = await store.read(session.id);
+    assert.equal(session.sent.length, 1);
+    assert.equal(record?.phase, "uncertain");
+    assert.equal(record.steps?.[0].deliveryId, session.sent[0].id);
+    assert.equal(record.steps?.[0].submission, failure === "lost ack" ? "unknown" : "accepted");
+    assert.ok(record.resumeSentAt);
+    assert.ok(await store.workflowBlock(session.id, "prompt"));
+  });
+}
+
+
+test("recovery breaker: a correlated excluded code vetoes the whole failure", async t => {
+  const rules = recoveryRulesSchema.parse([{
+    ...DEFAULT_RECOVERY_RULES[0], conditions: [[{ field: "error.code", op: "not_equal", value: "outer" }]],
+    actions: [{ type: "continue", prompt: "go" }],
+  }]);
+  const { session, controller, store } = await setup(t, { rules });
+  session.mode = "repeated-limit";
+  session.errorCode = "outer";
+  controller.turn(session.event(), session);
+  await controller.waitIdle();
+  const record = await store.read(session.id);
+  assert.equal(session.sent.length, 1);
+  assert.equal(record?.lastFailure?.code, "outer");
+  assert.equal(record?.phase, "paused");
+  assert.equal(record.steps?.[0].observation?.outcome, "failed");
+});
+
+
+for (const completion of ["accepted", "turn_finished"] as const) {
+  test(`recovery automatic marker: ${completion} remains automatic after receipt cleanup and restart`, async t => {
+    const { session, controller, settings, store, directory } = await setup(t);
+    settings.rules[0].actions = [{ type: "continue", prompt: "go", completion }];
+    session.resumeAsAgentMessage = completion === "turn_finished";
+    if (completion === "accepted") session.mode = "resume-unknown";
+    controller.turn(session.event(), session);
+    await controller.waitIdle();
+    const record = await store.read(session.id);
+    assert.equal(record?.phase, completion === "accepted" ? "accepted" : "recovered");
+    assert.equal(record?.steps?.[0].observation?.outcome, completion === "accepted" ? undefined : "completed");
+    const path = controller.hooks.prompts.terminalPath(session.id, "resume");
+    assert.equal(JSON.parse(await readFile(path, "utf8")), record?.incidentId);
+    await controller.dispose();
+    await rm(join(directory, "hooks", hash(session.id), "messages", hash(session.sent[0].id) + ".json"));
+    settings.hookRules = [{ id: "ordinary", event: "completed", providers: ["*"], enabled: true,
+      actions: [{ type: "note", text: "must not run" }] }];
+    const next = new HookRunner(store, async () => settings, () => false);
+    try {
+      const event = session.event("resume", { kind: "completed" });
+      assert.equal(await next.turn(event, session, session.appendNote.bind(session)), true);
+      assert.deepEqual(session.notes, []);
+    } finally { await next.stop(); }
+  });
+}
+
+test("recovery automatic marker: failed marker write stops the chain without releasing the submission", async t => {
+  const { session, controller, settings, store, directory } = await setup(t);
+  settings.rules[0].actions = [{ type: "continue", prompt: "go" }, { type: "note", text: "after" }];
+  const send = session.send.bind(session);
+  session.send = async (text, id) => {
+    await writeFile(join(directory, "hooks", hash(session.id), "automatic-turns"), "not a directory");
+    await send(text, id);
+  };
+  controller.turn(session.event(), session);
+  await controller.waitIdle();
+  const record = await store.read(session.id);
+  assert.equal(record?.phase, "uncertain");
+  assert.equal(record.steps?.[0].submission, "accepted");
+  assert.equal(record.steps?.[0].observation?.turnId, "resume");
+  assert.deepEqual(session.notes, []);
+  assert.ok(await store.workflowBlock(session.id, "prompt"));
+});
+
 test("condition rule executes command, prompt, continue in order with distinct message IDs", async t => {
   const rules = recoveryRulesSchema.parse([{
     ...DEFAULT_RECOVERY_RULES[0], providers: ["*"], trigger: { errorCodes: [], messageContains: [] },
@@ -705,22 +989,26 @@ test("success prompt ownership survives reload, honors workspace and has its own
   settings.hookRules = [{ id: "summary", enabled: true, event: "completed", workspaceIds: ["workspace"], providers: ["*"], actions: [{ type: "prompt", prompt: "summarize" }] }];
   session.mode = "resume-unknown";
   let hooks = new HookRunner(store, async () => settings, () => false);
-  const handle = (id: string) => hooks.turn(session.event(id, { kind: "completed" }), session, async () => assert.fail());
-  const user = async (id: string) => session.add({ type: "user_message", text: "go", clientMessageId: await hooks.userInput(session.id) }, id);
-  await user("A");
-  const eventB = session.event("A", { kind: "completed" });
-  eventB.agent.workspaceId = "B";
-  await hooks.turn(eventB, session, async () => assert.fail());
-  assert.equal(session.sent.length, 0);
-  await handle("A");
-  assert.equal(session.sent.length, 1);
-  hooks = new HookRunner(store, async () => settings, () => false);
-  assert.equal(await handle("resume"), true);
-  assert.equal((await hooks.history(session.id))[0].state, "confirmed");
-  await user("B"); await handle("B");
-  assert.match((await hooks.history(session.id))[0].reason, /上限/);
-  assert.equal(session.sent.length, 1);
-  assert.equal(await store.read(session.id), null);
+  try {
+    const handle = (id: string) => hooks.turn(session.event(id, { kind: "completed" }), session, async () => assert.fail());
+    const user = async (id: string) => session.add({ type: "user_message", text: "go", clientMessageId: await hooks.userInput(session.id) }, id);
+    await user("A");
+    const eventB = session.event("A", { kind: "completed" });
+    eventB.agent.workspaceId = "B";
+    await hooks.turn(eventB, session, async () => assert.fail());
+    assert.equal(session.sent.length, 0);
+    await handle("A");
+    assert.equal(session.sent.length, 1);
+    await hooks.stop();
+    assert.equal(session.listeners.size, 0);
+    hooks = new HookRunner(store, async () => settings, () => false);
+    assert.equal(await handle("resume"), true);
+    assert.equal((await hooks.history(session.id))[0].state, "confirmed");
+    await user("B"); await handle("B");
+    assert.match((await hooks.history(session.id))[0].reason, /上限/);
+    assert.equal(session.sent.length, 1);
+    assert.equal(await store.read(session.id), null);
+  } finally { await hooks.stop(); }
 });
 
 test("a shared chain edited after compact pauses the next step", async t => {

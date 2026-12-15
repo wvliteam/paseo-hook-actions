@@ -87,7 +87,7 @@ function makeRuntime(
   t.after(async () => {
     await Promise.all([runtime.stop(), runner.stop(), controller.dispose()]);
   });
-  return { store, controller, runner, runtime, eventsDir, notes, snapshot };
+  return { store, controller, runner, runtime, eventsDir, notes, snapshot, handle };
 }
 
 test("schedule forgets slowTurn reminder immediately on permanent not-found error and retries transient errors", async t => {
@@ -766,8 +766,12 @@ test("pruneMaintenance does not deadlock or delete expired pending request when 
   assert.equal(stored.facts?.["request.command"], "git status");
 });
 
-for (const sameRequest of [true, false]) {
-  test(`resolution queued during final missing-agent lookup ${sameRequest ? "preserves the matching request facts" : "does not block cleanup of another request"}`, async t => {
+for (const [phase, sameRequest] of [
+  ["final missing-agent lookup", true], ["final missing-agent lookup", false],
+  ["request removal", true], ["request removal", false],
+  ["failed removal", true], ["snapshot replacement", true], ["invalid replacement", true],
+] as const) {
+  test(`resolution queued during ${phase} ${sameRequest ? "uses the matching request facts" : "does not block cleanup of another request"}`, async t => {
     const dir = await mkdtemp(join(tmpdir(), "paseo-er-missing-late-resolution-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const config = settingsSchema.parse({ enabled: true, hookRules: [
@@ -781,9 +785,11 @@ for (const sameRequest of [true, false]) {
     const f = makeRuntime(t, dir, config, { refresh: async () => {
       if (++lookups === 1) return null;
       if (lookups === 2) {
-        entered.release();
-        await release.waiting;
-        return null; // The in-flight reply predates the late callback.
+        if (phase === "final missing-agent lookup") {
+          entered.release();
+          await release.waiting;
+        }
+        return null;
       }
       return { agent: f.snapshot };
     } });
@@ -796,18 +802,47 @@ for (const sameRequest of [true, false]) {
     const requestId = sameRequest ? request.id : "other";
     if (!sameRequest) await f.runtime.permission({ agent: baseAgent, request: { ...request, id: requestId } });
 
+    if (phase !== "final missing-agent lookup") {
+      const files = (f.runtime as unknown as { requestFiles: { remove(path: string): Promise<void> } }).requestFiles;
+      const remove = files.remove.bind(files);
+      files.remove = async candidate => {
+        if (candidate !== path) return remove(candidate);
+        files.remove = remove;
+        entered.release();
+        await release.waiting;
+        await remove(candidate);
+        if (phase === "failed removal") throw new Error("unlink succeeded but completion failed");
+        if (phase === "invalid replacement") await writeAtomic(path, null);
+        if (phase === "snapshot replacement") {
+          await writeAtomic(path, { agentId: baseAgent.id, requestId, done: false, facts: {
+            "request.id": requestId, "request.kind": "tool", "request.command": "git diff",
+            $requestFieldsVersion: PERMISSION_FIELDS_VERSION,
+          } });
+        }
+      };
+    }
     const maintenance = f.runtime.pruneMaintenance();
     await Promise.race([entered.waiting, maintenance]);
-    const resolution = f.runtime.resolved({ agent: baseAgent, requestId, resolution: { behavior: "allow" } });
+    const event = { agent: baseAgent, requestId, resolution: { behavior: "allow" as const } };
+    const resolution = f.runtime.resolved(event);
     release.release();
     const [result] = await Promise.all([maintenance, resolution]);
-    assert.deepEqual(f.notes, ["original-facts"]);
+    const expected = phase === "invalid replacement" ? [] : [phase === "snapshot replacement" ? "fallback" : "original-facts"];
+    assert.deepEqual(f.notes, expected);
     assert.equal(lookups, 2);
-    assert.equal(result.requests, sameRequest ? 0 : 1);
+    // The count tracks successful unlinks, not the new snapshots written by callbacks.
+    const skipped = phase === "final missing-agent lookup" && sameRequest;
+    assert.equal(result.requests, skipped || phase === "failed removal" ? 0 : 1);
+    if (phase === "invalid replacement") {
+      assert.equal(JSON.parse(await readFile(path, "utf8")), null);
+      return;
+    }
     if (sameRequest) {
       const row = JSON.parse(await readFile(path, "utf8"));
       assert.equal(row.done, true);
-      assert.equal(row.facts["request.command"], "git status");
+      assert.equal(row.facts["request.command"], phase === "snapshot replacement" ? "git diff" : "git status");
+      await f.runtime.resolved(event);
+      assert.deepEqual(f.notes, expected, "the selected rule runs only once");
       await utimes(path, expired, expired);
       assert.equal((await f.runtime.pruneMaintenance()).requests, 1, "the completed request can be pruned later");
     }
@@ -1269,6 +1304,7 @@ const generationReminderRules = settingsSchema.parse({ hookRules: [{
 const generationRequest = { id: "same-pending-request", kind: "tool" as const, provider: "codex", name: "read" };
 type ReminderTestRuntime = {
   changes: Promise<void>;
+  tasks: Map<string, Promise<void>>;
   timers: Map<string, unknown>;
   enqueue(agentId: string, run: () => Promise<void>): Promise<void>;
 };
@@ -1310,6 +1346,89 @@ test("a queued close clears only old reminders when the reopened session reuses 
   assert.equal(runtime.timers.has(next), false);
   await assert.rejects(() => access(next), { code: "ENOENT" });
 });
+
+for (const event of ["slowRequest", "slowTurn"] as const) {
+  const rule = (id: string, minutes: number) => ({
+    id, event, enabled: true, providers: ["*"],
+    tests: [[{ field: "wait.minutes", op: "gte", value: minutes }]],
+    actions: [{ type: "note", text: id }],
+  });
+
+  async function setup(t: TestContext, dir: string, config: RecoverySettings, notes: string[]) {
+    const f = makeRuntime(t, dir, config, { notes });
+    const runtime = f.runtime as unknown as ReminderTestRuntime;
+    await runtime.changes;
+    const dispatch = t.mock.method(f.runner, "dispatch");
+    const attempts = () => dispatch.mock.calls.filter(call => call.arguments[0] === event).length;
+    async function replay(id = generationRequest.id, refresh = false) {
+      const before = attempts();
+      if (event === "slowRequest") {
+        const request = { ...generationRequest, id };
+        f.snapshot.pendingPermissions = [request];
+        await f.runtime.permission({ agent: baseAgent, request });
+      } else {
+        f.snapshot.activeTurn = { turnId: id } as PaseoAgent["activeTurn"];
+        await f.runtime.started({ agent: baseAgent, turnId: id });
+      }
+      if (refresh) {
+        f.runtime.settingsChanged(config);
+        await runtime.changes;
+      }
+      // Wait for every rule to reach the runner and the reminder to finish, even on a dedup hit.
+      await until(async () => attempts() >= before + config.hookRules.length &&
+        (await readdir(join(f.eventsDir, "reminders"))).length === 0);
+    }
+    return { ...f, replay };
+  }
+
+  test(`${event} delivers only once for the same ID across reopen, replay, settings refresh and restart`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-er-replay-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const config = settingsSchema.parse({ hookRules: [rule("slow", 0.0002)] });
+    const notes: string[] = [];
+    const first = await setup(t, dir, config, notes);
+    await first.runtime.opened(baseAgent.id);
+    await first.replay();
+    assert.deepEqual(notes, ["slow"]);
+    await first.runtime.closed(baseAgent); // No resolution or turn end: the original work may still be pending.
+    await first.runtime.opened(baseAgent.id);
+    await first.replay();
+    assert.deepEqual(notes, ["slow"]);
+    await first.replay(generationRequest.id, true);
+    assert.deepEqual(notes, ["slow"]);
+    await Promise.all([first.runtime.stop(), first.runner.stop(), first.controller.dispose()]);
+
+    const restarted = await setup(t, dir, config, notes);
+    await restarted.replay();
+    assert.deepEqual(notes, ["slow"]);
+    await restarted.replay("different-id");
+    assert.deepEqual(notes, ["slow", "slow"]);
+  });
+
+  test(`${event} honors a legacy receipt without losing escalation, including after ledger compaction`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-er-legacy-receipt-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const config = settingsSchema.parse({ hookRules: [rule("slow", 0.0002), rule("later", 0.0004)] });
+    const f = await setup(t, dir, config, []);
+    await f.runtime.opened(baseAgent.id);
+    // Before per-rule escalation the runner received the bare request/turn ID.
+    const id = generationRequest.id;
+    const facts = event === "slowRequest" ? { "request.id": id, "request.kind": "tool" } : { "turn.id": id };
+    await f.runner.dispatch(event, baseAgent, id, { ...facts, "wait.minutes": 1 }, async action => {
+      assert.equal(action.type, "note");
+      f.notes.push(action.text);
+      return "sent";
+    });
+    assert.deepEqual(f.notes, ["slow"]);
+    await f.replay();
+    assert.deepEqual(f.notes, ["slow", "later"]);
+    assert.equal((await f.runner.pruneHistory(baseAgent.id, { maxRecords: 0 })).runs, 2);
+    await f.runtime.closed(baseAgent);
+    await f.runtime.opened(baseAgent.id);
+    await f.replay();
+    assert.deepEqual(f.notes, ["slow", "later"]);
+  });
+}
 
 test("a restart after an interrupted close cannot adopt a legacy reminder into a new open", async t => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-er-legacy-reopen-"));
@@ -1474,7 +1593,11 @@ test("a marker read error just before dispatch retries instead of deleting a ver
   f.runtime.settingsChanged();
   await runtime.changes;
   await until(() => f.notes.length > 0);
+  // The note is visible before the execution record and reminder cleanup finish.
+  await runtime.tasks.get(requestLane(baseAgent.id, generationRequest.id));
   assert.deepEqual(f.notes, ["slow"]);
+  assert.equal(runtime.timers.has(path), false);
+  await assert.rejects(() => access(path), { code: "ENOENT" });
 });
 
 test("a missing or superseded open marker still invalidates a generation-bound reminder", async t => {
@@ -1494,4 +1617,594 @@ test("a missing or superseded open marker still invalidates a generation-bound r
     assert.equal(runtime.timers.has(path), false);
     await assert.rejects(() => access(path), { code: "ENOENT" });
   }
+});
+
+async function newReminderWithUnreadableMarker(t: TestContext, event: "slowRequest" | "slowTurn") {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-er-new-reminder-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const turnId = "original-turn";
+  const config = settingsSchema.parse({ hookRules: [{
+    id: "delayed", enabled: true, event, providers: ["*"],
+    tests: [[{ field: "wait.minutes", op: "gte", value: 0.25 }, event === "slowTurn"
+      ? { field: "turn.id", op: "equal", value: turnId }
+      : { field: "request.command", op: "equal", value: "git status" }]],
+    actions: [{ type: "note", text: event }],
+  }] });
+  const f = makeRuntime(t, dir, config);
+  const runtime = f.runtime as unknown as ReminderTestRuntime & {
+    settings(): Promise<RecoverySettings>;
+    waitingForOpen: Map<string, unknown>;
+  };
+  await runtime.changes;
+  const opened = join(f.eventsDir, "opens", hash(baseAgent.id) + ".json");
+  const marker = { id: "original", agentId: baseAgent.id, generationBoundReminders: true, updatedAt: Date.now() };
+  await writeAtomic(opened, marker);
+  await writeFile(opened, "{");
+  const request = { ...generationRequest, name: "bash", input: { command: "git status" } };
+  if (event === "slowTurn") f.snapshot.activeTurn = { turnId, startedAt: null };
+  else f.snapshot.pendingPermissions = [request];
+  const begin = (command = "git status") => event === "slowTurn"
+    ? f.runtime.started({ agent: baseAgent, turnId })
+    : f.runtime.permission({ agent: baseAgent, request: { ...request, input: { command } } });
+  const tick = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await Promise.all(runtime.tasks.values());
+  };
+  const reload = async () => { f.runtime.settingsChanged(); await runtime.changes; };
+  const files = () => readdir(join(f.eventsDir, "reminders")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const failSettingsOnce = (after = 0) => {
+    const settings = t.mock.method(runtime, "settings");
+    settings.mock.mockImplementationOnce(async () => { throw new Error("settings temporarily unavailable"); }, after);
+    return settings;
+  };
+  return { ...f, begin, tick, reload, files, marker, opened, config, turnId, timers: runtime.timers,
+    failSettingsOnce, waiting: runtime.waitingForOpen };
+}
+
+for (const event of ["slowRequest", "slowTurn"] as const) {
+  for (const via of ["timer", "settings"] as const) {
+    test(`a new ${event} survives an unreadable marker and recovers via ${via} with its original facts and start`, async t => {
+      const f = await newReminderWithUnreadableMarker(t, event);
+      await f.begin();
+      await f.tick(30_000); // Still unreadable. No unbound snapshot or speculative dispatch.
+      assert.deepEqual(await f.files(), []);
+      assert.deepEqual(f.notes, []);
+      if (via === "settings") await f.reload();
+      await f.tick(25_000);
+      await f.begin("changed");
+      await writeAtomic(f.opened, f.marker);
+      if (via === "settings") await f.reload();
+      else await f.tick(5_000);
+      const files = await f.files();
+      assert.equal(files.length, 1);
+      const stored = JSON.parse(await readFile(join(f.eventsDir, "reminders", files[0]), "utf8"));
+      assert.equal(stored.openId, f.marker.id);
+      assert.equal(stored.start, f.marker.updatedAt);
+      await f.tick(1); // Already overdue; a restarted threshold would take another 15s.
+      assert.deepEqual(f.notes, [event]);
+      await f.reload();
+      await f.tick(60_000);
+      assert.deepEqual(f.notes, [event]);
+      assert.equal(f.timers.size, 0);
+      assert.deepEqual(await f.files(), []);
+    });
+  }
+
+  for (const via of ["timer", "settings"] as const) {
+    test(`a deferred ${event} survives a transient settings failure and retries via ${via}`, async t => {
+      const f = await newReminderWithUnreadableMarker(t, event);
+      await f.begin();
+      await writeAtomic(f.opened, f.marker);
+      // settingsChanged() reads the observer config before retrying individual reminders.
+      const failAt = via === "settings" ? 1 : 0;
+      const settings = f.failSettingsOnce(failAt);
+      const retry = () => via === "settings" ? f.reload() : f.tick(30_000);
+      if (via === "settings") await f.tick(20_000);
+      await retry();
+      assert.equal(settings.mock.calls.length, failAt + 1);
+      assert.equal(f.waiting.size, 1);
+      assert.equal(f.timers.size, 1);
+      assert.deepEqual(await f.files(), []);
+      assert.deepEqual(f.notes, []);
+
+      await retry();
+      assert.equal(f.waiting.size, 0);
+      const files = await f.files();
+      assert.equal(files.length, 1);
+      const stored = JSON.parse(await readFile(join(f.eventsDir, "reminders", files[0]), "utf8"));
+      assert.equal(stored.openId, f.marker.id);
+      assert.equal(stored.start, f.marker.updatedAt);
+      await f.tick(1);
+      assert.deepEqual(f.notes, [event]);
+      await f.reload();
+      await f.tick(60_000);
+      assert.deepEqual(f.notes, [event]);
+      assert.deepEqual(await f.files(), []);
+      assert.equal(f.timers.size, 0);
+    });
+  }
+
+  test(`a new ${event} is canceled by its terminal event even while the marker is unreadable`, async t => {
+    const f = await newReminderWithUnreadableMarker(t, event);
+    await f.begin();
+    assert.equal(f.timers.size, 1);
+    if (event === "slowRequest") {
+      await f.runtime.resolved({ agent: baseAgent, requestId: generationRequest.id, resolution: { behavior: "allow" } });
+    } else {
+      await f.runtime.ended({ agent: baseAgent, turnId: f.turnId, outcome: { kind: "canceled", reason: "test" } });
+    }
+    assert.equal(f.timers.size, 0);
+    await writeAtomic(f.opened, f.marker);
+    await f.reload();
+    await f.tick(60_000);
+    await f.tick(1);
+    assert.deepEqual(f.notes, []);
+    assert.deepEqual(await f.files(), []);
+  });
+}
+
+test("settings failures before marker recovery and after handoff each leave one automatic retry", async t => {
+  const f = await newReminderWithUnreadableMarker(t, "slowRequest");
+  await f.begin();
+  const settings = f.failSettingsOnce();
+  await f.tick(30_000);
+  assert.equal(f.waiting.size, 1);
+  assert.equal(f.timers.size, 1);
+  await writeAtomic(f.opened, f.marker);
+  await f.tick(30_000);
+  assert.equal(f.waiting.size, 0);
+  assert.equal((await f.files()).length, 1);
+  settings.mock.mockImplementationOnce(async () => { throw new Error("settings temporarily unavailable"); });
+  await f.tick(1);
+  assert.deepEqual(f.notes, []);
+  assert.equal(f.timers.size, 1);
+  assert.equal((await f.files()).length, 1);
+  await f.tick(30_000);
+  assert.deepEqual(f.notes, ["slowRequest"]);
+  assert.deepEqual(await f.files(), []);
+  assert.equal(f.timers.size, 0);
+});
+
+test("a failed handoff cannot subsequently adopt a different open ID with the same timestamp", async t => {
+  const f = await newReminderWithUnreadableMarker(t, "slowTurn");
+  await f.begin();
+  await writeAtomic(f.opened, f.marker);
+  f.failSettingsOnce();
+  await f.tick(30_000);
+  assert.equal(f.waiting.size, 1);
+  await writeAtomic(f.opened, { ...f.marker, id: "different" });
+  await f.tick(30_000);
+  await f.tick(1);
+  assert.deepEqual(f.notes, []);
+  assert.deepEqual(await f.files(), []);
+  assert.equal(f.waiting.size, 0);
+  assert.equal(f.timers.size, 0);
+});
+
+for (const change of ["closed", "opened", "stop", "missing", "newer", "disabled", "not pending"] as const) {
+  test(`a new reminder does not outlive an unreadable marker when ${change}`, async t => {
+    const f = await newReminderWithUnreadableMarker(t, "slowRequest");
+    await f.begin();
+    assert.equal(f.timers.size, 1);
+    switch (change) {
+      case "closed": await f.runtime.closed(baseAgent); await f.runtime.opened(baseAgent.id); break;
+      case "opened": await f.runtime.opened(baseAgent.id); break;
+      case "stop": await f.runtime.stop(); break;
+      case "missing": await rm(f.opened); break;
+      case "newer": await writeAtomic(f.opened, { ...f.marker, id: "new", updatedAt: Date.now() + 1 }); break;
+      case "disabled": f.config.hookRules = []; break;
+      case "not pending": f.snapshot.pendingPermissions = []; await writeAtomic(f.opened, f.marker); break;
+    }
+    if (change === "closed" || change === "opened" || change === "stop") assert.equal(f.timers.size, 0);
+    await f.reload();
+    await f.tick(30_000);
+    await f.tick(1);
+    assert.equal(f.timers.size, 0);
+    assert.deepEqual(f.notes, []);
+    assert.deepEqual(await f.files(), []);
+  });
+}
+
+test("opening during an in-flight marker retry cannot bind the old request to a new generation", async t => {
+  const f = await newReminderWithUnreadableMarker(t, "slowRequest");
+  await f.begin();
+  assert.equal(f.timers.size, 1);
+  const entered = gate(), finish = gate();
+  const runtime = f.runtime as unknown as { readOpenGeneration(id: string): Promise<unknown> };
+  const read = runtime.readOpenGeneration.bind(f.runtime);
+  runtime.readOpenGeneration = async id => {
+    entered.release();
+    await finish.waiting;
+    return read(id);
+  };
+  const retry = f.tick(30_000);
+  await Promise.race([entered.waiting, retry.then(() => assert.fail("retry did not read the marker"))]);
+  const opening = f.runtime.opened(baseAgent.id);
+  finish.release();
+  await Promise.all([retry, opening]);
+  await f.tick(30_000);
+  await f.tick(1);
+  assert.equal(f.timers.size, 0);
+  assert.deepEqual(f.notes, []);
+  assert.deepEqual(await f.files(), []);
+});
+
+test("a deferred request does not delay the same request ID on a different agent", async t => {
+  const f = await newReminderWithUnreadableMarker(t, "slowRequest");
+  await f.begin();
+  const other = { ...baseAgent, id: "other-agent" };
+  await f.runtime.opened(other.id);
+  f.snapshot.id = other.id;
+  await f.runtime.permission({ agent: other, request: f.snapshot.pendingPermissions[0] });
+  await f.tick(15_000);
+  assert.deepEqual(f.notes, ["slowRequest"]);
+  assert.equal(f.timers.size, 1, "only the unreadable agent is still waiting");
+  f.snapshot.id = baseAgent.id;
+  await writeAtomic(f.opened, f.marker);
+  await f.reload();
+  await f.tick(1);
+  assert.deepEqual(f.notes, ["slowRequest", "slowRequest"]);
+  assert.equal(f.timers.size, 0);
+});
+
+for (const event of ["slowRequest", "slowTurn"] as const) {
+  for (const via of ["timer", "settings"] as const) {
+    test(`persisted ${event} recovers via ${via} after a settings interruption during restore`, async t => {
+      const f = await newReminderWithUnreadableMarker(t, event);
+      await writeAtomic(f.opened, f.marker);
+      await f.begin();
+      const [name] = await f.files();
+      const path = join(f.eventsDir, "reminders", name);
+      const before = await readFile(path, "utf8");
+      const settings = f.failSettingsOnce(1); // The observer config succeeds; the persisted reminder read fails.
+      await f.reload();
+      assert.equal(settings.mock.calls.length, 2);
+      assert.equal(await readFile(path, "utf8"), before);
+      assert.deepEqual(f.notes, []);
+
+      if (via === "timer") await f.tick(30_000);
+      else { await f.reload(); await f.tick(15_000); }
+      await f.tick(1); // An overdue timer is armed for the next millisecond.
+      assert.deepEqual(f.notes, [event]);
+      await f.tick(60_000);
+      assert.deepEqual(f.notes, [event]);
+      assert.equal(f.timers.size, 0);
+      assert.deepEqual(await f.files(), []);
+    });
+  }
+
+  test(`persisted ${event} retry after a settings interruption is canceled by its terminal event`, async t => {
+    const f = await newReminderWithUnreadableMarker(t, event);
+    await writeAtomic(f.opened, f.marker);
+    await f.begin();
+    f.failSettingsOnce(1);
+    await f.reload();
+    assert.equal(f.timers.size, 1);
+    if (event === "slowRequest") {
+      await f.runtime.resolved({ agent: baseAgent, requestId: generationRequest.id, resolution: { behavior: "allow" } });
+    } else {
+      await f.runtime.ended({ agent: baseAgent, turnId: f.turnId, outcome: { kind: "completed" } });
+    }
+    assert.equal(f.timers.size, 0);
+    await f.tick(30_000);
+    await f.tick(1);
+    assert.deepEqual(f.notes, []);
+    assert.deepEqual(await f.files(), []);
+  });
+}
+
+test("persisted retry rechecks the open ID after another settings interruption", async t => {
+  const f = await newReminderWithUnreadableMarker(t, "slowRequest");
+  await writeAtomic(f.opened, f.marker);
+  await f.begin();
+  await writeFile(f.opened, "{");
+  await f.reload();
+  await writeAtomic(f.opened, f.marker);
+  f.failSettingsOnce();
+  await f.tick(30_000);
+  assert.equal(f.timers.size, 1);
+  await writeAtomic(f.opened, { ...f.marker, id: "superseded" });
+  await f.tick(30_000);
+  await f.tick(1);
+  assert.equal(f.timers.size, 0);
+  assert.deepEqual(await f.files(), []);
+  assert.deepEqual(f.notes, []);
+});
+
+for (const event of ["closed", "archived"] as const) {
+  test(`${event} isolates damaged reminders and cleans only verified files of the closing generation`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-close-files-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const config = settingsSchema.parse({ hookRules: [{
+      id: event, enabled: true, event, providers: ["*"], actions: [{ type: "note", text: event }],
+    }] });
+    const f = makeRuntime(t, dir, config);
+    await (f.runtime as unknown as ReminderTestRuntime).changes;
+    await f.runtime.opened(baseAgent.id);
+    const openId = JSON.parse(await readFile(join(f.eventsDir, "opens", hash(baseAgent.id) + ".json"), "utf8")).id;
+    const own = generationReminderPath(f.eventsDir, openId);
+    const next = generationReminderPath(f.eventsDir, "next");
+    const root = join(f.eventsDir, "reminders");
+    const other = join(root, hash(JSON.stringify(["other", "slowRequest", generationRequest.id])) + ".json");
+    const r = { agent: { id: baseAgent.id }, event: "slowRequest", id: generationRequest.id, start: Date.now(), facts: {} };
+    await writeAtomic(own, { ...r, openId });
+    await writeAtomic(next, { ...r, openId: "next" });
+    await writeAtomic(other, { ...r, agent: { id: "other" } });
+    await writeFile(join(root, "broken.json"), "{");
+    await writeAtomic(join(root, "invalid.json"), { agent: r.agent });
+    await writeAtomic(join(root, "wrong-path.json"), { ...r, openId });
+    const errors = t.mock.method(console, "error", () => {});
+    await f.runtime.closed(baseAgent, event === "archived" ? "2026-12-14" : undefined);
+    assert.deepEqual(f.notes, [event]);
+    await assert.rejects(access(own), { code: "ENOENT" });
+    for (const file of [other, next, ...["broken", "invalid", "wrong-path"].map(n => join(root, n + ".json"))]) await access(file);
+    assert.ok(errors.mock.calls.length >= 3);
+  });
+}
+
+for (const failure of ["rejected", "timeout", "threw"] as const) {
+  test(`timeline ${failure} cannot swallow direct turn events or leave duplicate subscriptions`, { timeout: 5000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-turn-watch-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const config = settingsSchema.parse({ hookRules: ["started", "slowTurn", "canceled", "toolFailed"].map(event => ({
+      id: event, enabled: true, event, providers: ["*"], actions: [{ type: "note", text: event }],
+      ...(event === "slowTurn" && { tests: [[{ field: "wait.minutes", op: "gte", value: 0.1 }]] }),
+    })) });
+    const f = makeRuntime(t, dir, config);
+    const state = f.runtime as unknown as ReminderTestRuntime;
+    await state.changes;
+    let live = 0, timelines = 0, healthy = false;
+    const blocked = gate();
+    f.handle.subscribe = () => { live++; return () => { live--; }; };
+    f.handle.timeline.subscribe = () => {
+      if (!healthy && failure === "threw") throw new Error("subscribe failed");
+      timelines++;
+      const ready = healthy ? Promise.resolve() : failure === "timeout" ? blocked.waiting : Promise.reject(new Error("not ready"));
+      return Object.assign(() => { timelines--; }, { ready });
+    };
+    const turn = { agent: baseAgent, turnId: "watched" };
+    f.snapshot.activeTurn = { turnId: turn.turnId, startedAt: null };
+    await f.runtime.started(turn); // A blocked ready must not require advancing the clock.
+    assert.deepEqual(f.notes, ["started"]);
+    t.mock.timers.tick(6000);
+    await Promise.all(state.tasks.values());
+    assert.deepEqual(f.notes, ["started", "slowTurn"]);
+    await f.runtime.ended({ ...turn, outcome: { kind: "canceled", reason: "test" } });
+    assert.deepEqual(f.notes, ["started", "slowTurn", "canceled"]);
+    assert.equal(state.timers.size, 0);
+    t.mock.timers.tick(15_000);
+    await new Promise<void>(resolve => setImmediate(resolve)); // Flush the bounded ready rejection.
+    assert.deepEqual([live, timelines], [0, 0]);
+    healthy = true;
+    await f.runtime.started(turn);
+    await f.runtime.ended({ ...turn, outcome: { kind: "canceled", reason: "test" } });
+    assert.deepEqual([live, timelines], [1, 1]);
+    assert.deepEqual(f.notes, ["started", "slowTurn", "canceled"]);
+    await f.runtime.closed(baseAgent);
+    blocked.release();
+    assert.deepEqual([live, timelines], [0, 0]);
+  });
+}
+
+test("global settings read retries a cold restore without another host notification", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-global-retry-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const events = join(dir, "events");
+  await writeAtomic(join(events, "opens", hash(baseAgent.id) + ".json"), { agentId: baseAgent.id, id: "same" });
+  const path = generationReminderPath(events, "same");
+  await writeAtomic(path, { agent: { id: baseAgent.id }, event: "slowRequest", id: generationRequest.id,
+    start: Date.now() - 3600000, facts: { "request.id": generationRequest.id }, openId: "same" });
+  const f = makeRuntime(t, dir, generationReminderRules);
+  f.snapshot.pendingPermissions = [generationRequest];
+  const state = f.runtime as unknown as ReminderTestRuntime & { settings(): Promise<RecoverySettings> };
+  const read = t.mock.method(state, "settings");
+  const fail = async () => { throw new Error("unavailable"); };
+  read.mock.mockImplementationOnce(fail, 0);
+  read.mock.mockImplementationOnce(fail, 1);
+  await state.changes;
+  assert.equal(read.mock.calls.length, 1);
+  t.mock.timers.tick(30_000);
+  await state.changes;
+  assert.equal(read.mock.calls.length, 2);
+  await access(path);
+  t.mock.timers.tick(30_000);
+  await state.changes;
+  t.mock.timers.tick(1);
+  await Promise.all(state.tasks.values());
+  assert.deepEqual(f.notes, ["slow"]);
+  await assert.rejects(access(path), { code: "ENOENT" });
+  read.mock.mockImplementationOnce(fail);
+  f.runtime.settingsChanged();
+  await state.changes;
+  await f.runtime.stop();
+  const count = read.mock.calls.length;
+  t.mock.timers.tick(60_000);
+  await state.changes;
+  assert.equal(read.mock.calls.length, count);
+});
+
+for (const [event, failure] of [["slowRequest", 0], ["slowRequest", 1], ["slowTurn", 1]] as const) {
+  test(`${event} settings failure #${failure} before persistence retains its start and never replays automatic permission`, async t => {
+    const f = await newReminderWithUnreadableMarker(t, event);
+    await f.runtime.opened(baseAgent.id); // Cached generation, not just a cold disk lookup.
+    const marker = JSON.parse(await readFile(f.opened, "utf8"));
+    f.config.hookRules.push(...settingsSchema.parse({ hookRules: [{
+      id: "permission", event: "permission", enabled: true, providers: ["*"], workspaceIds: ["ws-1"],
+      actions: [{ type: "permission", decision: "allow" }],
+    }] }).hookRules);
+    const responses = t.mock.method(f.handle, "respondToPermission");
+    const dispatch = t.mock.method(f.runner, "dispatch");
+    const settings = f.failSettingsOnce(failure);
+    await f.begin();
+    assert.equal(f.timers.size, 1);
+    assert.deepEqual(await f.files(), []);
+    assert.deepEqual(f.notes, []);
+    assert.equal(dispatch.mock.calls.filter(c => c.arguments[0] === "permission").length, 0);
+    assert.equal(responses.mock.calls.length, 0);
+    settings.mock.mockImplementationOnce(async () => { throw new Error("still unavailable"); });
+    await f.tick(30_000);
+    assert.equal(f.timers.size, 1);
+    assert.deepEqual(await f.files(), []);
+    await f.tick(30_000);
+    const [file] = await f.files();
+    const pending = JSON.parse(await readFile(join(f.eventsDir, "reminders", file), "utf8"));
+    assert.equal(pending.start, marker.updatedAt);
+    assert.equal(pending.openId, marker.id);
+    await f.tick(1);
+    assert.deepEqual(f.notes, [event]);
+    await f.reload();
+    await f.tick(60_000);
+    assert.equal(dispatch.mock.calls.filter(c => c.arguments[0] === "permission").length, 0);
+    assert.equal(responses.mock.calls.length, 0);
+    assert.deepEqual(f.notes, [event]);
+    assert.equal(f.timers.size, 0);
+  });
+}
+
+for (const change of ["resolved", "ended", "reopen", "changed", "stop"] as const) {
+  test(`settings failure before persistence cannot outlive ${change}`, async t => {
+    const turn = change === "ended";
+    const f = await newReminderWithUnreadableMarker(t, turn ? "slowTurn" : "slowRequest");
+    await writeAtomic(f.opened, f.marker);
+    f.failSettingsOnce(turn ? 1 : 0);
+    await f.begin();
+    assert.equal(f.timers.size, 1);
+    switch (change) {
+      case "resolved": await f.runtime.resolved({ agent: baseAgent, requestId: generationRequest.id, resolution: { behavior: "deny" } }); break;
+      case "ended": await f.runtime.ended({ agent: baseAgent, turnId: f.turnId, outcome: { kind: "completed" } }); break;
+      case "reopen": await f.runtime.closed(baseAgent); await f.runtime.opened(baseAgent.id); break;
+      case "changed": await writeAtomic(f.opened, { ...f.marker, id: "another" }); break;
+      case "stop": await f.runtime.stop(); break;
+    }
+    await f.reload();
+    await f.tick(60_000);
+    await f.tick(1);
+    assert.equal(f.timers.size, 0);
+    assert.deepEqual(f.notes, []);
+    assert.deepEqual(await f.files(), []);
+  });
+}
+
+for (const event of ["slowTurn", "slowRequest"] as const) {
+  test(`${event} compound wait conditions use exact millisecond boundaries and honor per-rule escalation`, async t => {
+    const f = await newReminderWithUnreadableMarker(t, event);
+    await writeAtomic(f.opened, f.marker);
+    const wait = (op: string, value: number | string) => ({ field: "wait.minutes", op, value });
+    const gte = wait("gte", "5"); // Legacy strings still work.
+    const rule = (id: string, ...groups: object[][]) => ({
+      id, event, enabled: true, providers: ["*"], tests: groups, actions: [{ type: "note", text: id }],
+    });
+    f.config.hookRules = settingsSchema.parse({ hookRules: [
+      rule("early", [gte]),
+      rule("after", [gte, wait("gt", 10)]),
+      rule("either", [gte, wait("gt", 10), wait("lte", 10)], [gte, wait("equal", 11)]),
+      rule("also-equal", [gte, wait("equal", 11)]),
+      rule("excluded", [wait("gte", 12), wait("not_equal", 12)]),
+      rule("impossible", [gte, wait("gt", 13), wait("lt", 13)]),
+    ] }).hookRules;
+    await f.begin();
+    await f.tick(5 * 60000);
+    assert.deepEqual(f.notes, ["early"]);
+    await f.reload();
+    await f.tick(5 * 60000);
+    assert.deepEqual(f.notes, ["early"], "strictly greater than 10 excludes exactly 10");
+    await f.tick(1);
+    assert.deepEqual(f.notes, ["early", "after"]);
+    await f.tick(59999);
+    await f.tick(1); // An exact-equality sibling gets a fresh pending check.
+    assert.deepEqual(f.notes, ["early", "after", "either", "also-equal"]);
+    await f.tick(59999);
+    assert.equal(f.notes.length, 4);
+    await f.tick(1);
+    assert.deepEqual(f.notes, ["early", "after", "either", "also-equal", "excluded"]);
+    await f.tick(60000);
+    await f.tick(1);
+    assert.equal(f.timers.size, 0);
+    assert.deepEqual(await f.files(), []);
+  });
+}
+
+test("compound wait rechecks pending state between two simultaneous deliveries", async t => {
+  const f = await newReminderWithUnreadableMarker(t, "slowRequest");
+  await writeAtomic(f.opened, f.marker);
+  const first = f.config.hookRules[0];
+  f.config.hookRules.push({ ...first, id: "second" });
+  const append = f.handle.timeline.append;
+  f.handle.timeline.append = async row => {
+    await append(row);
+    if (row.kind === "hook-note") f.snapshot.pendingPermissions = [];
+  };
+  await f.begin();
+  await f.tick(15_000);
+  await f.tick(1);
+  assert.deepEqual(f.notes, ["slowRequest"]);
+  assert.equal(f.timers.size, 0);
+});
+
+test("settings failure before persistence does not write a disabled request on resolution", async t => {
+  const f = await newReminderWithUnreadableMarker(t, "slowRequest");
+  await writeAtomic(f.opened, f.marker);
+  f.failSettingsOnce();
+  await f.begin();
+  f.config.enabled = false;
+  await f.runtime.resolved({ agent: baseAgent, requestId: generationRequest.id, resolution: { behavior: "deny" } });
+  assert.equal(f.timers.size, 0);
+  const path = join(f.eventsDir, "requests", hash(JSON.stringify([baseAgent.id, generationRequest.id])) + ".json");
+  await assert.rejects(access(path), { code: "ENOENT" });
+});
+
+test("closing still dispatches when the reminder directory cannot be scanned", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-close-dir-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const f = makeRuntime(t, dir, settingsSchema.parse({ hookRules: [{
+    id: "closing", enabled: true, event: "closed", providers: ["*"], actions: [{ type: "note", text: "closed" }],
+  }] }));
+  await (f.runtime as unknown as ReminderTestRuntime).changes;
+  await writeAtomic(join(f.eventsDir, "reminders"), {});
+  await f.runtime.closed(baseAgent);
+  assert.deepEqual(f.notes, ["closed"]);
+});
+
+test("stop releases a pending timeline once and ignores late readiness", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-stop-watch-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = makeRuntime(t, dir, settingsSchema.parse({ hookRules: [{
+    id: "watch", enabled: true, event: "toolFailed", providers: ["*"], actions: [{ type: "note", text: "observed" }],
+  }] }));
+  const state = f.runtime as unknown as ReminderTestRuntime;
+  await state.changes;
+  const pending = gate();
+  let closed = 0;
+  f.handle.timeline.subscribe = () => Object.assign(() => { closed++; }, { ready: pending.waiting });
+  const refresh = t.mock.method(f.handle, "refresh");
+  await f.runtime.started({ agent: baseAgent, turnId: "observed" });
+  await f.runtime.stop();
+  pending.release();
+  t.mock.timers.tick(30_000);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(closed, 1);
+  assert.equal(refresh.mock.calls.length, 0);
+  assert.equal(state.tasks.size, 0);
+});
+
+test("settings recovery before persistence wakes a verified reminder with no automatic permission replay", async t => {
+  const f = await newReminderWithUnreadableMarker(t, "slowRequest");
+  await writeAtomic(f.opened, f.marker);
+  const dispatch = t.mock.method(f.runner, "dispatch");
+  f.failSettingsOnce();
+  await f.begin();
+  await f.tick(16_000);
+  await f.reload();
+  await f.tick(1);
+  assert.deepEqual(f.notes, ["slowRequest"]);
+  assert.equal(dispatch.mock.calls.filter(c => c.arguments[0] === "permission").length, 0);
+  await f.tick(30_000);
+  assert.equal(f.timers.size, 0);
 });
