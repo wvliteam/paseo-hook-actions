@@ -8,16 +8,31 @@ export type ExecutionStatusClassification = {
   bucket: typeof executionBuckets[number];
 };
 
+type Step = Execution["steps"][number];
+
+export function hasPromptTerminal(step: Step): boolean {
+  return (step.type === "prompt" || step.type === "continue") &&
+    !!step.observation?.turnId && step.observation.outcome !== undefined;
+}
+
+export function isSdkAcceptedOnlyStep(step: Step): boolean {
+  return step.completion === "accepted" && step.submission === "accepted" && !hasPromptTerminal(step);
+}
+
+export function isUnknownSubmission(step: Step): boolean {
+  return step.submission === "unknown" && !hasPromptTerminal(step);
+}
+
 export function classifyExecutionRecord(
   row: Pick<Execution, "state" | "steps" | "permission" | "reason">,
 ): ExecutionStatusClassification {
   if (row.state === "confirmed") {
-    const acceptedOnly = row.steps.some(step => step.completion === "accepted" && step.submission === "accepted");
+    const acceptedOnly = row.steps.some(isSdkAcceptedOnlyStep);
     if (acceptedOnly) return { tone: "accent", label: "SDK 已接收", bucket: "settled" };
     return { tone: "success", label: "已完成", bucket: "confirmed" };
   }
   if (row.state === "settled") {
-    const unknownSubmission = row.steps.some(step => step.submission === "unknown")
+    const unknownSubmission = row.steps.some(isUnknownSubmission)
       || row.permission?.submission === "unknown"
       || row.reason.includes("结果未知");
     if (unknownSubmission) return { tone: "warning", label: "已解除（结果未知）", bucket: "settled" };

@@ -12,10 +12,17 @@ export function advancedDraftFromSettings(values: RecoverySettings): AdvancedGua
   return {
     maxRecoveriesPerHourPerAgent: String(values.maxRecoveriesPerHourPerAgent),
     maxConcurrentCompactions: String(values.maxConcurrentCompactions),
-    resumeObservationTimeoutSec: String(Math.round(values.resumeObservationTimeoutMs / 1000)),
+    resumeObservationTimeoutSec: String(values.resumeObservationTimeoutMs / 1000),
     settleWindowMs: String(values.settleWindowMs),
     maxHookTurnsPerHour: String(values.maxHookTurnsPerHour),
   };
+}
+
+export function parseResumeObservationMilliseconds(raw: string): number | undefined {
+  const value = raw.trim();
+  if (!/^\d+(?:\.\d{1,3})?$/.test(value)) return;
+  const ms = Math.round(Number(value) * 1000);
+  if (Number.isSafeInteger(ms) && ms >= 30_000 && ms <= 3_600_000) return ms;
 }
 
 export function advancedDraftEqual(a: AdvancedGuardDraft, b: AdvancedGuardDraft): boolean {

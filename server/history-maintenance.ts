@@ -1,7 +1,7 @@
 import { readFile, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { executionSchema, type Execution } from "../shared/hook-actions";
+import { executionSchema, isFinishedUnknownDelivery, type Execution } from "../shared/hook-actions";
 import { hash, Store } from "./store";
 import { readJson } from "./prompt-tracker";
 import { HistoryLedger } from "./history-ledger";
@@ -181,7 +181,9 @@ export class HistoryMaintenance {
       };
       const runEntries = await inspectRuns(runsDir);
       for (const { record } of runEntries) {
-        if (record.state === "pending" || record.state === "uncertain") activeExecutionIds.add(record.id);
+        if ((record.state === "pending" || record.state === "uncertain") && !isFinishedUnknownDelivery(record)) {
+          activeExecutionIds.add(record.id);
+        }
       }
 
       // Step 2: Plan expired message receipts, but keep them until every run selected for migration can be recorded.
@@ -210,12 +212,13 @@ export class HistoryMaintenance {
         }
       }
 
-      // Step 3: Prune runs/ (protecting pending, uncertain, model.pending, and any record referenced by a live receipt).
+      // Step 3: Prune runs/. Finished ordinary delivery uncertainty may age
+      // out; active/ambiguous pending or uncertain records, model.pending,
+      // and any record referenced by a live receipt remain protected.
       // Combination semantics: unprotected terminal records are retained ONLY when BOTH index < maxRecords AND updatedAt >= cutoff.
       // Before removing a runs/ file, persist its compact idempotency entry in dedup.json so replayed events never re-execute.
       const unprotectedRuns = runEntries.filter(({ record }) =>
-        record.state !== "pending" && record.state !== "uncertain" &&
-        record.id !== pendingModelId && !referencedExecutionIds.has(record.id));
+        !activeExecutionIds.has(record.id) && !referencedExecutionIds.has(record.id));
       unprotectedRuns.sort((a, b) => b.record.startedAt - a.record.startedAt || b.record.updatedAt - a.record.updatedAt);
       const toPruneRuns = unprotectedRuns.filter((entry, index) => index >= maxRecords || entry.record.updatedAt < cutoff);
       if (toPruneRuns.length) {

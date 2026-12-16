@@ -3,11 +3,11 @@ import { join } from "node:path";
 import { z } from "zod";
 import { executionSchema, type Execution } from "../shared/hook-actions";
 import {
-  historyFacets, historyFacetsSchema, matchesHistoryFacets, matchesHistoryTime,
+  historyFacets, historyFacetsSchema, matchesHistoryFacets, matchesHistoryFilter, matchesHistoryTime,
   type HistoryFacets, type HistoryFilter,
 } from "../shared/history-filter";
 import type { HistoryPage } from "../shared/contracts";
-import { hash, Store, writeAtomic } from "./store";
+import { hash, recoveryHistoryEntry, Store, terminal, writeAtomic } from "./store";
 import { readJson } from "./prompt-tracker";
 
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -84,6 +84,7 @@ type RecordsOptions = {
   rebuild?: boolean;
   page?: PageRead;
   filter?: HistoryFilter;
+  exclude?: string;
 };
 
 // Only retry I/O failures. Deleted files and invalid JSON have distinct semantics.
@@ -232,7 +233,7 @@ export class HistoryReader {
   }
 
   private async readRecords(directory: string, readGroup: { readers: number }, {
-    limit: max = 20, source = "", after, rebuild = false, page = { partial: false }, filter,
+    limit: max = 20, source = "", after, rebuild = false, page = { partial: false }, filter, exclude,
   }: RecordsOptions): Promise<HistoryRow[]> {
     let allFiles: string[];
     try {
@@ -242,6 +243,9 @@ export class HistoryReader {
       throw e;
     }
     const files = allFiles.filter(file => file.endsWith(".json"));
+    // Keep the index for any excluded projection; the next incident may need it
+    // again. Exclude only from candidate selection for this read.
+
     const stillCurrent = this.activeReads.get(directory) === readGroup;
     if (files.length === 0) {
       if (!stillCurrent) return [];
@@ -287,7 +291,7 @@ export class HistoryReader {
 
     const stats = new Map<string, FileFingerprint>();
     for (let offset = 0; offset < files.length; offset += HISTORY_STAT_BATCH_SIZE) {
-      const batch = files.slice(offset, offset + HISTORY_STAT_BATCH_SIZE);
+      const batch = files.slice(offset, offset + HISTORY_STAT_BATCH_SIZE).filter(file => file !== exclude);
       const results = await Promise.all(batch.map(async file => {
         try {
           const info = await retryRead(() => stat(join(directory, file)));
@@ -312,7 +316,7 @@ export class HistoryReader {
     }
 
     for (const file of files) {
-      if (!stats.has(file) && memMap.delete(file)) dirty = true;
+      if (file !== exclude && !stats.has(file) && memMap.delete(file)) dirty = true;
     }
 
     const candidates: RecordCandidate[] = [];
@@ -410,13 +414,29 @@ export class HistoryReader {
     }
     return recent;
   }
+  private async currentRecovery(agent: string, read?: PageRead): Promise<{ file: string; row?: HistoryRow } | undefined> {
+    try {
+      const log = await retryRead(() => this.store.read(agent));
+      // Old logs without steps were never projected into history.
+      if (!log?.steps) return undefined;
+      const file = hash(log.incidentId) + ".json";
+      // Do not resurrect old terminal projections intentionally pruned by
+      // maintenance. Uncertain is protected despite being terminal for dispatch.
+      if (terminal.has(log.phase) && log.phase !== "uncertain" && Date.now() - log.updatedAt > 30 * 86400000) return { file };
+      return { file, row: { key: "1/" + file, startedAt: log.startedAt, record: recoveryHistoryEntry(log) } };
+    } catch {
+      if (read) read.partial = true;
+      return undefined;
+    }
+  }
   async history(agent: string, limit = 20) {
     const max = this.clampHistoryLimit(limit);
+    const primary = await this.currentRecovery(agent);
     const [hooks, recovery] = await Promise.all([
       this.records(join(this.store.directory, "hooks", hash(agent), "runs"), { limit: max }),
-      this.records(join(this.store.directory, "history", hash(agent)), { limit: max }),
+      this.records(join(this.store.directory, "history", hash(agent)), { limit: max, exclude: primary?.file }),
     ]);
-    return [...hooks, ...recovery]
+    return [...hooks, ...recovery, ...(primary?.row ? [primary.row] : [])]
       .sort((a, b) => b.startedAt - a.startedAt || b.record.updatedAt - a.record.updatedAt)
       .slice(0, max).map(row => row.record);
   }
@@ -444,6 +464,7 @@ export class HistoryReader {
     }
     // An unreadable file may sort before any returned row. Never advance past that gap.
     const read = { partial: false };
+    const primary = await this.currentRecovery(agent, read);
     const reads = directories.map((directory, i) => this.records(directory, {
       limit: max + 1,
       source: `${i}/`,
@@ -451,8 +472,14 @@ export class HistoryReader {
       rebuild: options.rebuild,
       page: read,
       filter: filterKey ? options.filter : undefined,
-    }));
-    const rows = (await Promise.all(reads)).flat().sort(comparePosition);
+      exclude: i === 1 ? primary?.file : undefined,
+    }).catch(() => { read.partial = true; return []; }));
+    const rows = (await Promise.all(reads)).flat();
+    const projected = primary?.row;
+    if (projected && (!after || comparePosition(projected, after) > 0) && matchesHistoryFilter(projected.record, options.filter)) {
+      rows.push(projected);
+    }
+    rows.sort(comparePosition);
     const page = rows.slice(0, max);
     if (read.partial) return { records: page.map(row => row.record), nextCursor: null, partial: true };
     const last = page[page.length - 1];

@@ -344,7 +344,8 @@ test("feedback records earlier steps and never resends an uncertain webhook afte
   const event = { agent, turnId: "T", outcome: { kind: "canceled" as const, reason: "stopped" } };
   await f.runtime.ended(event);
   const [row] = await f.runner.history(agent.id);
-  assert.equal(row.state, "pending");
+  assert.equal(row.state, "uncertain");
+  assert.equal(row.deliveryFinishedUnconfirmed, true);
   assert.deepEqual(row.steps.map(s => s.state), ["备注已写入", "通知送达结果待确认", "未提交"]);
   assert.ok(row.steps.slice(0, 2).every(step => Number.isInteger(step.durationMs) && step.durationMs! >= 0));
   assert.equal(row.steps[2].durationMs, undefined);

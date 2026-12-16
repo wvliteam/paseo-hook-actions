@@ -211,6 +211,9 @@ export class PromptTracker {
     }
     step.observation = { ...step.observation, epoch: row.prompt?.epoch, baselineSeq: row.prompt?.baselineSeq,
       turnId: terminal.turnId, outcome: terminal.kind };
+    // A terminal tied to the owned delivery proves submission even when the
+    // SDK acknowledgement itself was lost.
+    step.submission = "accepted";
     if (terminal.kind === "failed") step.failed = true;
     const hasNext = row.steps.indexOf(step) + 1 < row.steps.length;
     const next = this.nextSteps.get(agent);

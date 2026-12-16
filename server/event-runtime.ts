@@ -7,12 +7,13 @@ import { types } from "node:util";
 import type { PaseoApi, PaseoAgent, AgentPermissionRequest, AgentPermissionResponse } from "./sdk-types";
 import type { PluginHookAgent, PluginHookEvents } from "@getpaseo/plugin/server";
 import type { RecoverySettings, RecoveryStatus } from "../shared/contracts";
-import { eventFields, hookActions, hookMatches } from "../shared/hook-actions";
+import { evaluateHookRule, eventFields, hookActions, selectHookRule } from "../shared/hook-actions";
 import { eventSpecificKeys, isObserverEvent, isRequestLaneEvent, projectFields, readField, requestFieldKeys, testPredicate, type Predicate, type HookEvent, type Facts } from "../shared/event-catalog";
 import { failedToolDetails, PERMISSION_FIELDS_VERSION } from "../shared/event-projection";
 import type { Controller } from "./controller";
 import { requestLane, type HookRunner } from "./hook-runner";
 import { isCompletePage } from "./prompt-tracker";
+import { REGEX_BUDGET_REASON, RegexWorkBudget } from "../shared/safe-regex";
 import { DeliveryUncertain } from "./types";
 import { sessionFor } from "./paseo-session";
 import { assertIdle, bounded, ruleVersion } from "./recovery";
@@ -91,9 +92,9 @@ function captureRequest(value: unknown) {
 }
 function permissionRuleVersion(settings: RecoverySettings, agent: PluginHookAgent | PaseoAgent, facts: Facts) {
   if (!settings.enabled) return;
-  const winner = settings.hookRules.find(rule => hookMatches(rule, "permission", agent.provider, agent.workspaceId,
-    { ...eventFields(agent), ...facts }, settings.actionLists));
-  return winner && ruleVersion(winner, settings.actionLists);
+  const selection = selectHookRule(settings.hookRules, "permission", agent.provider, agent.workspaceId,
+    { ...eventFields(agent), ...facts }, settings.actionLists);
+  return selection.status === "matched" ? ruleVersion(selection.rule, settings.actionLists) : undefined;
 }
 function asHookAgent(agent: PaseoAgent): PluginHookAgent {
   return { id: agent.id, workspaceId: agent.workspaceId ?? null, title: agent.title, provider: agent.provider,
@@ -136,6 +137,15 @@ function waitBoundaries(group: Predicate[], event: Reminder["event"]) {
   return [...candidates].filter(ms => waits.every(test => testPredicate(test, { "wait.minutes": ms / 60_000 }, event)));
 }
 const EVENT_RETENTION_MS = 30 * 86400000;
+const OBSERVER_IO_TIMEOUT_MS = 15_000;
+const OBSERVER_LIST_MAX_PAGES = 100;
+const OBSERVER_REPLAY_MAX_PAGES = 40;
+// The plugin targets Node 24; React Native's shared ambient declarations omit
+// these Node globals' static members in the combined project typecheck.
+const observerAbort = AbortSignal as typeof AbortSignal & {
+  any(signals: AbortSignal[]): AbortSignal;
+  timeout(ms: number): AbortSignal;
+};
 type AgentActivity = "active" | "inactive" | "missing" | "unknown";
 
 export class EventRuntime {
@@ -176,8 +186,13 @@ export class EventRuntime {
     void this.runner.prompts.restore(id => sessionFor(paseo, id), paseo.agents).catch(() => console.error("Unable to restore hook prompt observers"));
     this.settingsChanged();
   }
-  private async reminderSettings() {
-    try { return await this.settings(); } catch { return undefined; }
+  private observerSignal(signal = this.lifetime.signal) {
+    return signal === this.lifetime.signal ? signal : observerAbort.any([signal, this.lifetime.signal]);
+  }
+  private async reminderSettings(signal = this.lifetime.signal) {
+    try {
+      if (!signal.aborted) return await bounded(this.settings(), signal, OBSERVER_IO_TIMEOUT_MS);
+    } catch { /* An unavailable settings read is retryable. */ }
   }
   private retrySettings() {
     if (this.settingsRetry || this.lifetime.signal.aborted) return;
@@ -213,15 +228,40 @@ export class EventRuntime {
         this.observers.clear();
         return;
       }
+      const signal = this.observerSignal(observerAbort.timeout(OBSERVER_IO_TIMEOUT_MS));
+      const deadline = performance.now() + OBSERVER_IO_TIMEOUT_MS;
+      const cursors = new Set<string>();
       let cursor: string | undefined;
-      do {
-        const active = await this.api!.agents.list({ scope: "active", filter: { statuses: ["running", "idle"] }, page: { cursor, limit: 100 } });
-        for (const entry of active.entries) await this.enqueue(entry.agent.id, signal => this.watch(asHookAgent(entry.agent), signal));
-        const nextCursor = active.pageInfo.nextCursor ?? undefined;
-        if (!nextCursor || nextCursor === cursor) break;
+      for (let pages = 0; pages < OBSERVER_LIST_MAX_PAGES && !signal.aborted; pages++) {
+        const remaining = Math.ceil(deadline - performance.now());
+        if (remaining <= 0) throw new Error("Observer listing deadline");
+        const active = await bounded(this.api!.agents.list({
+          scope: "active", filter: { statuses: ["running", "idle"] }, page: { cursor, limit: 100 },
+          signal, timeout: remaining,
+        }), signal, remaining);
+        for (const { agent } of active.entries) {
+          if (signal.aborted || performance.now() >= deadline) break;
+          if (!agent.background && !agent.archivedAt && (agent.status === "running" || agent.status === "idle")) {
+            await bounded(this.enqueue(agent.id, laneSignal => {
+              if (!signal.aborted) return this.watch(asHookAgent(agent), laneSignal);
+              return Promise.resolve();
+            }), signal, Math.max(1, Math.ceil(deadline - performance.now())));
+          }
+        }
+        if (this.lifetime.signal.aborted) return;
+        if (signal.aborted || performance.now() >= deadline) throw new Error("Observer listing deadline");
+        const nextCursor = active.pageInfo.nextCursor;
+        if (!nextCursor) return;
+        if (cursors.has(nextCursor)) throw new Error("Observer listing cursor did not progress");
+        cursors.add(nextCursor);
         cursor = nextCursor;
-      } while (!this.lifetime.signal.aborted);
-    }).catch(() => { if (!this.lifetime.signal.aborted) console.error("Unable to refresh event observers"); });
+      }
+      if (!this.lifetime.signal.aborted) throw new Error("Observer listing page budget");
+    }).catch(() => {
+      if (this.lifetime.signal.aborted) return;
+      console.error("Unable to refresh event observers");
+      this.retrySettings();
+    });
   }
   private openPath(agentId: string) { return join(this.directory, "opens", hash(agentId) + ".json"); }
   private queueOpenState<T>(agentId: string, update: () => Promise<T>): Promise<T> {
@@ -594,6 +634,7 @@ export class EventRuntime {
     if (!initial.length) { if (existing) await this.forget(path); return; }
     if (!stillCurrent()) return;
     if (!existing) await writeAtomic(path, state);
+    let reportedBudgetRule: string | undefined;
     const arm = (after: number, sameSample?: number) => {
       if (!stillCurrent()) return;
       const timer = setTimeout(() => {
@@ -607,11 +648,16 @@ export class EventRuntime {
           const observed = await this.currentOpenGeneration(r.agent.id);
           if (observed === null) { arm(30000); return; }
           if (observed?.id !== currentOpenId) { await this.forget(path); return; }
-          const current = await this.reminderSettings();
+          const observerSignal = this.observerSignal(signal);
+          const current = await this.reminderSettings(observerSignal);
           if (!current) { if (!signal.aborted) arm(30000); return; }
           if (!current.enabled) { await this.forget(path); return; }
           let snapshot: PaseoAgent;
-          try { snapshot = await sessionFor(this.api!, r.agent.id).snapshot(); }
+          try {
+            if (observerSignal.aborted) return;
+            snapshot = await bounded(sessionFor(this.api!, r.agent.id).snapshot(), observerSignal, OBSERVER_IO_TIMEOUT_MS);
+            if (observerSignal.aborted) return;
+          }
           catch (error) {
             if (error instanceof Error && error.message === "会话不存在") {
               await this.forget(path);
@@ -631,8 +677,23 @@ export class EventRuntime {
             arm(Math.min(1000, Math.max(10, Math.min(...remaining)))); return;
           }
           const fields = { ...eventFields(agent), ...facts };
-          const due = () => eligible(current).find(rule => hookMatches(rule, r.event, agent.provider, agent.workspaceId, fields, current.actionLists));
-          const winner = due();
+          // A later threshold cannot match yet, irrespective of any regex
+          // predicate preceding the cheap time test inside its condition group.
+          const candidates = eligible(current).filter(rule => !rule.tests?.length ||
+            rule.tests.some(group => group.every(test => test.field !== "wait.minutes" || testPredicate(test, fields, r.event))));
+          const budget = new RegexWorkBudget();
+          let budgetRule: string | undefined;
+          // Slow reminders are independently eligible escalation entries.
+          // A budget-unknown rule must not prevent a different rule from proving
+          // its match without any more regex work.
+          const winnerIndex = candidates.findIndex(rule => {
+            const result = evaluateHookRule(rule, r.event, agent.provider, agent.workspaceId, fields, current.actionLists, budget);
+            if (result.budgetExhausted) budgetRule ??= rule.id;
+            return result.matches;
+          });
+          const winner = candidates[winnerIndex];
+          if (budgetRule && reportedBudgetRule !== budgetRule) console.warn(REGEX_BUDGET_REASON, { event: r.event });
+          reportedBudgetRule = budgetRule;
           if (winner) {
             // Stable per-request/turn AND per-rule identity permits escalation and survives reloads.
             const latest = await this.currentOpenGeneration(r.agent.id);
@@ -645,8 +706,16 @@ export class EventRuntime {
             await writeAtomic(path, state);
           }
           if (signal.aborted) return;
-          if (winner && due()) { arm(1, elapsed); return; }
+          // Recheck still-due siblings on a new, fully fenced sample; do not
+          // run a second regex selection merely to decide whether to arm it.
+          if (winner && winnerIndex + 1 < candidates.length) { arm(1, elapsed); return; }
           const next = Math.min(...thresholds(current).filter(ms => ms > elapsed));
+          if (budgetRule) {
+            // If no sibling remains due, retain the unconfirmed reminder with
+            // backoff instead of retrying the same expensive condition at 1ms.
+            arm(Number.isFinite(next) ? Math.max(1000, state.start + next - Date.now()) : 30000);
+            return;
+          }
           if (Number.isFinite(next)) arm(state.start + next - Date.now());
           else await this.forget(path);
         }, isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
@@ -655,10 +724,12 @@ export class EventRuntime {
     };
     arm(state.start + Math.min(...initial) - Date.now());
   }
-  private dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, facts: Facts, signal?: AbortSignal, ruleId?: string, initialRequestVersion?: string) {
-    if (signal?.aborted) return Promise.resolve();
+  private dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, facts: Facts, parentSignal?: AbortSignal, ruleId?: string, initialRequestVersion?: string, compactReservation?: () => void) {
+    if (parentSignal?.aborted || this.lifetime.signal.aborted) return Promise.resolve();
     let noteOrdinal = 0;
-    return this.runner.dispatch(event, agent, identity, facts, async (action, delivery, config, signal, beforePermission, startSubmissionTimer) => {
+    return this.runner.dispatch(event, agent, identity, facts, async (action, delivery, config, laneSignal, beforePermission, startSubmissionTimer) => {
+      const signal = this.observerSignal(parentSignal ? observerAbort.any([parentSignal, laneSignal]) : laneSignal);
+      if (signal.aborted) return { state: "skipped", reason: "已停止尚未提交的自动动作" };
       const sdk = this.api!.agents.ref(agent.id);
       if (isSessionUpdate(action)) return performSessionUpdate(action, {
         session: sessionFor(this.api!, agent.id), delivery, config, signal, event, agentId: agent.id,
@@ -723,15 +794,17 @@ export class EventRuntime {
       }
       if (isCompactAction(action) && event === "contextHigh") {
         const session = sessionFor(this.api!, agent.id);
-        const winner = config.hookRules.find(r => hookMatches(r, event, agent.provider, agent.workspaceId, { ...eventFields(agent), ...facts }, config.actionLists));
+        const winner = selectHookRule(config.hookRules, event, agent.provider, agent.workspaceId, { ...eventFields(agent), ...facts }, config.actionLists);
         await this.controller.compact(session, delivery, signal, async () => {
-          const now = await session.snapshot();
+          const now = await bounded(session.snapshot(), this.observerSignal(signal), OBSERVER_IO_TIMEOUT_MS);
           const used = now.lastUsage?.contextWindowUsedTokens, max = now.lastUsage?.contextWindowMaxTokens;
           if (used === undefined || !max || now.workspaceId !== agent.workspaceId) return false;
           const next = await this.settings();
-          const current = next.hookRules.find(r => hookMatches(r, event, now.provider, now.workspaceId, { ...eventFields(now), "context.percent": 100 * used / max }, next.actionLists));
-          return !!winner && !!current && next.enabled && ruleVersion(winner, config.actionLists) === ruleVersion(current, next.actionLists);
-        }, startSubmissionTimer);
+          const current = selectHookRule(next.hookRules, event, now.provider, now.workspaceId,
+            { ...eventFields(now), "context.percent": 100 * used / max }, next.actionLists);
+          return winner.status === "matched" && current.status === "matched" && next.enabled &&
+            ruleVersion(winner.rule, config.actionLists) === ruleVersion(current.rule, next.actionLists);
+        }, startSubmissionTimer, compactReservation);
         return "上下文已压缩";
       }
       throw new Error("此事件不支持该动作");
@@ -818,7 +891,10 @@ export class EventRuntime {
     }
     const event = status.phase;
     await this.runner.runForAgent(session.id, async signal => {
-      const snapshot = await session.snapshot();
+      const observerSignal = this.observerSignal(signal);
+      if (observerSignal.aborted) return;
+      const snapshot = await bounded(session.snapshot(), observerSignal, OBSERVER_IO_TIMEOUT_MS);
+      if (observerSignal.aborted) return;
       await this.dispatch(event, asHookAgent(snapshot), status.incidentId, {
         "incident.id": status.incidentId, "rule.id": status.rule?.id, "recovery.reason": status.reason }, signal);
     });
@@ -866,7 +942,9 @@ export class EventRuntime {
   }
   private async subscribe(agent: PluginHookAgent, signal: AbortSignal) {
     if (this.observers.has(agent.id) || agent.background || this.lifetime.signal.aborted) return;
-    const config = await this.settings();
+    const subscriptionSignal = this.observerSignal(signal);
+    if (subscriptionSignal.aborted) return;
+    const config = await bounded(this.settings(), subscriptionSignal, OBSERVER_IO_TIMEOUT_MS);
     if (!config.enabled || !config.hookRules.some(r => r.enabled && isObserverEvent(r.event) && ruleInScope(r, agent.provider, agent.workspaceId))) return;
     if (signal.aborted || this.observers.has(agent.id) || this.lifetime.signal.aborted) return;
     const sdk = this.api!.agents.ref(agent.id);
@@ -879,7 +957,7 @@ export class EventRuntime {
     let crossing = await readState<{ agentId?: string; rule: string; id: string }>(crossingPath);
     if (signal.aborted || this.observers.has(agent.id) || this.lifetime.signal.aborted) return;
     const item = async (tool: Entry["item"], turn: string | undefined, signal: AbortSignal) => {
-      if (!active || !turn || tool.type !== "tool_call" || tool.status === "running") return;
+      if (!active || signal.aborted || !turn || tool.type !== "tool_call" || tool.status === "running") return;
       const key = JSON.stringify([turn, tool.callId]);
       if (seen.has(key)) return;
       seen.add(key);
@@ -888,63 +966,126 @@ export class EventRuntime {
       const failures = (counts.get(counter) ?? 0) + 1; counts.set(counter, failures);
       await this.dispatch("toolFailed", agent, key, { "turn.id": turn, "tool.name": tool.name, "tool.failures": failures, ...failedToolDetails(tool) }, signal);
     };
+    const pending = new AbortController();
+    const observerSignal = (signal: AbortSignal) => observerAbort.any([this.observerSignal(signal), pending.signal]);
+    let clearCapacityWait: (() => void) | undefined;
+    const waitForCapacity = () => {
+      if (clearCapacityWait || !active || pending.signal.aborted) return;
+      // Register logical work without keeping the serial event lane occupied.
+      // This also lets the normal agent cancel operation cancel an idle waiter.
+      void this.runner.runForAgent(agent.id, async workSignal => {
+        const signal = observerSignal(workSignal);
+        if (signal.aborted) return;
+        const released = await new Promise<boolean>(resolve => {
+          const finish = (retry: boolean) => {
+            clearCapacityWait = undefined;
+            unsubscribe();
+            signal.removeEventListener("abort", canceled);
+            resolve(retry);
+          };
+          const canceled = () => finish(false);
+          const unsubscribe = this.controller.onCompactCapacityReleased(() => finish(true));
+          clearCapacityWait = canceled;
+          signal.addEventListener("abort", canceled, { once: true });
+        });
+        if (!released || signal.aborted || !active) return;
+        await this.enqueue(agent.id, async laneSignal => {
+          const retrySignal = observerAbort.any([signal, laneSignal]);
+          if (!active || retrySignal.aborted) return;
+          const snapshot = await bounded(session.snapshot(), retrySignal, OBSERVER_IO_TIMEOUT_MS);
+          if (active && !retrySignal.aborted) await sample(snapshot, retrySignal);
+        });
+      }).catch(() => {
+        if (active && !pending.signal.aborted) console.error("Unable to retry threshold compact", { agentId: agent.id });
+      });
+    };
+    let reportedContextBudgetRule: string | undefined;
     const sample = async (snapshot: PaseoAgent, signal: AbortSignal) => {
-      if (!active) return;
+      if (!active || signal.aborted || snapshot.id !== agent.id || snapshot.background || snapshot.archivedAt || snapshot.status === "closed") return;
       const used = snapshot.lastUsage?.contextWindowUsedTokens, max = snapshot.lastUsage?.contextWindowMaxTokens;
       if (used === undefined || !max || max <= 0) return;
       const facts = { ...eventFields(snapshot), "context.percent": 100 * used / max };
-      const config = await this.settings();
-      const rule = config.enabled && config.hookRules.find(r => hookMatches(r, "contextHigh", snapshot.provider, snapshot.workspaceId, facts, config.actionLists));
+      const config = await bounded(this.settings(), signal, OBSERVER_IO_TIMEOUT_MS);
+      if (!active || signal.aborted) return;
+      const selection = config.enabled ? selectHookRule(config.hookRules, "contextHigh", snapshot.provider, snapshot.workspaceId, facts, config.actionLists) : undefined;
+      if (selection?.status === "budget-exhausted") {
+        if (reportedContextBudgetRule !== selection.ruleId) console.warn(REGEX_BUDGET_REASON, { event: "contextHigh" });
+        reportedContextBudgetRule = selection.ruleId;
+        return;
+      }
+      reportedContextBudgetRule = undefined;
+      const rule = selection?.status === "matched" ? selection.rule : undefined;
       if (!rule) {
+        clearCapacityWait?.();
         if (crossing) { await rm(crossingPath, { force: true }); crossing = undefined; }
         return;
       }
       if (crossing?.rule === rule.id) return;
+      let reservation: (() => void) | undefined;
       if (isCompactAction(hookActions(rule, config.actionLists)[0])) {
         try { assertIdle(snapshot); } catch { return; }
         if (this.controller.busy(agent.id) || await this.controller.store.workflowBlock(agent.id, "compact")) return;
+        if (!active || signal.aborted) return;
+        reservation = this.controller.reserveThresholdCompact(config.maxConcurrentCompactions);
+        if (!reservation) { waitForCapacity(); return; }
       }
-      const next = { agentId: agent.id, rule: rule.id, id: randomUUID() };
-      await writeAtomic(crossingPath, next);
-      crossing = next;
-      await this.dispatch("contextHigh", asHookAgent(snapshot), next.id, facts, signal);
+      clearCapacityWait?.();
+      try {
+        if (!active || signal.aborted) return;
+        const next = { agentId: agent.id, rule: rule.id, id: randomUUID() };
+        await writeAtomic(crossingPath, next);
+        crossing = next;
+        await this.dispatch("contextHigh", asHookAgent(snapshot), next.id, facts, signal, undefined, undefined, reservation);
+      } finally { reservation?.(); }
     };
     const onUpdate = sdk.subscribe(update => {
       if (active && update.kind === "upsert") {
         agent = asHookAgent(update.agent);
-        void this.enqueue(agent.id, signal => sample(update.agent, signal));
+        void this.enqueue(agent.id, signal => sample(update.agent, observerSignal(signal)));
       }
     });
     const onTimeline: Parameters<typeof session.observe>[0] = event => {
       if (!active) return;
-      void this.enqueue(agent.id, async signal => {
-        if (!active) return;
+      void this.enqueue(agent.id, async laneSignal => {
+        const signal = observerSignal(laneSignal);
+        if (!active || signal.aborted) return;
         const e = event.event;
         if (e.type === "timeline" && "seq" in event && typeof event.seq === "number") {
           if (cursor && cursor.epoch === event.epoch && cursor.seq >= event.seq) return;
-          await item(e.item, e.turnId, signal); if (event.epoch) cursor = { epoch: event.epoch, seq: event.seq };
+          await item(e.item, e.turnId, signal);
+          if (active && !signal.aborted && event.epoch) cursor = { epoch: event.epoch, seq: event.seq };
         } else if (e.type === "subscription_restored" && cursor) {
-          let page = await session.after(cursor.epoch, cursor.seq);
-          while (isCompletePage(page, { allowNewer: true }) && page.epoch === cursor.epoch) {
-            for (const entry of page.entries) await item(entry.item, entry.turnId ?? undefined, signal);
-            if (!page.hasNewer && !page.endCursor) return;
-            if (!page.endCursor || page.endCursor.seq <= cursor.seq) break;
-            cursor = page.endCursor;
+          const deadline = performance.now() + OBSERVER_IO_TIMEOUT_MS;
+          const replaySignal = observerAbort.any([signal, observerAbort.timeout(OBSERVER_IO_TIMEOUT_MS)]);
+          for (let pages = 0; pages < OBSERVER_REPLAY_MAX_PAGES && active && !signal.aborted; pages++) {
+            const remaining = Math.ceil(deadline - performance.now());
+            if (remaining <= 0) return;
+            const from: { epoch: string; seq: number } = cursor;
+            const page = await bounded(session.after(from.epoch, from.seq), replaySignal, remaining).catch(() => undefined);
+            if (!page || !active || replaySignal.aborted || performance.now() >= deadline) return;
+            const end = page.endCursor;
+            if (!isCompletePage(page, { allowNewer: true }) || page.epoch !== from.epoch ||
+                (end && (end.epoch !== from.epoch || end.seq <= from.seq)) || (page.hasNewer && !end)) {
+              counts.clear(); seen.clear(); cursor = undefined;
+              return;
+            }
+            for (const entry of page.entries) {
+              if (!active || replaySignal.aborted || performance.now() >= deadline) return;
+              await item(entry.item, entry.turnId ?? undefined, replaySignal);
+            }
+            if (end) cursor = end;
             if (!page.hasNewer) return;
-            page = await session.after(cursor.epoch, cursor.seq);
           }
-          counts.clear(); seen.clear(); cursor = undefined;
         } else if (e.type === "replacement") { counts.clear(); seen.clear(); cursor = undefined; }
         else if (e.type === "turn_started") { counts.clear(); seen.clear(); }
       });
     };
     let timeline: ReturnType<typeof session.observe>;
     try { timeline = session.observe(onTimeline); }
-    catch (error) { active = false; onUpdate(); throw error; }
+    catch (error) { active = false; pending.abort(); onUpdate(); throw error; }
 
     // Registration is serialized, but waiting for the host must never occupy
     // the turn lane. A late ready/rejection belongs only to this subscription.
-    const pending = new AbortController();
     let ready = false;
     const observer: Observer = {
       close: () => {
@@ -956,7 +1097,12 @@ export class EventRuntime {
         try { timeline.close(); } catch { console.error("Unable to unsubscribe from timeline", { agentId: agent.id }); }
       },
       refresh: () => {
-        if (active && ready) void this.enqueue(agent.id, async signal => { if (active) await sample(await session.snapshot(), signal); });
+        if (active && ready) void this.enqueue(agent.id, async laneSignal => {
+          const signal = observerSignal(laneSignal);
+          if (!active || signal.aborted) return;
+          const snapshot = await bounded(session.snapshot(), signal, OBSERVER_IO_TIMEOUT_MS);
+          if (active && !signal.aborted) await sample(snapshot, signal);
+        });
       },
     };
     this.observers.set(agent.id, observer);

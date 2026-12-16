@@ -2,15 +2,14 @@ import { randomUUID } from "node:crypto";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { builtinTools, isValidCustomToolMetadataKey, type BuiltinToolName } from "../shared/builtin-tools";
-import type { RecoverySettings } from "../shared/contracts";
+import type { HistoryPage, RecoverySettings } from "../shared/contracts";
 import type { Execution } from "../shared/hook-actions";
 import { metadataJsonValue } from "../shared/metadata";
 import { CUSTOM_METADATA_PREFIX } from "../shared/plugin-id";
 import { configId } from "../shared/rules";
-import { deliverFeedback } from "./feedback";
+import { deliverFeedback, NotificationNotSent, prepareNotification, refundNotificationQuota, type NotificationQuota } from "./feedback";
 import type { JsonValue } from "./sdk-types";
 import type { Store } from "./store";
-import { webhookRequest } from "./targets";
 
 const TOOL_NOTIFY_MAX_PER_HOUR = 20;
 const MAX_STATUS_REASON_LENGTH = 240;
@@ -30,7 +29,9 @@ export type BuiltinToolDeps = {
   store: Store;
   settings: () => Promise<RecoverySettings>;
   history: (agentId: string) => Promise<Execution[]>;
+  historyPage?: (agentId: string) => Promise<HistoryPage>;
   reserveNotification: (agentId: string, ruleId: string, limit: number) => Promise<boolean>;
+  reserveNotificationAttempt?: (agentId: string, ruleId: string, limit: number) => Promise<NotificationQuota | undefined>;
 };
 
 const customKeySchema = z.string().refine(
@@ -129,28 +130,37 @@ export function createBuiltinTools(deps: BuiltinToolDeps) {
         return { isError: true, text: `未找到已登记的 Webhook 目标：${target}` };
       }
       const deliveryId = "tool-notify-" + randomUUID();
+      const action = { type: "notify" as const, target, text };
       try {
-        webhookRequest(destination, { text, event: "tool.hook_notify", agentId: agent.id, deliveryId });
+        prepareNotification(action, deliveryId, config, "tool.hook_notify", agent.id);
       } catch (error) {
         return {
           isError: true,
           text: error instanceof Error ? error.message : "请求配置解析失败",
         };
       }
-      const allowed = await deps.reserveNotification(agent.id, "tool:hook_notify", TOOL_NOTIFY_MAX_PER_HOUR);
+      let quota = await deps.reserveNotificationAttempt?.(agent.id, "tool:hook_notify", TOOL_NOTIFY_MAX_PER_HOUR);
+      const allowed = deps.reserveNotificationAttempt ? !!quota
+        : await deps.reserveNotification(agent.id, "tool:hook_notify", TOOL_NOTIFY_MAX_PER_HOUR);
       if (!allowed) {
         return { isError: true, text: `当前会话的 hook_notify 通知已达到每小时上限（${TOOL_NOTIFY_MAX_PER_HOUR} 次）。` };
       }
+      let invoked = false;
       try {
+        const latest = await deps.settings();
+        if (!latest.enabled || signal.aborted) throw new NotificationNotSent("已停止通知投递");
+        prepareNotification(action, deliveryId, latest, "tool.hook_notify", agent.id);
+        invoked = true;
         const message = await deliverFeedback(
-          { type: "notify", target, text },
+          action,
           deliveryId,
-          config,
+          latest,
           signal,
           "tool.hook_notify",
           agent.id,
           async () => {},
         );
+        quota = undefined;
         return {
           structuredContent: {
             target,
@@ -160,11 +170,12 @@ export function createBuiltinTools(deps: BuiltinToolDeps) {
           },
         };
       } catch (error) {
+        if (invoked && !(error instanceof NotificationNotSent)) quota = undefined;
         return {
           isError: true,
           text: error instanceof Error ? error.message : "通知发送失败",
         };
-      }
+      } finally { await refundNotificationQuota(quota); }
     },
   });
 
@@ -174,15 +185,21 @@ export function createBuiltinTools(deps: BuiltinToolDeps) {
     description: builtinTools.hook_status.description,
     input: z.object({}),
     execute: async (_input, { agent }) => {
-      const [journal, executions] = await Promise.all([
-        deps.store.read(agent.id).catch(() => null),
-        deps.history(agent.id).catch(() => []),
+      const [readJournal, readHistory] = await Promise.allSettled([
+        deps.store.read(agent.id),
+        deps.historyPage
+          ? deps.historyPage(agent.id)
+          : deps.history(agent.id).then(records => ({ records, nextCursor: null, partial: false })),
       ]);
+      const journal = readJournal.status === "fulfilled" ? readJournal.value : null;
+      const executions = readHistory.status === "fulfilled" ? readHistory.value.records : [];
       const now = Date.now();
       const recentAttempts = journal ? journal.attempts.filter(at => now - at < 3600000).length : 0;
       return {
         structuredContent: {
           agentId: agent.id,
+          recoveryReadStatus: readJournal.status === "rejected" ? "unavailable" : journal ? "ok" : "missing",
+          historyReadStatus: readHistory.status === "rejected" ? "unavailable" : readHistory.value.partial ? "partial" : "ok",
           recovery: journal
             ? {
                 incidentId: journal.incidentId,

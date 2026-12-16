@@ -1046,7 +1046,7 @@ test("uncertain note appends are not retried and leave later notes and recovery 
   session.add({ type: "user_message", clientMessageId: await runner.userInput(session.id), text: "b" }, "second");
   await runner.turn(session.event("second", { kind: "completed" }), session, async () => { writes++; });
   assert.equal(writes, 2);
-  assert.deepEqual((await runner.history(session.id)).map(r => r.state), ["confirmed", "pending"]);
+  assert.deepEqual((await runner.history(session.id)).map(r => r.state), ["confirmed", "uncertain"]);
   assert.equal(await store.read(session.id), null);
 });
 

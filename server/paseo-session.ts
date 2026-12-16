@@ -1,6 +1,7 @@
 import type { PaseoApi } from "./sdk-types";
 import { phaseLabels, STATUS_KEY, type HookExecutionStatus, type Phase, type RecoveryStatus } from "../shared/contracts";
 import type { Execution } from "../shared/hook-actions";
+import { isSdkAcceptedOnlyStep, isUnknownSubmission } from "../shared/execution-classification";
 import type { Journal } from "./store";
 import type { Session } from "./types";
 
@@ -45,15 +46,15 @@ export function hookExecutionStatusForRecord(
   record: Pick<Execution, "id" | "state" | "updatedAt" | "steps">,
   stateOverride?: HookExecutionStatus["state"],
 ): HookExecutionStatus {
-  const unknown = record.steps.some(step => step.submission === "unknown");
+  const unknown = record.steps.some(isUnknownSubmission);
   const waiting = record.state === "pending" && record.steps.some(step => step.submission === "accepted");
-  const acceptedOnly = record.state === "confirmed" && record.steps.some(step => step.completion === "accepted" && step.submission === "accepted");
+  const acceptedOnly = record.state === "confirmed" && record.steps.some(isSdkAcceptedOnlyStep);
   const state: HookExecutionStatus["state"] = stateOverride ?? (record.state === "uncertain" || unknown ? "uncertain"
     : waiting ? "waiting"
     : acceptedOnly ? "settled"
     : record.state === "pending" ? "running"
     : record.state);
-  const current = record.steps.find(step => step.submission === "unknown" || step.state === "提交结果待确认" ||
+  const current = record.steps.find(step => isUnknownSubmission(step) || step.state === "提交结果待确认" ||
     step.state === "已提交，等待轮次结果" || step.state === "等待下一步" || step.state === "未提交");
   const step = current ? stepLabel(current.type) : undefined;
   const summary = state === "running" ? "自动规则正在执行" + (step ? "：" + step + "。" : "。")

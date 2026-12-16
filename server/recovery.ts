@@ -1,8 +1,8 @@
 import { chainIssue } from "../shared/action-bindings";
 import type { Facts } from "../shared/event-catalog";
 import { boundList, failureFields, type ActionList } from "../shared/hook-actions";
-import { evaluateRecoveryRule, isCompactAction, isSessionUpdate, stepIdentity, type RecoveryRule, type RuleError } from "../shared/rules";
-import { NOTIFY_QUOTA_EXCEEDED, performSessionUpdate } from "./feedback";
+import { evaluateRecoveryRule, selectRecoveryRule, isCompactAction, isSessionUpdate, stepIdentity, type RecoveryRule, type RuleError } from "../shared/rules";
+import { NOTIFY_QUOTA_EXCEEDED, NotificationNotSent, performSessionUpdate, prepareNotification, refundNotificationQuota, type NotificationQuota } from "./feedback";
 import { isCompletePage, messageIds, rememberAutomaticTurn } from "./prompt-tracker";
 import { DeliveryUncertain } from "./types";
 import type { PaseoAgent } from "./sdk-types";
@@ -10,6 +10,7 @@ import { COMPACT_ABSOLUTE_CAP_MS, type Phase, type RecoverySettings } from "../s
 import { hash, type Journal, type Store } from "./store";
 import { ActionFailed, type Entry, type Live, type Session, type TurnEvent } from "./types";
 import { correlatedFailure } from "../shared/error";
+import { REGEX_BUDGET_REASON } from "../shared/safe-regex";
 import { startStepTimer } from "./step-duration";
 
 export { DEFAULT_CONTINUATION_PROMPT as RESUME_PROMPT } from "../shared/rules";
@@ -37,7 +38,8 @@ export function matchRecoveryRule(
   rules: RecoveryRule[], provider: string, error: RuleError | readonly RuleError[], workspaceId?: string | null, facts?: Facts,
 ): RecoveryRule | undefined {
   const errors = "message" in error ? [error] : error;
-  return rules.find(rule => evaluateRecoveryRule(rule, provider, errors, workspaceId, facts ?? { "workspace.id": workspaceId, "outcome.kind": "failed", "outcome.error.code": errors[0]?.code }).matches);
+  const selection = selectRecoveryRule(rules, provider, errors, workspaceId, facts ?? { "workspace.id": workspaceId, "outcome.kind": "failed", "outcome.error.code": errors[0]?.code });
+  return selection.status === "matched" ? selection.rule : undefined;
 }
 export function hasUnconfirmedSubmission(record: Pick<Journal, "phase" | "compactSentAt" | "resumeSentAt" | "steps">): boolean {
   if (record.steps?.length) return record.steps.some(step => step.submission !== undefined && step.state !== "已完成");
@@ -269,35 +271,57 @@ export async function executeCompact(session: Session, messageId: string, settin
   if (signal.aborted) throw new Stop("paused", "自动压缩已取消");
   inbox.beginCompact();
   const finish = steps.submitting?.();
+  const startedAt = Date.now();
+  const baseDeadline = startedAt + settings.compactTimeoutMs;
+  const absoluteDeadline = startedAt + Math.max(settings.compactTimeoutMs, steps.absoluteCapMs ?? COMPACT_ABSOLUTE_CAP_MS);
+  const timeout = () => new Stop(
+    "uncertain",
+    inbox.compactStartedAt !== null && (inbox.compactEndedAt === null || inbox.compactEndedAt >= absoluteDeadline)
+      ? "压缩已开始但超过最长等待上限仍未完成，已暂停自动续执行"
+      : "未在限定时间内确认压缩结束，已暂停自动续执行",
+  );
+  const assertTime = () => {
+    if (Date.now() >= absoluteDeadline) throw timeout();
+  };
+  const compactRead = async <T>(read: () => Promise<T>): Promise<T> => {
+    const remaining = absoluteDeadline - Date.now();
+    if (remaining <= 0) throw timeout();
+    if (signal.aborted) throw new Stop("paused", "自动续执行已取消；已提交的操作可能继续运行");
+    try {
+      const result = await bounded(read(), signal, Math.min(15000, remaining));
+      assertTime();
+      return result;
+    } catch (error) {
+      if (!signal.aborted && Date.now() >= absoluteDeadline) throw timeout();
+      throw error;
+    }
+  };
   try {
-    await bounded(session.send("/compact", messageId), signal);
+    await compactRead(() => session.send("/compact", messageId));
+    // Do not race journal writes against the deadline: their result must not
+    // arrive later and overwrite the timeout. Recheck before continuing.
     await steps.accepted?.();
-    const startedAt = Date.now();
-    const baseDeadline = startedAt + settings.compactTimeoutMs;
-    const absoluteDeadline = startedAt + Math.max(settings.compactTimeoutMs, steps.absoluteCapMs ?? COMPACT_ABSOLUTE_CAP_MS);
+    assertTime();
     let settling = false;
     while (true) {
-      await fence();
+      await compactRead(fence);
       const ended = inbox.compactEndedAt;
-      if (ended !== null) {
-        if (!settling) { settling = true; await steps.settling?.(); }
+      const beganInTime = inbox.compactStartedAt !== null && inbox.compactStartedAt <= baseDeadline;
+      const endedInTime = ended !== null && ended <= baseDeadline;
+      const activeDeadline = beganInTime || endedInTime ? absoluteDeadline : baseDeadline;
+      if (Date.now() >= activeDeadline) throw timeout();
+      if (ended !== null && ended < absoluteDeadline) {
+        if (!settling) { settling = true; await steps.settling?.(); assertTime(); }
         if (Date.now() - ended >= settings.settleWindowMs) {
-          assertIdle(await fence());
+          assertIdle(await compactRead(fence));
           inbox.guard();
+          assertTime();
           return;
         }
       }
       const now = Date.now();
-      const activeDeadline = inbox.compactStartedAt !== null || ended !== null ? absoluteDeadline : baseDeadline;
       const remaining = activeDeadline - now;
-      if (remaining <= 0) {
-        throw new Stop(
-          "uncertain",
-          inbox.compactStartedAt !== null && ended === null
-            ? "压缩已开始但超过最长等待上限仍未完成，已暂停自动续执行"
-            : "未在限定时间内确认压缩结束，已暂停自动续执行",
-        );
-      }
+      if (remaining <= 0) throw timeout();
       const untilSettled = ended === null ? remaining : Math.max(1, ended + settings.settleWindowMs - now);
       await inbox.waitForChange(Math.min(pollMs, remaining, untilSettled), signal);
     }
@@ -307,7 +331,7 @@ export async function executeCompact(session: Session, messageId: string, settin
 export async function runRecovery(
   session: Session, store: Store, record: Journal, inbox: Inbox,
   rule: RecoveryRule, readSettings: () => Promise<RecoverySettings>, signal: AbortSignal,
-  options: { pollMs?: number; compactAbsoluteCapMs?: number; tryAcquireCompact?: (limit: number) => (() => void) | undefined; reserveNotification?: (limit: number) => Promise<boolean> } = {},
+  options: { selectRule: (settings: RecoverySettings) => RecoveryRule | undefined; pollMs?: number; compactAbsoluteCapMs?: number; tryAcquireCompact?: (limit: number) => (() => void) | undefined; reserveNotification?: (limit: number) => Promise<NotificationQuota | undefined> },
 ) {
   const pollMs = options.pollMs ?? 500;
   const scan = timelineScanner(session, inbox, signal);
@@ -324,8 +348,8 @@ export async function runRecovery(
     if (signal.aborted) throw new Stop("paused", "自动恢复已取消");
     const settings = await readSettings();
     if (!settings.enabled) throw new Stop("paused", "自动恢复已关闭");
-    const currentRule = settings.rules.find(value => value.id === rule.id);
-    if (!currentRule?.enabled || (record.ruleConfigHash
+    const currentRule = options.selectRule(settings);
+    if (!currentRule?.enabled || currentRule.id !== rule.id || (record.ruleConfigHash
       ? ruleVersion(currentRule, settings.actionLists) !== record.ruleConfigHash
       : stable(ruleBehavior(currentRule)) !== stable(ruleBehavior(rule)))) {
       throw new Stop("paused", "恢复规则发生变化，已停止后续自动动作");
@@ -372,31 +396,44 @@ export async function runRecovery(
     for (const [actionIndex, action] of rule.actions.entries()) {
       finishStep = undefined;
       if (isSessionUpdate(action)) {
-        const agent = await fence();
-        const current = await checkSettings();
-        if (action.type === "notify" && action.maxPerHour !== undefined &&
-            (!options.reserveNotification || !await options.reserveNotification(action.maxPerHour))) throw new Stop("paused", NOTIFY_QUOTA_EXCEEDED);
         const status = record.steps?.[actionIndex];
         const delivery = "tlr-feedback-" + record.incidentId + "-" + stepIdentity(action, actionIndex);
-        if (status) { status.deliveryId = delivery; status.submission = "unknown"; status.state = "反馈提交结果待确认"; }
-        await step("checking", "执行恢复链反馈");
+        let quota: NotificationQuota | undefined;
+        let invoked = false;
         try {
           await fence();
+          if (action.type === "notify") {
+            prepareNotification(action, delivery, await checkSettings(), "failed", session.id);
+            if (action.maxPerHour !== undefined) {
+              quota = await options.reserveNotification?.(action.maxPerHour);
+              if (!quota) throw new Stop("paused", NOTIFY_QUOTA_EXCEEDED);
+            }
+          }
+          if (status) { status.deliveryId = delivery; status.submission = "unknown"; status.state = "反馈提交结果待确认"; }
+          await step("checking", "执行恢复链反馈");
+          const agent = await fence();
+          const current = await checkSettings();
+          inbox.guard();
           if (signal.aborted) throw new Stop("paused", "自动恢复已取消");
           finishStep = startStepTimer(status);
+          invoked = true;
           await performSessionUpdate(action, {
             session, delivery, config: current, signal, event: "failed", agentId: session.id,
             workspaceId: agent.workspaceId ?? null, append: (id, text) => session.appendNote(id, text),
           });
           finishStep();
         } catch (error) {
+          if (error instanceof NotificationNotSent) invoked = false;
           if (status) {
             status.state = error instanceof Error ? error.message : "反馈失败";
             if (!(error instanceof DeliveryUncertain)) delete status.submission;
             if (error instanceof ActionFailed) status.failed = true;
           }
           if (error instanceof DeliveryUncertain) throw new Stop("uncertain", error.message);
+          if (error instanceof NotificationNotSent) throw new Stop("paused", error.message);
           throw error;
+        } finally {
+          if (!invoked) await refundNotificationQuota(quota);
         }
         if (status) { status.submission = "accepted"; status.state = "已完成"; }
         await step("checking", "反馈已确认");
@@ -517,7 +554,9 @@ export async function runRecovery(
             const errorCandidates = evidence.candidates;
             const facts = failureFields({ ...agent, turnId,
               error: evidence.error });
-            if (evaluateRecoveryRule(rule, record.provider, errorCandidates, agent.workspaceId, facts).matches) {
+            const evaluation = evaluateRecoveryRule(rule, record.provider, errorCandidates, agent.workspaceId, facts);
+            if (evaluation.budgetExhausted) throw new Stop("paused", REGEX_BUDGET_REASON);
+            if (evaluation.matches) {
               throw new Stop("tripped", "续执行仍命中此恢复规则，已停止自动循环");
             }
           }

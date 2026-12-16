@@ -1,8 +1,9 @@
+import type { Facts } from "./event-catalog";
+
 // Permission projections distinguish missing data from unverifiable data. An invalid
 // higher-priority source must never be replaced by a different candidate.
 const INVALID = { invalid: true } as const;
 type Invalid = typeof INVALID;
-type Scalars = Record<string, string | number | boolean>;
 type PermissionFacts = Record<string, string | number | boolean | Invalid>;
 export const PERMISSION_FIELDS_VERSION = 3;
 const MAX_TEXT = 65536;
@@ -80,14 +81,31 @@ export function permissionDetails(request: unknown): PermissionFacts {
   return result;
 }
 
+const cappedToolMessageFields = ["tool.callId", "tool.error.message", "tool.error.code", "tool.command", "tool.cwd", "tool.url", "tool.path"];
+
+/** Matching uses full facts; action interpolation retains the old 4,000-character display budget. */
+export function toolFailureActionFacts(facts: Facts): Facts {
+  let messageFacts = facts;
+  for (const key of cappedToolMessageFields) {
+    const value = facts[key];
+    if (typeof value !== "string" || value.length <= 4000) continue;
+    if (messageFacts === facts) messageFacts = { ...facts };
+    const last = value.charCodeAt(3999);
+    messageFacts[key] = value.slice(0, last >= 0xd800 && last <= 0xdbff ? 3999 : 4000);
+  }
+  return messageFacts;
+}
+
 // Diagnostic text is display-only and never used as a permission fallback.
 const get = (value: unknown, key: string): unknown => value && typeof value === "object"
   ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
 const diagnosticText = (value: unknown) => typeof value === "string" && value.length <= MAX_TEXT ? value : undefined;
-export function failedToolDetails(tool: unknown): Scalars {
-  const result: Scalars = {};
+export function failedToolDetails(tool: unknown): Record<string, string | number | Invalid> {
+  const result: Record<string, string | number | Invalid> = {};
   const detail = get(tool, "detail"), error = get(tool, "error");
-  const put = (key: string, value: unknown) => { if (typeof value === "string") result["tool." + key] = value.slice(0, 4000); };
+  const put = (key: string, value: unknown) => {
+    if (typeof value === "string") result["tool." + key] = value.length <= MAX_TEXT ? value : INVALID;
+  };
   put("callId", get(tool, "callId"));
   put("error.message", typeof error === "string" ? error : get(error, "message"));
   const code = get(error, "code");
@@ -96,9 +114,17 @@ export function failedToolDetails(tool: unknown): Scalars {
   put("path", get(detail, "filePath"));
   const exit = get(detail, "exitCode");
   if (typeof exit === "number" && Number.isFinite(exit)) result["tool.exitCode"] = exit;
-  const summary = Object.fromEntries(["type", "command", "cwd", "filePath", "url", "query"].flatMap(key => {
-    const value = diagnosticText(get(detail, key)); return value === undefined ? [] : [[key, value.slice(0, 1000)]];
-  }));
-  result["tool.inputSummary"] = JSON.stringify(summary).slice(0, 4000);
+  const summary: string[] = [];
+  let length = 2; // braces
+  for (const key of ["type", "command", "cwd", "filePath", "url", "query"]) {
+    const value = diagnosticText(get(detail, key));
+    if (value === undefined) continue;
+    const entry = JSON.stringify(key) + ":" + JSON.stringify(value.slice(0, 1000));
+    const size = entry.length + (summary.length ? 1 : 0);
+    if (length + size > 4000) continue;
+    summary.push(entry);
+    length += size;
+  }
+  result["tool.inputSummary"] = "{" + summary.join(",") + "}";
   return result;
 }

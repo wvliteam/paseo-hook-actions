@@ -7,7 +7,7 @@ import { parseCompactTimeoutSeconds, parseIntegerRange, settingsSchema } from ".
 import { ActionButton } from "./hook-settings";
 import { RuleInput } from "./rule-form";
 import { AlertBanner, isHovered, primaryButtonFill, StatusPill } from "./ui-primitives";
-import { adoptAdvancedConflicts, advancedDraftEqual, advancedDraftFromSettings, advancedDraftStateEqual, createAdvancedGuardDraftState, editAdvancedDraftField, isAdvancedDraftDirty, reconcileStandaloneDraft, syncAdvancedDraftWithRemote, type AdvancedGuardDraft, type AdvancedGuardDraftState } from "./settings-draft";
+import { adoptAdvancedConflicts, advancedDraftEqual, advancedDraftFromSettings, advancedDraftStateEqual, createAdvancedGuardDraftState, editAdvancedDraftField, isAdvancedDraftDirty, parseResumeObservationMilliseconds, reconcileStandaloneDraft, syncAdvancedDraftWithRemote, type AdvancedGuardDraft, type AdvancedGuardDraftState } from "./settings-draft";
 
 const advancedGuardLabels: Record<keyof AdvancedGuardDraft, string> = {
   maxRecoveriesPerHourPerAgent: "每小时单会话恢复上限",
@@ -129,8 +129,11 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
   };
 
   const remoteAdvanced = advancedDraftFromSettings(settings.values);
-  const advancedInputs = advancedState.draft;
-  const advancedConflicts = advancedState.conflicts;
+  // Merge the render's current revision before constructing any save payload; the
+  // synchronization effect may not have committed its state update yet.
+  const advancedView = syncAdvancedDraftWithRemote(advancedState, remoteAdvanced);
+  const advancedInputs = advancedView.draft;
+  const advancedConflicts = advancedView.conflicts;
   const updateAdvancedField = (field: keyof AdvancedGuardDraft, value: string) => {
     setAdvancedError("");
     setAdvancedState(prev => editAdvancedDraftField(prev, field, value, remoteAdvanced));
@@ -141,11 +144,11 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
   };
   const parsedMaxRecoveries = parseIntegerRange(advancedInputs.maxRecoveriesPerHourPerAgent, 1, 20, tx("每小时恢复上限"), tx("次"));
   const parsedMaxConcurrent = parseIntegerRange(advancedInputs.maxConcurrentCompactions, 1, 8, tx("最大并发压缩数"), tx("个"));
-  const parsedResumeObs = parseIntegerRange(advancedInputs.resumeObservationTimeoutSec, 30, 3600, tx("续执行观察超时"), tx("秒"));
+  const resumeObservationMs = parseResumeObservationMilliseconds(advancedInputs.resumeObservationTimeoutSec);
   const parsedSettleWindow = parseIntegerRange(advancedInputs.settleWindowMs, 500, 5000, tx("压缩稳定窗口"), tx("毫秒"));
   const parsedMaxHookTurns = parseIntegerRange(advancedInputs.maxHookTurnsPerHour, 1, 20, tx("成功后提示上限"), tx("次"));
-  const advancedValidationError = parsedMaxRecoveries.error ?? parsedMaxConcurrent.error ?? parsedResumeObs.error ?? parsedSettleWindow.error ?? parsedMaxHookTurns.error ?? "";
-  const advancedDirty = isAdvancedDraftDirty(advancedState, remoteAdvanced);
+  const advancedValidationError = parsedMaxRecoveries.error ?? parsedMaxConcurrent.error ?? (resumeObservationMs === undefined ? tx("续执行观察超时须在 30–3600 秒之间（最多三位小数）。") : undefined) ?? parsedSettleWindow.error ?? parsedMaxHookTurns.error ?? "";
+  const advancedDirty = isAdvancedDraftDirty(advancedView, remoteAdvanced);
   const saveAdvancedGuards = async () => {
     if (settings.saving || isEditing) return;
     if (advancedValidationError) {
@@ -156,14 +159,14 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
     const nextSaved: AdvancedGuardDraft = {
       maxRecoveriesPerHourPerAgent: String(parsedMaxRecoveries.value!),
       maxConcurrentCompactions: String(parsedMaxConcurrent.value!),
-      resumeObservationTimeoutSec: String(parsedResumeObs.value!),
+      resumeObservationTimeoutSec: String(resumeObservationMs! / 1000),
       settleWindowMs: String(parsedSettleWindow.value!),
       maxHookTurnsPerHour: String(parsedMaxHookTurns.value!),
     };
     if (await save("advanced", {
       maxRecoveriesPerHourPerAgent: parsedMaxRecoveries.value!,
       maxConcurrentCompactions: parsedMaxConcurrent.value!,
-      resumeObservationTimeoutMs: parsedResumeObs.value! * 1000,
+      resumeObservationTimeoutMs: resumeObservationMs!,
       settleWindowMs: parsedSettleWindow.value!,
       maxHookTurnsPerHour: parsedMaxHookTurns.value!,
     })) {
@@ -304,7 +307,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
               <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("续执行观察超时（30–3600 秒）")}</Text>
                 <RuleInput label={tx("续执行观察超时（秒）")} value={advancedInputs.resumeObservationTimeoutSec} placeholder="600" theme={theme}
-                  disabled={settings.saving || isEditing} invalid={!!parsedResumeObs.error}
+                  disabled={settings.saving || isEditing} invalid={resumeObservationMs === undefined}
                   onChange={v => updateAdvancedField("resumeObservationTimeoutSec", v)} />
               </View>
               <View style={{ flex: 1, minWidth: 0, gap: 4 }}>

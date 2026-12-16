@@ -11,6 +11,7 @@ import { DryRun, TargetEditor } from "./hook-settings";
 import { RuleFooter } from "./rule-form";
 import { exportRulesConfigJson, importChanges, parseImportedRulesConfig, type ExportableRulesBundle, type ImportMode } from "./rule-import-export";
 import { RuleEditorScroll } from "./rule-select";
+import { RULE_IMPORT_TOO_LARGE, ruleImportFits } from "./rule-import-budget";
 import { copyToClipboard, downloadRules, pickRulesFile, supportsLocalFiles } from "./rule-files";
 import { UiButton, AlertBanner, isHovered, primaryButtonFill, SegmentedControl } from "./ui-primitives";
 
@@ -106,6 +107,7 @@ export function RuleImportExportModal({
   const [importText, setImportText] = useState("");
   const [mode, setMode] = useState<ImportMode>("merge");
   const [showError, setShowError] = useState(false);
+  const [inputError, setInputError] = useState("");
   const current = { rules, hookRules, actionLists };
   const [autoRename, setAutoRename] = useState(false);
   const readVersion = useRef(0);
@@ -116,9 +118,14 @@ export function RuleImportExportModal({
     const version = ++readVersion.current;
     pickRulesFile(text => {
       if (version !== readVersion.current) return;
+      setInputError("");
       setImportText(text);
       setShowError(true);
-    }, () => { if (version === readVersion.current) fileError(); });
+    }, message => {
+      if (version !== readVersion.current) return;
+      if (message) setInputError(message);
+      else fileError();
+    });
   };
   const primaryFill = primaryButtonFill(theme);
 
@@ -128,7 +135,7 @@ export function RuleImportExportModal({
       { variant: copied ? "success" : "info" });
   };
 
-  const result = importText.trim() ? parseImportedRulesConfig(importText, {
+  const result = useMemo(() => !inputError && importText.trim() ? parseImportedRulesConfig(importText, {
     currentRules: rules,
     currentHookRules: hookRules,
     currentActionLists: actionLists,
@@ -137,8 +144,8 @@ export function RuleImportExportModal({
     mode,
     autoRename,
     validation,
-  }) : null;
-  const error = showError && result && !result.ok ? result.error : "";
+  }) : null, [inputError, importText, rules, hookRules, actionLists, reservedRuleIds, reservedActionListIds, mode, autoRename, validation]);
+  const error = inputError || (showError && result && !result.ok ? result.error : "");
   const changes = result?.ok ? importChanges(current, result) : null;
   const handleImport = () => {
     if (!result?.ok) {
@@ -206,7 +213,13 @@ export function RuleImportExportModal({
             <TextInput
               accessibilityLabel={tx("导入 JSON 内容")}
               value={importText}
-              onChangeText={value => { readVersion.current++; setShowError(false); setImportText(value); }}
+              onChangeText={value => {
+                readVersion.current++;
+                setShowError(false);
+                if (!ruleImportFits(value)) { setInputError(RULE_IMPORT_TOO_LARGE); return; }
+                setInputError("");
+                setImportText(value);
+              }}
               multiline
               placeholder={tx("粘贴导出的规则 JSON…")}
               placeholderTextColor={theme.colors.foregroundMuted}
@@ -241,10 +254,10 @@ export function RuleImportExportModal({
                 })}>
                 <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>{tx("取消")}</Text>
               </Pressable>
-              <Pressable accessibilityRole="button" accessibilityLabel={tx("导入到草稿")} disabled={disabled || !importText.trim()} onPress={handleImport}
+              <Pressable accessibilityRole="button" accessibilityLabel={tx("导入到草稿")} disabled={disabled || !!inputError || !importText.trim()} onPress={handleImport}
                 style={s => ({
                   minHeight: 36, justifyContent: "center", paddingHorizontal: 14, borderRadius: 8, backgroundColor: primaryFill,
-                  opacity: disabled || !importText.trim() ? 0.45 : s.pressed ? 0.85 : isHovered(s) ? 0.92 : 1,
+                  opacity: disabled || inputError || !importText.trim() ? 0.45 : s.pressed ? 0.85 : isHovered(s) ? 0.92 : 1,
                 })}>
                 <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>{tx("导入到草稿")}</Text>
               </Pressable>

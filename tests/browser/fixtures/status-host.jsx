@@ -18,7 +18,13 @@ const readHistoryPage = async (input = {}) => {
   if (host.partial) return { records: rows.slice(start, end), nextCursor: null, partial: true };
   return { records: rows.slice(start, end), nextCursor: end < rows.length ? String(end) : null };
 };
-export const useRpc = contract => contract.name === "hooks.history" ? readHistory : contract.name === "hooks.history-page" ? readHistoryPage : callRpc;
+async function readHookActivity({ agentId }) {
+  if (!host.hookActivity.has(agentId)) throw new Error("fixture: activity RPC unavailable");
+  return host.hookActivity.get(agentId);
+}
+export const useRpc = contract => contract.name === "hooks.history" ? readHistory
+  : contract.name === "hooks.history-page" ? readHistoryPage
+  : contract.name === "hooks.activity" ? readHookActivity : callRpc;
 export const useWorkspaces = () => [];
 export const useWorkspace = () => null;
 export function useAgent() {
@@ -65,6 +71,7 @@ function Surface({ agentId, locale }) {
 export const host = {
   requests,
   history: [],
+  hookActivity: new Map(),
   historyCalls: [],
   publish: null,
   open(agentId, locale = "zh-CN") {

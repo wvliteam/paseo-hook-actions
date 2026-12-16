@@ -2,7 +2,7 @@ import { completionFor } from "../shared/action-bindings";
 import type { RecoverySettings } from "../shared/contracts";
 import { type Execution, type HookAction } from "../shared/hook-actions";
 import { isCompactAction, isSessionUpdate } from "../shared/rules";
-import { NOTIFY_QUOTA_EXCEEDED, performSessionUpdate } from "./feedback";
+import { NOTIFY_QUOTA_EXCEEDED, NotificationNotSent, performSessionUpdate, prepareNotification, refundNotificationQuota, type NotificationQuota } from "./feedback";
 import { isCompletePage, messageIds, type Model, PromptTracker } from "./prompt-tracker";
 import { assertIdle, assertUsable, bounded, latestInput, sessionConfigHash } from "./recovery";
 import type { Store } from "./store";
@@ -23,7 +23,7 @@ type SuccessContext = {
   save(row: Execution): Promise<void>;
   receipt(delivery: string): Promise<void>;
   append(id: string, text: string): Promise<void>;
-  reserveNotify(limit: number): Promise<boolean>;
+  reserveNotify(limit: number): Promise<NotificationQuota | undefined>;
   compact?: OwnedCompact;
   runForAgent(run: (signal: AbortSignal) => Promise<void>): Promise<void>;
   background(work: Promise<void>): void;
@@ -94,6 +94,7 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
       step.deliveryId = row.deliveryId = delivery;
       delete row.prompt;
       const { current, page } = await guard();
+      if (action.type === "notify") prepareNotification(action, delivery, current, "completed", agent);
       step.state = row.reason = "提交结果待确认"; row.state = "pending";
       await c.save(row);
       if (signal.aborted) throw new Error("已停止尚未提交的自动动作");
@@ -168,21 +169,34 @@ export async function runSuccessChain(c: SuccessContext, model: Model, row: Exec
         }));
         return;
       } else if (isSessionUpdate(action)) {
-        if (action.type === "notify" && action.maxPerHour !== undefined && !await c.reserveNotify(action.maxPerHour)) {
-          throw new Error(NOTIFY_QUOTA_EXCEEDED);
-        }
-        // As with compact, a process can stop after invoking the host or
-        // Webhook but before saving its result. Record uncertainty before I/O.
-        step.submission = "unknown";
-        await c.save(row);
-        if (signal.aborted || !await c.current() || signal.aborted) throw new Error("已停止尚未提交的自动动作");
-        finishStep = startStepTimer(step);
-        step.state = await performSessionUpdate(action, {
-          session, delivery, config: current, signal, event: "completed", agentId: agent,
-          workspaceId: c.workspace, append: c.append,
-        });
-        finishStep();
-        step.submission = "accepted";
+        let quota: NotificationQuota | undefined;
+        try {
+          if (action.type === "notify" && action.maxPerHour !== undefined) {
+            quota = await c.reserveNotify(action.maxPerHour);
+            if (!quota) throw new Error(NOTIFY_QUOTA_EXCEEDED);
+          }
+          // As with compact, a process can stop after invoking the host or
+          // Webhook but before saving its result. Record uncertainty before I/O.
+          step.submission = "unknown";
+          await c.save(row);
+          if (signal.aborted) throw new Error("已停止尚未提交的自动动作");
+          const latest = await c.current();
+          if (!latest || signal.aborted) throw new Error("已停止尚未提交的自动动作");
+          if (action.type === "notify") prepareNotification(action, delivery, latest, "completed", agent);
+          finishStep = startStepTimer(step);
+          try {
+            step.state = await performSessionUpdate(action, {
+              session, delivery, config: latest, signal, event: "completed", agentId: agent,
+              workspaceId: c.workspace, append: c.append,
+            });
+            quota = undefined;
+          } catch (error) {
+            if (!(error instanceof NotificationNotSent)) quota = undefined;
+            throw error;
+          }
+          finishStep();
+          step.submission = "accepted";
+        } finally { await refundNotificationQuota(quota); }
       } else throw new Error("成功事件的动作无效");
 
       row.reason = step.state;

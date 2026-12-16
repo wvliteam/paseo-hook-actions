@@ -129,6 +129,7 @@ export const recoveryCatalog = versionedCatalog(settingsSchema, [
 export const viewRecovery = (data: Record<string, unknown>) => recoveryCatalog.view(data, { enabled: false, rules: [] });
 export const preferences = defineSettings({ id: "recovery", scope: "host", version: 9, schema: recoveryCatalog.schema, migrate: migratePreferences });
 const input = z.object({ agentId: z.string().min(1).max(256) });
+export const hookActivityRpc = defineRpc({ name: "hooks.activity", input, output: z.boolean() });
 export const inspectRpc = defineRpc({ name: "recovery.inspect", input, output: statusSchema });
 export const retryRpc = defineRpc({ name: "recovery.retry", input, output: statusSchema });
 export const releaseRpc = defineRpc({ name: "hooks.release", input: input.extend({ executionId: z.string().min(1).max(256) }), output: statusSchema });

@@ -8,6 +8,8 @@ import { canonicalType, chainIssue, needsWorkspace } from "./action-bindings";
 import { configId as id, ruleDetails, ruleScopeSkipReason, stepIdSchema, validateStepIds, recoveryActionSchemaFor, recoveryRuleSchema, type RecoveryRule, type RuleSample } from "./rules";
 
 import { eventActions, agentFieldKeys, fieldForKey, fieldDefinition, projectFields, hookEvents, conditionValueIssue, permissionBinding, storedPredicate, canonicalPredicate, testPredicate, thresholdField, readField, requestFieldKeys, type Facts, type HookEvent, type ActionKind } from "./event-catalog";
+import { toolFailureActionFacts } from "./event-projection";
+import { RegexBudgetExceeded, RegexWorkBudget, REGEX_BUDGET_REASON, firstRuleWithRegexBudget } from "./safe-regex";
 import { CUSTOM_METADATA_PREFIX } from "./plugin-id";
 import { builtinToolNames } from "./builtin-tools";
 import { targetSchema } from "./targets";
@@ -151,20 +153,21 @@ export function supportsAction(event: HookEvent | "failed", action: HookAction) 
 }
 
 export function renderActions<T extends HookAction>(actions: T[], fields: EventFields, event: HookEvent | "failed" = "failed"): T[] {
+  const actionFields = event === "toolFailed" ? toolFailureActionFacts(fields) : fields;
   return actions.map((action, index) => {
     try {
-      if (action.type === "metadata.set") return { ...action, patch: renderMetadataPatch(action.patch, event, fields) };
+      if (action.type === "metadata.set") return { ...action, patch: renderMetadataPatch(action.patch, event, actionFields) };
       const { params, ...resolved } = action;
       if (params) {
         for (const [key, spec] of Object.entries(params)) {
           const expected = parameterType(action.type, key);
           if (!expected) throw new Error("不支持绑定参数 " + key);
-          (resolved as Record<string, unknown>)[key] = resolveValueSpec(spec, event, fields, expected);
+          (resolved as Record<string, unknown>)[key] = resolveValueSpec(spec, event, actionFields, expected);
         }
       }
       if ("substitute" in action && action.substitute) {
         const key = "prompt" in action ? "prompt" : "text";
-        (resolved as Record<string, unknown>)[key] = resolveValueSpec(templateSpec(textOf(action)), event, fields, "string");
+        (resolved as Record<string, unknown>)[key] = resolveValueSpec(templateSpec(textOf(action)), event, actionFields, "string");
         delete (resolved as { substitute?: boolean }).substitute;
       }
       const checked = hookActionSchema.safeParse(resolved);
@@ -191,17 +194,38 @@ export function resolveFailure(rule: RecoveryRule, lists: ActionList[]) {
 export function hookActions(rule: HookRule, lists: ActionList[]) {
   return boundList(rule, lists)?.actions ?? rule.actions;
 }
-export function hookSkipReason(rule: HookRule, event: HookRule["event"], provider: string, workspace?: string | null, facts: Facts = {}, lists: ActionList[] = []) {
-  if (!rule.enabled) return "已停用";
-  if (rule.event !== event) return "事件不匹配";
+export function evaluateHookRule(rule: HookRule, event: HookRule["event"], provider: string, workspace?: string | null,
+  facts: Facts = {}, lists: ActionList[] = [], budget = new RegexWorkBudget(),
+): { matches: boolean; reason?: string; groupIndex?: number; budgetExhausted?: true } {
+  const skip = (reason: string) => ({ matches: false, reason });
+  if (!rule.enabled) return skip("已停用");
+  if (rule.event !== event) return skip("事件不匹配");
   const scopeReason = ruleScopeSkipReason(rule, provider, workspace);
-  if (scopeReason) return scopeReason;
+  if (scopeReason) return skip(scopeReason);
   const values = { ...facts, provider, "workspace.id": workspace };
-  if (event === "permission" && hookActions(rule, lists).some(a => a.type === "permission") &&
-      !testPredicate(permissionBinding.condition, values, event)) return permissionBinding.description;
-  if (event === "permission" && hookActions(rule, lists).some(a => a.type === "permission") &&
-      requestFieldKeys.some(key => readField(event, key, values).status === "invalid")) return "请求字段无效或超限，自动权限应答已跳过";
-  if (rule.tests?.length && !rule.tests.some(group => group.every(test => testPredicate(test, values, event)))) return "条件未命中";
+  if (event === "permission" && hookActions(rule, lists).some(a => a.type === "permission")) {
+    if (!testPredicate(permissionBinding.condition, values, event)) return skip(permissionBinding.description);
+    if (requestFieldKeys.some(key => readField(event, key, values).status === "invalid")) return skip("请求字段无效或超限，自动权限应答已跳过");
+  }
+  if (!rule.tests?.length) return { matches: true };
+  try {
+    const groupIndex = rule.tests.findIndex(group => group.every(test => testPredicate(test, values, event, budget)));
+    return groupIndex >= 0 ? { matches: true, groupIndex } : skip("条件未命中");
+  } catch (error) {
+    if (!(error instanceof RegexBudgetExceeded)) throw error;
+    return { ...skip(REGEX_BUDGET_REASON), budgetExhausted: true };
+  }
+}
+
+export function selectHookRule(rules: readonly HookRule[], event: HookRule["event"], provider: string, workspace?: string | null,
+  facts: Facts = {}, lists: ActionList[] = [], ruleId?: string, budget = new RegexWorkBudget(),
+) {
+  return firstRuleWithRegexBudget(rules, rule => ruleId && rule.id !== ruleId ? { matches: false } :
+    evaluateHookRule(rule, event, provider, workspace, facts, lists, budget));
+}
+
+export function hookSkipReason(rule: HookRule, event: HookRule["event"], provider: string, workspace?: string | null, facts: Facts = {}, lists: ActionList[] = []) {
+  return evaluateHookRule(rule, event, provider, workspace, facts, lists).reason;
 }
 export function hookMatches(rule: HookRule, event: HookRule["event"], provider: string, workspace?: string | null, facts: Facts = {}, lists: ActionList[] = []) {
   return !hookSkipReason(rule, event, provider, workspace, facts, lists);
@@ -263,7 +287,7 @@ export function validateBindings(config: HookConfig, ctx: z.RefinementCtx) {
             for (const [index, t] of group.entries()) {
               const where = `条件组 ${groupIndex + 1} 第 ${index + 1} 项`;
               if (!fieldDefinition(rule.event, t.field)) throw new Error(`${where} 与事件不兼容`);
-              const issue = conditionValueIssue(t);
+              const issue = conditionValueIssue(t, "stored");
               if (issue) throw new Error(`${where} ${issue}`);
             }
           }
@@ -289,7 +313,7 @@ export const executionStepSchema = z.object({
   observation: z.object({ epoch: z.string().optional(), baselineSeq: z.number().optional(), inputSeq: z.number().optional(),
     turnId: z.string().optional(), outcome: z.enum(["completed", "failed", "canceled"]).optional() }).optional(),
 });
-export const executionSchema = z.object({
+const executionRecordSchema = z.object({
   schemaVersion: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
   contract: contractSnapshotSchema.optional(),
   cursor: z.object({ epoch: z.string(), baselineSeq: z.number(), observedTurnId: z.string().nullable().optional(), inputSeq: z.number().nullable().optional() }).optional(),
@@ -305,9 +329,42 @@ export const executionSchema = z.object({
   }).optional(),
   state: z.enum(["skipped", "pending", "uncertain", "confirmed", "failed", "canceled", "settled"]), reason: z.string(),
   updatedAt: z.number(), startedAt: z.number(), deliveryId: z.string().optional(),
+  deliveryFinishedUnconfirmed: z.literal(true).optional(),
   steps: z.array(executionStepSchema),
 });
-export type Execution = z.infer<typeof executionSchema>;
+export type Execution = z.infer<typeof executionRecordSchema>;
+
+const ordinaryDeliveryEvents: readonly Execution["event"][] = [
+  "completed", "started", "canceled", "resolved", "toolFailed", "closed", "archived",
+];
+const legacyUnknownReasons = new Map([
+  ["note", "备注写入结果待确认"], ["notify", "通知送达结果待确认"],
+  ["metadata.set", "元数据提交结果待确认"],
+]);
+
+export function isOrdinaryDeliveryExecution(record: Execution): boolean {
+  return ordinaryDeliveryEvents.includes(record.event) && !record.permission && !record.prompt &&
+    record.steps.length > 0 && record.steps.every(step => legacyUnknownReasons.has(step.type) &&
+      (!step.completion || step.completion === "acknowledged") && !step.observation) &&
+    (!record.contract || (record.contract.actions.length === record.steps.length &&
+      record.contract.actions.every((action, i) => action.action === record.steps[i].type && action.completion === "acknowledged")));
+}
+
+export function isFinishedUnknownDelivery(record: Execution): boolean {
+  return record.state === "uncertain" && record.deliveryFinishedUnconfirmed === true &&
+    isOrdinaryDeliveryExecution(record) && record.steps.some(step => step.submission === "unknown");
+}
+
+export const executionSchema = executionRecordSchema.transform((record): Execution => {
+  // Older runners persisted the catch-path reason on the one unknown step
+  // after aborting the chain, but unfortunately left the record pending.
+  if (record.state !== "pending" || !isOrdinaryDeliveryExecution(record) ||
+      (record.source !== "event" && record.source !== "user")) return record;
+  const unknown = record.steps.filter(step => step.submission === "unknown");
+  if (unknown.length !== 1 || record.reason !== unknown[0].state ||
+      record.reason !== legacyUnknownReasons.get(unknown[0].type)) return record;
+  return { ...record, state: "uncertain", deliveryFinishedUnconfirmed: true };
+});
 
 export function newHookAction(type: ActionKind, targets: Target[] = []): HookAction {
   switch (type) {

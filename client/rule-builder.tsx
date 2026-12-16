@@ -4,7 +4,7 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { RuleSelect } from "./rule-select";
 import { Text, View } from "react-native";
 import { conditionSchema, FIELD_OPTIONS, failureOperators, type RuleCondition } from "../shared/conditions";
-import { initialConditions, ruleExpression, type RecoveryAction, type RecoveryRule } from "../shared/rules";
+import { ruleExpression, type RecoveryAction, type RecoveryRule } from "../shared/rules";
 
 import { RuleActions } from "./rule-actions";
 import type { ActionTemplate } from "../shared/action-templates";
@@ -13,6 +13,7 @@ import { canonicalPredicate, fieldForKey, fieldKeys, isPresence } from "../share
 import { EventFieldPicker } from "./event-field-picker";
 import type { Target } from "../shared/hook-actions";
 import { operatorChoice } from "./select-copy";
+import { editableFailureConditions, editFailureActions } from "./rule-legacy-edit";
 
 type Props = {
   templates: ActionTemplate[]; targets: Target[];
@@ -26,7 +27,7 @@ type Props = {
 export function RuleBuilder({ rule, idError, templates, targets, onChange, disabled, theme, compact = false }: Props) {
   const { tx, locale, builtin } = useI18n();
   const colors = theme.colors;
-  const groups = initialConditions(rule);
+  const groups = editableFailureConditions(rule);
   const setGroups = (conditions: RuleCondition[][]) => onChange({ conditions, providers: ["*"], trigger: { errorCodes: [], messageContains: [] } });
   const setCondition = (groupIndex: number, index: number, update: Partial<RuleCondition>) =>
     setGroups(groups.map((group, g) => g === groupIndex ? group.map((condition, i) => i === index ? canonicalPredicate({ ...condition, ...update }) : condition) : group));
@@ -35,11 +36,11 @@ export function RuleBuilder({ rule, idError, templates, targets, onChange, disab
   const addOrGroup = () =>
     setGroups([...groups, [{ field: "error.message", op: "contains", value: "" }]]);
 
-  const setActions = (actions: RecoveryAction[]) => onChange({ actions, ...(!rule.conditions ? { conditions: groups, providers: ["*"], trigger: { errorCodes: [], messageContains: [] } } : {}) });
+  const setActions = (actions: RecoveryAction[]) => onChange(editFailureActions(rule, actions));
   return <RuleForm displayName={rule.displayName} description={rule.description} onDetails={onChange}
     id={rule.id} idError={builtin(idError || "")} enabled={rule.enabled} workspaceIds={rule.workspaceIds} theme={theme} disabled={disabled}
     onId={id => onChange({ id })} onEnabled={enabled => onChange({ enabled })} onScope={workspaceIds => onChange({ workspaceIds })}
-    expression={ruleExpression(rule)} conditions={<>
+    expression={ruleExpression({ ...rule, conditions: groups })} conditions={<>
       {!rule.conditions && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{tx("已将旧规则显示为等价条件；修改后保存为新规则格式。")}</Text>}
       <ConditionGroups groups={groups} compact={compact} theme={theme} disabled={disabled} maxGroups={256}
         onAddGroup={addOrGroup} onAddCondition={addAndCondition}

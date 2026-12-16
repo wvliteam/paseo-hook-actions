@@ -43,7 +43,7 @@ npm run preview:h5 -- --port 4179
 BROWSER_TEST_URL=http://127.0.0.1:4179 npm run test:browser
 ```
 
-The 17 suites contain 100 cases. Run `npm run test:browser -- --list` for the current suite names and counts.
+The 17 suites contain 102 cases. Run `npm run test:browser -- --list` for the current suite names and counts.
 
 | Suite | Cases | Coverage |
 | --- | ---: | --- |
@@ -51,7 +51,7 @@ The 17 suites contain 100 cases. Run `npm run test:browser -- --list` for the cu
 | `webhook-body-signature` | 6 | Omitted/null/invalid JSON bodies and late test responses |
 | `settings-i18n` | 3 | English settings, one guard editor, chain drafts preserved across language changes |
 | `settings-contract` | 3 | Target dependency checks and preservation of fields when switching a new rule's event |
-| `recovery-status` | 8 | Ordering of status updates, agent switches, and inspect, cancel and release controls |
+| `recovery-status` | 10 | Ordering of status updates, live Hook activity, history refresh, agent switches, and inspect, cancel and release controls |
 | `review-save-safety` | 5 | Export warning, save failures, retained drafts and target-save controls |
 | `history-paging` | 6 | More than 200 records, language switching, server filters, reload, partial-page recovery, step timings and diagnostic exports |
 | `conditions-webhook` | 2 | New condition operators, seven HTTP methods and body formats |

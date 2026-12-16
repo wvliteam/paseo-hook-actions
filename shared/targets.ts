@@ -156,7 +156,15 @@ export function stdioLaunchIssue(target: StoredTarget) {
 }
 
 export function targetConnectionIssue(target: StoredTarget) {
-  if (target.kind === "webhook") return webhookUrlIssue(target);
+  if (target.kind === "webhook") {
+    const issue = webhookUrlIssue(target);
+    if (issue) return issue;
+    for (const value of Object.values(target.headers ?? {})) {
+      if (typeof value === "string" && /[\0\u0100-\uFFFF]/.test(value)) {
+        return "HTTP header 值包含不支持的字符";
+      }
+    }
+  }
   if (target.transport === "stdio") return stdioLaunchIssue(target);
 }
 

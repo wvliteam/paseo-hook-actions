@@ -1,7 +1,9 @@
+import { MAX_RULE_IMPORT_BYTES, RULE_IMPORT_TOO_LARGE, ruleImportFits } from "./rule-import-budget";
+
 // Native hosts do not expose DOM types. Keep file operations behind capability checks.
 type LocalDocument = {
   createElement(tag: "input"): {
-    type: string; accept: string; files: ArrayLike<{ text(): Promise<string> }> | null;
+    type: string; accept: string; files: ArrayLike<{ size: number; text(): Promise<string> }> | null;
     onchange: () => void; click(): void;
   };
   createElement(tag: "a"): { href: string; download: string; click(): void };
@@ -23,7 +25,7 @@ export function downloadJson(json: string, filename: string) {
   finally { setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
 }
 
-export function pickRulesFile(receive: (text: string) => void, failed: () => void) {
+export function pickRulesFile(receive: (text: string) => void, failed: (message?: string) => void) {
   if (!localDocument) return;
   const input = localDocument.createElement("input");
   input.type = "file";
@@ -31,7 +33,12 @@ export function pickRulesFile(receive: (text: string) => void, failed: () => voi
   input.onchange = async () => {
     const file = input.files?.[0];
     if (!file) return;
-    try { receive(await file.text()); }
+    if (file.size > MAX_RULE_IMPORT_BYTES) { failed(RULE_IMPORT_TOO_LARGE); return; }
+    try {
+      const text = await file.text();
+      if (!ruleImportFits(text)) { failed(RULE_IMPORT_TOO_LARGE); return; }
+      receive(text);
+    }
     catch { failed(); }
   };
   input.click();

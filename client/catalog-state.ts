@@ -2,7 +2,14 @@ import type { SettingsState } from "@getpaseo/plugin/client";
 import type { z } from "zod";
 
 type Wire = z.ZodType<Record<string, unknown>>;
-type UnavailableEntry = { collection: string; key: string; version: number; original?: Record<string, unknown> };
+export type UnavailableEntry = { collection: string; key: string; version: number; original?: Record<string, unknown> };
+
+export function reservedShortcutEditIssue(unavailable: readonly UnavailableEntry[], previous: { action: unknown }, next?: { action: unknown }) {
+  const unknownRecovery = unavailable.some(entry => ["rules", "hookRules", "actionLists"].includes(entry.collection));
+  if (unknownRecovery && (!next || JSON.stringify(previous.action) !== JSON.stringify(next.action))) {
+    return "无法核对全部动作依赖，暂不能删除动作或更改其定义。";
+  }
+}
 
 export function catalogState<S extends z.ZodType>(state: SettingsState<Wire>, project: (raw: Record<string, unknown>) => {
   values: z.output<S>; frozen?: number; supportedVersion: number; unavailable: UnavailableEntry[];

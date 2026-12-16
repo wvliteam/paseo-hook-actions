@@ -178,11 +178,26 @@ async function readOptional(path: string) {
 
 const MAX_REAP_GENERATIONS = 16;
 
+type LockReleaseIO = { read: typeof readOptional; unlink: typeof unlink };
+const lockReleaseIO: LockReleaseIO = { read: readOptional, unlink };
+// Only this process may retry cleanup of its released token while the PID is live.
+const releasedLocks = new Map<string, string>();
+
+async function cleanupReleasedLock(path: string, io: LockReleaseIO) {
+  const content = releasedLocks.get(path);
+  if (content === undefined) return;
+  if ((await io.read(path))?.trim() === content) {
+    try { await io.unlink(path); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
+  releasedLocks.delete(path);
+}
+
 /**
  * Atomically publishes a complete, fsynced lock file via temp-file + hard link,
  * so a process killed mid-creation never leaves a 0-byte lock or reap file behind.
  */
-async function createExclusiveLockFile(target: string): Promise<{ content: string; release: () => Promise<void> }> {
+async function createExclusiveLockFile(target: string, io: LockReleaseIO): Promise<{ release: () => Promise<void> }> {
   const token = randomUUID();
   const processStartId = await SELF_PROCESS_START_IDENTITY_PROMISE;
   const content = JSON.stringify({
@@ -207,17 +222,17 @@ async function createExclusiveLockFile(target: string): Promise<{ content: strin
   }
   let released = false;
   return {
-    content,
     release: async () => {
       if (released) return;
       released = true;
-      const current = (await readOptional(target))?.trim();
-      if (current === content) await unlink(target).catch(() => {});
+      releasedLocks.set(target, content);
+      try { await cleanupReleasedLock(target, io); }
+      catch { await cleanupReleasedLock(target, io); }
     },
   };
 }
 
-async function acquireReapClaim(lockPath: string, staleRaw: string): Promise<{
+async function acquireReapClaim(lockPath: string, staleRaw: string, io: LockReleaseIO): Promise<{
   cleanup: (reapedStaleLock: boolean) => Promise<void>;
 } | null> {
   const fingerprint = hash(staleRaw).slice(0, 16);
@@ -235,6 +250,7 @@ async function acquireReapClaim(lockPath: string, staleRaw: string): Promise<{
   }
   existingGens.sort((a, b) => a.gen - b.gen);
   for (const { gen, path: claimPath } of existingGens) {
+    await cleanupReleasedLock(claimPath, io);
     const existing = await readOptional(claimPath);
     if (existing === null) continue;
     const trimmed = existing.trim();
@@ -248,10 +264,12 @@ async function acquireReapClaim(lockPath: string, staleRaw: string): Promise<{
   for (let offset = 0; offset < MAX_REAP_GENERATIONS; offset++) {
     const claimPath = `${lockPath}.reap.${fingerprint}.${startGen + offset}`;
     try {
-      const claim = await createExclusiveLockFile(claimPath);
+      const claim = await createExclusiveLockFile(claimPath, io);
       return {
         cleanup: async (reapedStaleLock: boolean) => {
-          await claim.release();
+          // A reap-claim cleanup failure must not discard a main lock already
+          // acquired by this call. The released token remains retryable.
+          await claim.release().catch(() => console.error("Unable to clean up released lock reap claim"));
           if (reapedStaleLock) {
             await Promise.all(staleGenerations.map(p => unlink(p).catch(() => {})));
           }
@@ -275,7 +293,7 @@ async function acquireReapClaim(lockPath: string, staleRaw: string): Promise<{
 }
 
 export class Store {
-  constructor(readonly directory: string) {}
+  constructor(readonly directory: string, private lockIO: LockReleaseIO = lockReleaseIO) {}
   private path(agentId: string) { return join(this.directory, `${hash(agentId)}.json`); }
   async pendingModel(agentHash: string) {
     const model = await readOptional(join(this.directory, "hooks", agentHash, "model.json"));
@@ -316,18 +334,21 @@ export class Store {
     const path = `${this.path(agentId)}.lock`;
     return serializeInProcess(path, async () => {
       if (heldInProcess.has(path)) throw new Error("另一个恢复任务持有会话锁");
+      await cleanupReleasedLock(path, this.lockIO);
       const createLock = async () => {
-        const lock = await createExclusiveLockFile(path);
+        const lock = await createExclusiveLockFile(path, this.lockIO);
         heldInProcess.add(path);
         let released = false;
         return async () => {
-          if (released) return;
-          released = true;
-          try {
-            await lock.release();
-          } finally {
-            heldInProcess.delete(path);
-          }
+          await serializeInProcess(path, async () => {
+            if (released) return;
+            released = true;
+            try {
+              await lock.release();
+            } finally {
+              heldInProcess.delete(path);
+            }
+          });
         };
       };
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -340,7 +361,7 @@ export class Store {
           if (!await isLockStale(path, raw)) throw new Error("另一个恢复任务持有会话锁");
           // Serialize cross-process stale-lock replacement with generation-scoped claims
           // so stale claims are never unlinked to take over and empty files are never published.
-          const claim = await acquireReapClaim(path, raw);
+          const claim = await acquireReapClaim(path, raw, this.lockIO);
           if (!claim) continue;
           let reapedStaleLock = false;
           try {
@@ -396,19 +417,15 @@ export class Store {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     const target = this.path(record.agentId);
     await writeAtomic(target, record);
-    if (record.steps) await this.archive(record);
+    if (record.steps) {
+      // A committed journal is authoritative. A failed display projection must
+      // not stop dispatch or reverse a completed recovery.
+      await this.archive(record).catch(() => console.error("Unable to update recovery display history"));
+    }
   }
   private async archive(record: Journal) {
     const path = join(this.directory, "history", hash(record.agentId), hash(record.incidentId) + ".json");
-    const phase = record.phase;
-    const state: Execution["state"] = phase === "recovered" || phase === "accepted" ? "confirmed" : phase === "uncertain" ? "uncertain"
-      : phase === "paused" || phase === "tripped" ? "failed" : "pending";
-    const entry: Execution = { schemaVersion: record.contract ? 3 : 2, contract: record.contract,
-      cursor: { epoch: record.epoch, baselineSeq: record.baselineSeq, observedTurnId: record.resumeTurnId, inputSeq: record.resumeUserSeq }, id: record.incidentId, event: "failed", source: "unknown", turnId: record.failedTurnId,
-      ruleId: record.rule?.id ?? "", configHash: record.ruleConfigHash ?? record.configHash, actionListId: record.actionListId,
-      revision: record.revision, steps: record.steps ?? [], state, reason: record.reason || phaseLabels[phase] || phase,
-      startedAt: record.startedAt, updatedAt: record.updatedAt };
-    await writeAtomic(path, entry);
+    await writeAtomic(path, recoveryHistoryEntry(record));
   }
   // As with write(), the caller must hold the agent lock and supply the current journal.
   async pruneExpired(record: Journal) {
@@ -432,6 +449,18 @@ export class Store {
     }
     return result;
   }
+}
+
+export function recoveryHistoryEntry(record: Journal): Execution {
+  const phase = record.phase;
+  const state: Execution["state"] = phase === "recovered" || phase === "accepted" ? "confirmed" : phase === "uncertain" ? "uncertain"
+    : phase === "paused" || phase === "tripped" ? "failed" : "pending";
+  return { schemaVersion: record.contract ? 3 : 2, ...(record.contract !== undefined && { contract: record.contract }),
+    cursor: { epoch: record.epoch, baselineSeq: record.baselineSeq, observedTurnId: record.resumeTurnId, inputSeq: record.resumeUserSeq }, id: record.incidentId, event: "failed", source: "unknown", turnId: record.failedTurnId,
+    ruleId: record.rule?.id ?? "", configHash: record.ruleConfigHash ?? record.configHash,
+    ...(record.actionListId !== undefined && { actionListId: record.actionListId }),
+    ...(record.revision !== undefined && { revision: record.revision }), steps: record.steps ?? [], state, reason: record.reason || phaseLabels[phase] || phase,
+    startedAt: record.startedAt, updatedAt: record.updatedAt };
 }
 
 export async function writeAtomic(target: string, value: unknown) {

@@ -7,6 +7,7 @@ import { metadataActionSchemaFor } from "./metadata";
 import { chainIssue } from "./action-bindings";
 import { canonicalPredicate, type Facts } from "./event-catalog";
 import { authoredParameterIssue, parameterBindings } from "./value-spec";
+import { RegexBudgetExceeded, RegexWorkBudget, REGEX_BUDGET_REASON, firstRuleWithRegexBudget } from "./safe-regex";
 import { storedConditionGroups, conditionsExpression, matchConditions, type RuleCondition } from "./conditions";
 
 export const DEFAULT_CONTINUATION_PROMPT =
@@ -153,8 +154,10 @@ function containsCode(message: string, code: string) {
   return new RegExp(`(^|[^a-zA-Z0-9_])${escaped}($|[^a-zA-Z0-9_])`).test(message);
 }
 
-export function matchesRuleError(rule: RecoveryRule, error: { code?: string; message: string }, provider = "", facts: Facts = {}): boolean {
-  if (rule.conditions) return matchConditions(rule.conditions, provider, error.message, [...errorCodes(error)], facts);
+export function matchesRuleError(rule: RecoveryRule, error: { code?: string; message: string }, provider = "",
+  facts: Facts = {}, budget?: RegexWorkBudget,
+): boolean {
+  if (rule.conditions) return matchConditions(rule.conditions, provider, error.message, [...errorCodes(error)], facts, undefined, budget);
   error = { ...error, message: error.message.slice(0, 65536) };
   const codes = errorCodes(error);
   const codeMatched = rule.trigger.errorCodes.length === 0 || rule.trigger.errorCodes.some(code =>
@@ -184,16 +187,23 @@ export function ruleInScope(
   return !ruleScopeSkipReason(rule, provider, workspaceId);
 }
 
-export function evaluateRecoveryRule(rule: RecoveryRule, provider: string, errors: readonly RuleError[], workspaceId?: string | null, facts: Facts = {}) {
+export function evaluateRecoveryRule(rule: RecoveryRule, provider: string, errors: readonly RuleError[], workspaceId?: string | null,
+  facts: Facts = {}, budget = new RegexWorkBudget(),
+): { matches: boolean; reason: string; budgetExhausted?: true } {
   if (!rule.enabled) return { matches: false, reason: "已停用" };
   if (rule.workspaceIds && !rule.workspaceIds.includes(workspaceId ?? "")) return { matches: false, reason: "工作区不匹配" };
   if (rule.conditions) {
     // Only correlated representations of one failure enter this matcher.
     // Keep positive comparisons and message predicates local to each candidate.
     const candidates = errors.map(error => ({ message: error.message, codes: [...errorCodes(error)] }));
-    for (const { message, codes } of candidates) {
-      const index = rule.conditions.findIndex(group => matchConditions([group], provider, message, codes, facts, candidates));
-      if (index >= 0) return { matches: true, reason: `条件组 ${index + 1} 通过` };
+    try {
+      for (const { message, codes } of candidates) {
+        const index = rule.conditions.findIndex(group => matchConditions([group], provider, message, codes, facts, candidates, budget));
+        if (index >= 0) return { matches: true, reason: `条件组 ${index + 1} 通过` };
+      }
+    } catch (error) {
+      if (!(error instanceof RegexBudgetExceeded)) throw error;
+      return { matches: false, reason: REGEX_BUDGET_REASON, budgetExhausted: true };
     }
     return { matches: false, reason: "没有条件组通过" };
   }
@@ -203,10 +213,19 @@ export function evaluateRecoveryRule(rule: RecoveryRule, provider: string, error
   return { matches, reason: matches ? "Provider 和旧版错误条件通过" : "错误码或文本条件不匹配" };
 }
 
+export function selectRecoveryRule(rules: readonly RecoveryRule[], provider: string, errors: readonly RuleError[],
+  workspaceId?: string | null, facts: Facts = {}, budget = new RegexWorkBudget(),
+) {
+  return firstRuleWithRegexBudget(rules, rule => evaluateRecoveryRule(rule, provider, errors, workspaceId, facts, budget));
+}
+
 export function explainRecoveryRules(rules: RecoveryRule[], sample: RuleSample, facts: Facts = { "workspace.id": sample.workspaceId, "agent.title": sample.title, "outcome.kind": "failed", "outcome.error.code": sample.error.code }) {
-  let winner: RecoveryRule | undefined;
+  let winner: RecoveryRule | undefined, blocked = false;
+  const budget = new RegexWorkBudget();
   const rows = rules.map(rule => {
-    const result = evaluateRecoveryRule(rule, sample.provider, [sample.error], sample.workspaceId, facts);
+    if (blocked) return { id: rule.id, outcome: "跳过", reason: REGEX_BUDGET_REASON };
+    const result = evaluateRecoveryRule(rule, sample.provider, [sample.error], sample.workspaceId, facts, budget);
+    if (result.budgetExhausted && !winner) blocked = true;
     const outcome = !result.matches ? "跳过" : winner ? "匹配，优先级较低" : "首条命中";
     if (result.matches && !winner) winner = rule;
     return { id: rule.id, outcome, reason: result.reason };

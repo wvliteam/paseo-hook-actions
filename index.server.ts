@@ -7,7 +7,7 @@ import { Controller } from "./server/controller";
 import { testWebhookTarget } from "./server/feedback";
 import { sessionFor } from "./server/paseo-session";
 import { Store } from "./server/store";
-import { cancelRpc, historyRpc, historyPageRpc, userInputRpc, inspectRpc, PLUGIN_ID, preferences, releaseRpc, retryRpc, testWebhookRpc } from "./shared/contracts";
+import { cancelRpc, hookActivityRpc, historyRpc, historyPageRpc, userInputRpc, inspectRpc, PLUGIN_ID, preferences, releaseRpc, retryRpc, testWebhookRpc } from "./shared/contracts";
 
 import { actionTemplates } from "./shared/action-templates";
 import { createSettingsCoordinator } from "./server/settings-state";
@@ -96,6 +96,7 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(userInputRpc, ({ agentId }, { paseo }) => { runtime.connect(paseo); return hooks.userInput(agentId); });
   server.handle(testWebhookRpc, ({ target }) => testWebhookTarget(target));
+  server.handle(hookActivityRpc, ({ agentId }) => controller.hasHookActivity(agentId));
   server.handle(inspectRpc, async ({ agentId }, { paseo }) => {
     await controller.connect(paseo, id => sessionWithEvents(paseo, id));
     return controller.inspect(agentId, sessionWithEvents(paseo, agentId));

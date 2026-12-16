@@ -4,6 +4,7 @@ import type { ActionTemplate } from "../shared/action-templates";
 import { builtinMessage } from "../shared/i18n";
 import { permissionBinding } from "../shared/event-catalog";
 import { actionChainIssue, hookMatches, renderActions, type HookConfig, type HookRule, type Target } from "../shared/hook-actions";
+import { RegexWorkBudget, REGEX_BUDGET_REASON } from "../shared/safe-regex";
 import { explainRuleSample } from "../shared/rule-explanation";
 import { evaluateRecoveryRule, type RecoveryRule, type RuleSample } from "../shared/rules";
 
@@ -204,3 +205,82 @@ for (const event of ["failed", "completed", "permission", "create"] as const) {
     assert.equal(builtinMessage(row.reason, "en"), "Automatic rules are skipped for background sessions");
   });
 }
+
+test("an unresolved high-priority regex cannot promote a lower event rule in the preview", () => {
+  const regex = { field: "agent.title", op: "regex", value: "^Example" } as const;
+  const hookRules = [hook("consider-first", { tests: [[regex]] }), hook("fallback")];
+  const preview = explainRuleSample(config({ hookRules }), [], "completed", sample,
+    { "agent.title": "Example title" }, new RegexWorkBudget(0));
+  assert.deepEqual(preview.firing, []);
+  assert.equal(preview.matchCount, 0);
+  assert.deepEqual(preview.rows.map(row => row.status === "skipped" && row.reason), [REGEX_BUDGET_REASON, REGEX_BUDGET_REASON]);
+});
+
+test("a definite first match survives a later regex budget exhaustion", () => {
+  const regex = { field: "agent.title", op: "regex", value: "^Example" } as const;
+  const hookRules = [hook("first-confirmed"), hook("uncertain", { tests: [[regex]] }), hook("definitely-shadowed")];
+  const preview = explainRuleSample(config({ hookRules }), [], "completed", sample,
+    { "agent.title": "Example title" }, new RegexWorkBudget(0));
+  assert.deepEqual(preview.firing.map(row => row.id), ["first-confirmed"]);
+  assert.deepEqual(preview.rows.map(row => row.status), ["first", "skipped", "shadowed"]);
+  assert.equal(preview.rows[1].status === "skipped" && preview.rows[1].reason, REGEX_BUDGET_REASON);
+});
+
+test("failure previews distinguish an unproved match from an ordinary failed condition group", () => {
+  const primary = failure("regex-first", { conditions: [[{ field: "error.message", op: "regex", value: "^Ordinary" }]] });
+  const choices = config({ rules: [primary, failure("fallback")] });
+  const exhausted = explainRuleSample(choices, [], "failed", sample, {}, new RegexWorkBudget(0));
+  assert.deepEqual(exhausted.firing, []);
+  assert.equal(exhausted.rows[0].status === "skipped" && exhausted.rows[0].reason, REGEX_BUDGET_REASON);
+  const certain = explainRuleSample(choices, [], "failed", sample, {}, new RegexWorkBudget(1000));
+  assert.deepEqual(certain.firing.map(row => row.id), ["fallback"]);
+  assert.equal(certain.rows[0].status === "skipped" && certain.rows[0].reason, "没有条件组通过");
+});
+
+test("independent reminders keep proven matches despite an uncertain peer", () => {
+  const hookRules = [
+    hook("before", { event: "slowTurn", tests: [[{ field: "wait.minutes", op: "gte", value: 1 }]] }),
+    hook("uncertain", { event: "slowTurn", tests: [[{ field: "wait.minutes", op: "gte", value: 1 },
+      { field: "agent.title", op: "regex", value: "^Example" }]] }),
+    hook("after", { event: "slowTurn", tests: [[{ field: "wait.minutes", op: "gte", value: 2 }]] }),
+  ];
+  const preview = explainRuleSample(config({ hookRules }), [], "slowTurn", sample,
+    { "agent.title": "Example title", "wait.minutes": 5 }, new RegexWorkBudget(0));
+  assert.deepEqual(preview.firing.map(row => row.id), ["before", "after"]);
+  assert.deepEqual(preview.rows.map(row => row.status), ["due", "skipped", "due"]);
+  assert.equal(preview.rows[1].status === "skipped" && preview.rows[1].reason, REGEX_BUDGET_REASON);
+});
+
+test("each rule shares the sample budget and the first-match explanation does not run regex a second time", () => {
+  const regex = { field: "agent.title", op: "regex", value: "." } as const;
+  const first = hook("first", { tests: [[regex]] });
+  const next = hook("next", { tests: [[regex]] });
+  const facts = { "agent.title": "A" };
+  const costs = Array.from({ length: 64 }, (_, work) => work);
+  const exact = costs.find(work => explainRuleSample(config({ hookRules: [first] }), [], "completed", sample,
+    facts, new RegexWorkBudget(work)).rows[0].status === "first");
+  assert.notEqual(exact, undefined);
+  const result = explainRuleSample(config({ hookRules: [first, next] }), [], "completed", sample,
+    facts, new RegexWorkBudget(exact!));
+  assert.equal(result.rows[0].status === "first" && result.rows[0].reason, "条件组 1 通过");
+  assert.equal(result.rows[1].status === "skipped" && result.rows[1].reason, REGEX_BUDGET_REASON);
+});
+
+test("optional failure details cannot consume budget ahead of a later eligible rule", () => {
+  const rule = (id: string, value: string) => hook(id, { tests: [[{ field: "agent.title", op: "regex", value }]] });
+  const facts = { "agent.title": "A" };
+  const first = rule("definite-miss", "Z"), next = rule("eligible", "A");
+  const run = (hookRules: HookRule[], work: number) =>
+    explainRuleSample(config({ hookRules }), [], "completed", sample, facts, new RegexWorkBudget(work));
+  const costs = Array.from({ length: 64 }, (_, work) => work);
+  const missWork = costs.find(work => {
+    const row = run([first], work).rows[0];
+    return row.status === "skipped" && row.reason === "条件未命中";
+  });
+  const matchWork = costs.find(work => run([next], work).rows[0].status === "first");
+  assert.notEqual(missWork, undefined);
+  assert.notEqual(matchWork, undefined);
+  const result = run([first, next], missWork! + matchWork!);
+  assert.deepEqual(result.firing.map(x => x.id), ["eligible"]);
+  assert.equal(result.rows[0].status === "skipped" && result.rows[0].reason, "条件未命中");
+});

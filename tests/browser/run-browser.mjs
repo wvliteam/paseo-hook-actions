@@ -9,7 +9,7 @@ const suites = [
   ["webhook-body-signature", 6],
   ["settings-i18n", 3],
   ["settings-contract", 3],
-  ["recovery-status", 8],
+  ["recovery-status", 10],
   ["review-save-safety", 5],
   ["history-paging", 6],
   ["conditions-webhook", 2],

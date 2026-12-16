@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, View, type ViewStyle } from "react-native";
 import { canonicalType, chainIssue } from "../shared/action-bindings";
 import { actionTemplates, resolveShortcutSettings, shortcutIdFor, templateLibrarySchema, viewTemplates } from "../shared/action-templates";
+import { ruleRegexIssue } from "../shared/conditions";
 import { preferences, settingsSchema, viewRecovery, type RecoverySettings } from "../shared/contracts";
 import { hookEvents, type HookEvent } from "../shared/event-catalog";
 import type { HookConfig, HookRule, Target } from "../shared/hook-actions";
@@ -12,7 +13,7 @@ import { isCompactAction, MAX_RECOVERY_RULES, newAction, newStepId, recoveryRule
 import { ActionListsModal } from "./action-lists-editor";
 import { actionLabels } from "./action-parameters";
 import { ActionTemplatePanel } from "./action-template-panel";
-import { catalogState } from "./catalog-state";
+import { catalogState, reservedShortcutEditIssue } from "./catalog-state";
 import { useExecutionGuardSettings } from "./execution-guards";
 import { blankRecoveryFromEvent, draftActions, eventFromRecovery, hookDraftIssues, recoveryDraftActions, recoveryFromEvent, stepIssue } from "./hook-draft";
 import {
@@ -153,7 +154,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       });
       const summary = summarizeFailureCondition(rule, locale);
       const search = ruleSearchHaystack(rule, providerLabels, steps, locale, summary);
-      return { rule, index, steps, summary, search };
+      return { rule, index, steps, summary, search, regexIssue: ruleRegexIssue(rule.conditions) };
     });
     const hookRows = hookRules.map((rule, index) => {
       const steps = draftActions(rule, actionLists).map(action => {
@@ -688,7 +689,8 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             compact={layout.compact}
             compactTable={compactRules}
             targets={settings.values.targets}
-            validateChange={(previous, next) => validateShortcutChange(previous, next, templates, [settings.values, ...(isEditing ? [config] : [])])}
+            validateChange={(previous, next) => reservedShortcutEditIssue(settings.unavailable ?? [], previous, next) ??
+              validateShortcutChange(previous, next, templates, [settings.values, ...(isEditing ? [config] : [])])}
           />
           <ActionListsSection
             actionLists={hookDraft.actionLists}

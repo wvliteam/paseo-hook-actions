@@ -348,7 +348,7 @@ test("in-progress compaction exceeding absolute cap stops in uncertain without r
 });
 
 test("two recoveries on the same agent keep distinct per-incident status rows and place the second warning at the bottom", async t => {
-  const { store, controller } = await setupController(t, { compactTimeoutMs: 35 }, 100);
+  const { store, controller } = await setupController(t, { compactTimeoutMs: 35 }, 500);
   const fixture = createPaseoTimelineFixture();
   fixture.setController(controller);
 

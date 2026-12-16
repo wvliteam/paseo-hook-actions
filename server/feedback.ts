@@ -11,6 +11,11 @@ import { webhookRequest } from "./targets";
 type Feedback = Extract<HookAction, {type: "note" | "notify"}>;
 export type SessionUpdateAction = Extract<HookAction, { type: "note" | "notify" | "metadata.set" }>;
 export const NOTIFY_QUOTA_EXCEEDED = "通知已达到此规则每小时上限";
+export type NotificationQuota = { refund(): Promise<void> };
+export class NotificationNotSent extends ActionFailed {}
+export async function refundNotificationQuota(quota?: NotificationQuota) {
+  if (quota) await quota.refund().catch(() => console.error("Unable to refund an unused notification quota"));
+}
 
 export type FeedbackEvent = HookEvent | "failed" | "tool.hook_notify";
 
@@ -60,6 +65,29 @@ export function classifyWebhookNetworkError(
   return "网络请求失败，请检查地址与网络连通性";
 }
 
+const invalidWebhookRequest = "请求地址或请求头格式无效，请检查目标配置";
+
+function prepareWebhookRequest(target: Target, envelope: Record<string, string>) {
+  const url = target.url;
+  if (!url) throw new NotificationNotSent("通知目标缺少 URL");
+  let request: ReturnType<typeof webhookRequest>;
+  try { request = webhookRequest(target, envelope); }
+  catch (error) { throw new NotificationNotSent(error instanceof Error ? error.message : "请求配置解析失败"); }
+  // Request construction only validates locally. In particular, Fetch can
+  // reject Header ByteString conversion before opening a connection.
+  try { new Request(url, request); }
+  catch { throw new NotificationNotSent(invalidWebhookRequest); }
+  return { url, request, timeoutMs: target.timeoutMs ?? 10000 };
+}
+
+export function prepareNotification(
+  action: Extract<Feedback, { type: "notify" }>, deliveryId: string, config: RecoverySettings, event: FeedbackEvent, agentId: string,
+) {
+  const target = config.targets.find(value => value.kind === "webhook" && value.id === action.target);
+  if (!target) throw new NotificationNotSent("通知目标不存在");
+  return prepareWebhookRequest(target, { text: action.text, event, agentId, deliveryId });
+}
+
 export async function testWebhookTarget(target: Target, signal?: AbortSignal): Promise<WebhookTestResult> {
   const startedAt = Date.now();
   const elapsed = () => Math.max(0, Date.now() - startedAt);
@@ -71,20 +99,20 @@ export async function testWebhookTarget(target: Target, signal?: AbortSignal): P
   }
   const delivery = "test-" + randomUUID();
   const envelope = { text: "Paseo Hook Actions Webhook 连通性测试通知", event: "test", agentId: "test", deliveryId: delivery };
-  let request: ReturnType<typeof webhookRequest>;
+  let prepared: ReturnType<typeof prepareWebhookRequest>;
   try {
-    request = webhookRequest(target, envelope);
+    prepared = prepareWebhookRequest(target, envelope);
   } catch (error) {
     return { ok: false, durationMs: elapsed(), message: error instanceof Error ? error.message : "请求配置解析失败" };
   }
   const abort = new AbortController();
   const stop = () => abort.abort();
   signal?.addEventListener("abort", stop, { once: true });
-  const timeoutMs = target.timeoutMs ?? 10000;
+  const { url, request, timeoutMs } = prepared;
   const timeout = setTimeout(stop, timeoutMs);
   try {
     if (signal?.aborted) return { ok: false, durationMs: elapsed(), message: "测试请求已取消" };
-    const response = await fetch(target.url, {
+    const response = await fetch(url, {
       ...request,
       signal: abort.signal,
       redirect: "manual",
@@ -116,18 +144,14 @@ export async function deliverFeedback(action: Feedback, delivery: string, config
     catch { throw new DeliveryUncertain("备注写入结果待确认"); }
     return "备注已写入";
   }
-  const target = config.targets.find(t => t.kind === "webhook" && t.id === action.target);
-  if (!target) throw new ActionFailed("通知目标不存在");
-  if (!target.url) throw new ActionFailed("通知目标缺少 URL");
-  const envelope = { text: action.text, event, agentId, deliveryId: delivery };
-  const request = webhookRequest(target, envelope);
+  const { url, request, timeoutMs } = prepareNotification(action, delivery, config, event, agentId);
   const abort = new AbortController();
   const stop = () => abort.abort();
   signal.addEventListener("abort", stop, { once: true });
-  const timeout = setTimeout(stop, target.timeoutMs ?? 10000);
+  const timeout = setTimeout(stop, timeoutMs);
   try {
     if (signal.aborted) throw new Error("已停止通知投递");
-    const response = await fetch(target.url, { ...request, signal: abort.signal, redirect: "manual" })
+    const response = await fetch(url, { ...request, signal: abort.signal, redirect: "manual" })
       .catch(() => { throw new DeliveryUncertain("通知送达结果待确认"); });
     await response.body?.cancel().catch(() => {});
     if (response.status >= 300 && response.status < 400) throw new ActionFailed("通知目标返回重定向 HTTP " + response.status + "（不支持自动跳转）");

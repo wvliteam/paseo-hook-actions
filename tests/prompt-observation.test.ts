@@ -8,6 +8,8 @@ import type { PaseoAgent } from "@getpaseo/client";
 import { failureCategory } from "../client/history-diagnostics";
 import { HistoryReader } from "../server/history-reader";
 import { Controller } from "../server/controller";
+import { hookExecutionStatusForRecord } from "../server/paseo-session";
+import { classifyExecutionRecord } from "../shared/execution-classification";
 import { hash, Store, writeAtomic } from "../server/store";
 import type { Entry, Live, Page, Session, TurnEvent } from "../server/types";
 import { settingsSchema } from "../shared/contracts";
@@ -43,6 +45,8 @@ async function setup(t: TestContext, onSettingsRead?: () => void) {
 test("a notification blocked by its hourly limit in a model chain has no action duration", async t => {
   const f = await setup(t);
   f.config.hookRules[0].actions.unshift({ type: "notify", target: "ops", text: "ready", maxPerHour: 1 });
+  f.config.targets = [{ id: "ops", kind: "webhook", url: "https://notice.example.com/hooks" }];
+  t.mock.method(globalThis, "fetch", async () => { assert.fail("quota-blocked notification must not send"); });
   assert.equal(await f.controller.hooks.reserveNotification("a", "next", 1), true);
   await f.user("source");
   const [record] = await f.controller.hooks.history("a");
@@ -85,9 +89,42 @@ test("a correlated live terminal settles a prompt with a lost SDK reply and no l
   const result = (await f.controller.hooks.history("a"))[0];
   assert.equal(result.state, "confirmed");
   assert.equal(result.prompt?.observedTurnId, "owned");
+  assert.equal(result.steps[0].submission, "accepted");
+  assert.equal(result.steps[0].observation?.outcome, "completed");
+  assert.equal(hookExecutionStatusForRecord(result).state, "confirmed");
   assert.equal(f.sent.length, 1);
   assert.equal(f.listeners.size, 0);
 });
+
+test("accepted-only prompts with only an SDK ACK retain their acceptance display", async t => {
+  const f = await setup(t);
+  f.config.hookRules[0].actions = [{ type: "prompt", prompt: "next", completion: "accepted" }];
+  f.session.send = async (_text, id) => { f.sent.push(id); };
+  await f.user("source");
+  const [row] = await f.controller.hooks.history("a");
+  assert.equal(row.steps[0].submission, "accepted");
+  assert.equal(row.steps[0].observation?.outcome, undefined);
+  assert.equal(hookExecutionStatusForRecord(row).state, "settled");
+  assert.equal(classifyExecutionRecord(row).label, "SDK 已接收");
+});
+
+for (const outcome of ["completed", "failed", "canceled"] as const) {
+  test(`accepted-only prompts report a correlated ${outcome} terminal even without the SDK ACK`, async t => {
+    const f = await setup(t);
+    f.config.hookRules[0].actions = [{ type: "prompt", prompt: "next", completion: "accepted" }];
+    await f.user("source");
+    assert.equal((await f.controller.hooks.history("a"))[0].steps[0].submission, "unknown");
+    f.input(f.sent[0], "owned");
+    await f.turn("owned", outcome);
+    const [row] = await f.controller.hooks.history("a");
+    const state = outcome === "completed" ? "confirmed" : outcome;
+    assert.equal(row.state, state);
+    assert.equal(row.steps[0].submission, "accepted");
+    assert.equal(row.steps[0].observation?.outcome, outcome);
+    assert.equal(hookExecutionStatusForRecord(row).state, state);
+    assert.equal(classifyExecutionRecord(row).label, outcome === "completed" ? "已完成" : outcome === "failed" ? "失败" : "已取消");
+  });
+}
 
 test("prompt duration uses the first terminal observation when the input is correlated after reload", async t => {
   const f = await setup(t);

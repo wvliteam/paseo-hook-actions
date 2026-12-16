@@ -4,8 +4,9 @@ import { HistoryLedger } from "./history-ledger";
 export { DedupLedgerError } from "./history-ledger";
 import { snapshotContract } from "../shared/execution-contract";
 import { completionFor, chainIssue, isModelAction } from "../shared/action-bindings";
+import { REGEX_BUDGET_REASON } from "../shared/safe-regex";
 import { runSuccessChain, type OwnedCompact } from "./success-chain";
-import { NOTIFY_QUOTA_EXCEEDED, performSessionUpdate } from "./feedback";
+import { NOTIFY_QUOTA_EXCEEDED, NotificationNotSent, performSessionUpdate, prepareNotification, refundNotificationQuota, type NotificationQuota } from "./feedback";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { opendir } from "node:fs/promises";
@@ -15,7 +16,7 @@ import { createBuiltinTools } from "./builtin-tools";
 import { isCompactAction, stepIdentity, type RecoveryRule } from "../shared/rules";
 import { isRequestLaneEvent, type HookEvent, type Facts } from "../shared/event-catalog";
 import type { HookAction } from "../shared/hook-actions";
-import { executionSchema, eventFields, boundList, hookActions, hookMatches, renderActions, type Execution, type PermissionResult } from "../shared/hook-actions";
+import { executionSchema, isOrdinaryDeliveryExecution, eventFields, boundList, hookActions, selectHookRule, renderActions, type Execution, type PermissionResult } from "../shared/hook-actions";
 import type { RecoverySettings } from "../shared/contracts";
 import { hash, Store, writeAtomic } from "./store";
 import { assertIdle, assertUsable, bounded, latestInput, ruleVersion, sessionConfigHash } from "./recovery";
@@ -68,7 +69,9 @@ export class HookRunner {
       store,
       settings,
       history: agentId => this.history(agentId),
+      historyPage: agentId => this.historyPage(agentId, { limit: 10 }),
       reserveNotification: (agentId, ruleId, limit) => this.reserveNotification(agentId, ruleId, limit),
+      reserveNotificationAttempt: (agentId, ruleId, limit) => this.reserveNotificationAttempt(agentId, ruleId, limit),
     });
   }
   private dir(agent: string) { return this.prompts.dir(agent); }
@@ -178,8 +181,14 @@ export class HookRunner {
     const terminal = event.turnId ? { turnId: event.turnId, kind: event.outcome.kind, observedAt: Date.now() } : undefined;
     return this.runForAgent(agent, signal => this.serial(modelLane(agent), async () => {
       const config = await this.settings().catch(() => undefined);
-      const select = (s: RecoverySettings) => s.hookRules.find(r => hookMatches(r, "completed", event.agent.provider, event.agent.workspaceId, { ...eventFields(event.agent), "turn.id": event.turnId, "outcome.kind": event.outcome.kind }, s.actionLists));
-      const rule = config?.enabled ? select(config) : undefined;
+      const decide = (s: RecoverySettings) => selectHookRule(s.hookRules, "completed", event.agent.provider, event.agent.workspaceId,
+        { ...eventFields(event.agent), "turn.id": event.turnId, "outcome.kind": event.outcome.kind }, s.actionLists);
+      const select = (s: RecoverySettings) => {
+        const selection = decide(s);
+        return selection.status === "matched" ? selection.rule : undefined;
+      };
+      const selection = config?.enabled && event.outcome.kind === "completed" ? decide(config) : undefined;
+      const rule = selection?.status === "matched" ? selection.rule : undefined;
       // Settle earlier submissions even when their rule was subsequently removed.
       const model = await this.prompts.model(agent);
       if (event.turnId && (await readJson(this.prompts.terminalPath(agent, event.turnId)) ||
@@ -188,7 +197,10 @@ export class HookRunner {
       let candidate = !!model.pending || this.busy(agent);
       if (!candidate && !rule && event.outcome.kind === "completed") {
         candidate = await this.possibleAutomatic(agent);
-        if (!candidate) return false;
+        if (!candidate) {
+          if (selection?.status === "budget-exhausted") this.reportRuleBudget(session, "completed", agent, event.turnId);
+          return false;
+        }
       }
       let page = await this.read(session.page()).catch(() => undefined);
       let input = this.turnInput(event.turnId, page);
@@ -232,6 +244,10 @@ export class HookRunner {
         // An SDK-accepted or retired execution is not pending, but its turn is automatic.
         await rememberAutomaticTurn(this.store.directory, agent, terminal.turnId, origin.receipt.execution);
         return true;
+      }
+      if (selection?.status === "budget-exhausted") {
+        this.reportRuleBudget(session, "completed", agent, event.turnId);
+        return false;
       }
       if (!config || !rule || event.outcome.kind !== "completed") return false;
       const id = hash(JSON.stringify(["completed", agent, event.turnId ?? ["unidentified", page?.epoch, page?.window.maxSeq]]));
@@ -282,7 +298,7 @@ export class HookRunner {
           current, compact: this.compact, append,
           save: async row => { row.updatedAt = Date.now(); await writeAtomic(path, row); this.publishExecutionStatus(session, row); },
           receipt: delivery => writeAtomic(this.receipt(agent, delivery), { execution: id } satisfies Receipt),
-          reserveNotify: limit => this.reserveNotification(agent, rule.id, limit),
+          reserveNotify: limit => this.reserveNotificationAttempt(agent, rule.id, limit),
           runForAgent: work => this.runForAgent(agent, work),
           serial: work => this.serial(modelLane(agent), work),
           background: task => {
@@ -307,8 +323,11 @@ export class HookRunner {
       const config = await this.settings();
       if (!config.enabled || signal.aborted) return;
       const facts = { ...eventFields(agent), ...details };
-      const rule = config.hookRules.find(r => (!ruleId || r.id === ruleId) && hookMatches(r, event, agent.provider, agent.workspaceId, facts, config.actionLists));
-      if (!rule) return;
+      const decide = (s: RecoverySettings) => selectHookRule(s.hookRules, event, agent.provider, agent.workspaceId, facts, s.actionLists, ruleId);
+      const selection = decide(config);
+      if (selection.status === "budget-exhausted") this.reportRuleBudget(session, event, agent.id, identity);
+      if (selection.status !== "matched") return;
+      const rule = selection.rule;
       // Earlier releases keyed one timeout delivery by the original turn/request ID.
       // Honor that receipt when upgrading to per-rule escalation identities.
       const previousIdentity = event === "slowTurn" ? details["turn.id"] : event === "slowRequest" ? details["request.id"] : undefined;
@@ -328,8 +347,10 @@ export class HookRunner {
       if (response) record.permission = {
         requestId: identity, decision: response.decision, option: response.option, submission: "not_sent",
       };
-      await this.executeSteps(agent.id, path, record, actions, facts, current =>
-        current.hookRules.find(r => (!ruleId || r.id === ruleId) && hookMatches(r, event, agent.provider, agent.workspaceId, facts, current.actionLists)), perform, signal, session);
+      await this.executeSteps(agent.id, path, record, actions, facts, current => {
+        const latest = decide(current);
+        return latest.status === "matched" ? latest.rule : undefined;
+      }, perform, signal, session);
     }));
   }
 
@@ -343,35 +364,55 @@ export class HookRunner {
     const save = async () => { record.updatedAt = Date.now(); await writeAtomic(path, record); this.publishExecutionStatus(session, record); };
     let activeStep: Execution["steps"][number] | undefined;
     let finishStep: ReturnType<typeof startStepTimer> | undefined;
+    let quota: NotificationQuota | undefined;
+    let notificationInvoked = false;
     try {
       const invalidChain = chainIssue(record.event, actions);
       if (invalidChain) throw new Error(invalidChain);
       const rendered = renderActions(actions, facts, record.event);
       for (const [index, action] of rendered.entries()) {
         const step = record.steps[index];
+        finishStep = undefined;
+        notificationInvoked = false;
         const current = await this.settings();
         if (signal.aborted) throw new Error("已停止尚未提交的自动动作");
         const rule = winner(current);
         if (!current.enabled || !rule || ruleVersion(rule, current.actionLists) !== record.configHash) {
           record.reason = "规则已变更"; record.state = "skipped"; break;
         }
-        if (action.type === "notify" && action.maxPerHour !== undefined && !await this.reserveNotification(agent, rule.id, action.maxPerHour)) {
-          record.reason = step.state = NOTIFY_QUOTA_EXCEEDED; record.state = "skipped"; break;
+        if (action.type === "notify") {
+          activeStep = step;
+          prepareNotification(action, step.deliveryId!, current, record.event, agent);
+          activeStep = undefined;
+          if (action.maxPerHour !== undefined) {
+            quota = await this.reserveNotificationAttempt(agent, rule.id, action.maxPerHour);
+            if (!quota) {
+              record.reason = step.state = NOTIFY_QUOTA_EXCEEDED; record.state = "skipped"; break;
+            }
+          }
         }
         record.state = "pending"; record.reason = step.state = "提交结果待确认";
         await save();
+        const latest = await this.settings();
         if (signal.aborted) {
           step.state = "未提交";
           throw new Error("已停止尚未提交的自动动作");
         }
+        const latestRule = winner(latest);
+        if (!latest.enabled || !latestRule || ruleVersion(latestRule, latest.actionLists) !== record.configHash) {
+          step.state = "未提交"; record.reason = "规则已变更"; record.state = "skipped"; break;
+        }
         activeStep = step;
+        if (action.type === "notify") prepareNotification(action, step.deliveryId!, latest, record.event, agent);
+        notificationInvoked = action.type === "notify";
         finishStep = action.type === "permission" || isCompactAction(action) ? undefined : startStepTimer(step);
-        const result = await perform(action, step.deliveryId!, current, signal, async attempt => {
+        const result = await perform(action, step.deliveryId!, latest, signal, async attempt => {
           if (!record.permission) throw new Error("缺少权限请求");
           record.permission.attempted = attempt;
           record.permission.submission = "unknown";
           await save();
         }, () => startStepTimer(step));
+        quota = undefined;
         finishStep?.();
         if (record.permission?.attempted && typeof result !== "string") {
           record.permission.submission = result.state === "pending" ? "accepted" : "not_sent";
@@ -387,16 +428,28 @@ export class HookRunner {
         }
       }
     } catch (error) {
+      if (notificationInvoked && !(error instanceof NotificationNotSent)) quota = undefined;
       finishStep?.();
-      record.state = error instanceof DeliveryUncertain ? "pending" : signal.aborted ? "canceled" : "failed";
+      const unknown = error instanceof DeliveryUncertain;
+      const finishedUnknown = unknown && activeStep !== undefined && isOrdinaryDeliveryExecution(record);
+      record.state = finishedUnknown ? "uncertain" : unknown ? "pending" : signal.aborted ? "canceled" : "failed";
+      if (finishedUnknown) record.deliveryFinishedUnconfirmed = true;
       record.reason = error instanceof Error ? error.message : "动作执行失败";
       if (activeStep) {
         activeStep.state = record.reason;
         if (error instanceof DeliveryUncertain) activeStep.submission = "unknown";
         if (record.state === "failed" && error instanceof ActionFailed) activeStep.failed = true;
       }
-    }
+    } finally { await refundNotificationQuota(quota); }
     await save();
+  }
+
+  private reportRuleBudget(session: Session | undefined, event: string, agentId: string, identity: string | null) {
+    if (!session?.publishHookExecution) { console.warn(REGEX_BUDGET_REASON, { event }); return; }
+    publishHookExecutionSafely(session, {
+      executionId: hash(JSON.stringify(["regex-budget", event, agentId, identity])),
+      state: "skipped", updatedAt: Date.now(), summary: REGEX_BUDGET_REASON,
+    });
   }
 
   private publishExecutionStatus(session: Session | undefined, record: Execution, stateOverride?: import("../shared/contracts").HookExecutionStatus["state"]) {
@@ -404,14 +457,31 @@ export class HookRunner {
     publishHookExecutionSafely(session, hookExecutionStatusForRecord(record, stateOverride));
   }
 
-  reserveNotification(agent: string, rule: string, limit: number) {
+  async reserveNotification(agent: string, rule: string, limit: number) {
+    return !!await this.reserveNotificationAttempt(agent, rule, limit);
+  }
+
+  reserveNotificationAttempt(agent: string, rule: string, limit: number): Promise<NotificationQuota | undefined> {
     const file = "notify-" + hash(rule) + ".json";
     const path = join(this.dir(agent), file);
-    return this.serial(notificationLane(hash(agent), file), async () => {
-      const times = ((await readJson(path) ?? []) as number[]).filter(at => Date.now() - at < NOTIFY_WINDOW_MS);
-      if (times.length >= limit) return false;
-      await writeAtomic(path, [...times, Date.now()]);
-      return true;
+    const lane = notificationLane(hash(agent), file);
+    return this.serial(lane, async () => {
+      const now = Date.now();
+      const times = ((await readJson(path) ?? []) as number[]).filter(at => now - at < NOTIFY_WINDOW_MS);
+      if (times.length >= limit) return;
+      // Keep the rollback-compatible number[] format while distinguishing
+      // simultaneous reservations so a refund cannot remove another attempt.
+      let at = now;
+      while (times.includes(at)) at++;
+      await writeAtomic(path, [...times, at]);
+      let refunded = false;
+      return { refund: () => this.serial(lane, async () => {
+        if (refunded) return;
+        const latest = (await readJson(path) ?? []) as number[];
+        const index = latest.indexOf(at);
+        if (index !== -1) await writeAtomic(path, latest.filter((_, i) => i !== index));
+        refunded = true;
+      }) };
     });
   }
 
@@ -459,8 +529,11 @@ export class HookRunner {
     const event = request.reason;
     const config = await this.settings();
     const facts = eventFields(request);
-    const rule = config.enabled && config.hookRules.find(r => hookMatches(r, event, request.provider, request.workspaceId, facts, config.actionLists));
-    if (!rule) return;
+    if (!config.enabled) return;
+    const selection = selectHookRule(config.hookRules, event, request.provider, request.workspaceId, facts, config.actionLists);
+    if (selection.status === "budget-exhausted") this.reportRuleBudget(session, event, request.agentId, null);
+    if (selection.status !== "matched") return;
+    const rule = selection.rule;
     const list = boundList(rule, config.actionLists);
     const actions = hookActions(rule, config.actionLists);
     const id = event === "create" ? hash(JSON.stringify([event, request.agentId])) : randomUUID();

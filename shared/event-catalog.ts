@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { matchesSafeRegex, safeRegexIssue, storedRegexIssue, type RegexWorkBudget } from "./safe-regex";
 import { errorCodes } from "./error";
 import { CUSTOM_STATUS_KEY, CUSTOM_METADATA_PREFIX } from "./plugin-id";
 import { permissionDetails, PERMISSION_FIELDS_VERSION } from "./event-projection";
@@ -302,7 +303,7 @@ export function operators(key: string): Predicate["op"][] {
       ["equal", "not_equal", "contains", "wildcard", "regex"];
   return [...base, "exists", "not_exists", ...(field?.nullable ? ["is_null", "not_null"] as const : [])];
 }
-export function conditionValueIssue(test: Predicate) {
+export function conditionValueIssue(test: Predicate, mode: "strict" | "stored" = "strict") {
   const field = fieldForKey(test.field);
   if (!field || !operators(test.field).includes(test.op)) return "字段与运算符不兼容";
   if (isPresence(test.op)) return;
@@ -318,10 +319,10 @@ export function conditionValueIssue(test: Predicate) {
   else if (field.values && !field.values.includes(value)) return "枚举值无效";
   else if (!value && test.op !== "equal" && test.op !== "not_equal") return "需要匹配值";
   else if (test.op === "regex") {
-    try { new RegExp(value); } catch { return "正则表达式无效"; }
+    return (mode === "stored" ? storedRegexIssue : safeRegexIssue)(value);
   }
 }
-export function testPredicate(test: Predicate, facts: Facts, event: EventTiming) {
+export function testPredicate(test: Predicate, facts: Facts, event: EventTiming, budget?: RegexWorkBudget) {
   if (conditionValueIssue(test)) return false;
   const result = readField(event, test.field, facts);
   if (test.op === "not_exists") return result.status === "missing";
@@ -343,7 +344,7 @@ export function testPredicate(test: Predicate, facts: Facts, event: EventTiming)
   if (test.op === "in") return Array.isArray(operand) && operand.includes(actual);
   if (typeof operand !== "string") return false;
   if (test.op === "contains") return actual.toLowerCase().includes(operand.toLowerCase());
-  if (test.op === "regex") return new RegExp(operand).test(actual);
+  if (test.op === "regex") return matchesSafeRegex(operand, actual, budget);
   if (test.op === "wildcard") return matchWildcard(actual, operand);
   return false;
 }

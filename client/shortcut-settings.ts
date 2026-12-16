@@ -1,3 +1,4 @@
+import { ruleRegexIssue } from "../shared/conditions";
 import { resolveShortcutSettings, shortcutIdFor, type ActionTemplate, type ShortcutIssue } from "../shared/action-templates";
 import { settingsSchema, type RecoverySettings } from "../shared/contracts";
 import { findActionTarget, targetSchema, type HookConfig } from "../shared/hook-actions";
@@ -55,6 +56,19 @@ export function validateRuleSettings(
   protectedActionListIds: readonly string[] = [],
   targetDependenciesKnown = true,
 ) {
+  // An unchanged pre-upgrade regex can be preserved alongside unrelated
+  // edits. Newly authored regex predicates must pass the bounded matcher.
+  const savedRules = new Map(saved.rules.map(rule => [rule.id, rule.conditions]));
+  const savedHooks = new Map(saved.hookRules.map(rule => [rule.id, rule.tests]));
+  for (const [rules, previous] of [
+    [config.rules.map(rule => [rule.id, rule.conditions] as const), savedRules],
+    [config.hookRules.map(rule => [rule.id, rule.tests] as const), savedHooks],
+  ] as const) {
+    for (const [id, groups] of rules) {
+      const issue = ruleRegexIssue(groups, previous.get(id));
+      if (issue) return { error: id + " · " + issue };
+    }
+  }
   // Both ID and kind belong to a target's identity. Check removals only:
   // repairing a connection must remain possible without fixing unrelated legacy entries.
   const removed = saved.targets.filter(old => !config.targets.some(next => next.id === old.id && next.kind === old.kind));

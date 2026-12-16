@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { matchesSafeRegex, RegexBudgetExceeded, RegexWorkBudget, safeRegexIssue } from "./safe-regex";
 import { canonicalPredicate, comparisons, conditionValueIssue, fieldDefinition, fieldKeys, fields, isPresence, matchWildcard, operators, readField, storedPredicate, testPredicate, type Facts, type Predicate } from "./event-catalog";
 
 const legacyFields = ["provider", "error.code", "error.message"];
@@ -32,10 +33,27 @@ const storedCondition = storedPredicate.superRefine((condition, context) => {
       return;
     }
   }
-  const issue = conditionValueIssue(condition);
+  const issue = conditionValueIssue(condition, "stored");
   if (issue) context.addIssue({ code: "custom", path: ["value"], message: issue });
 });
-export const conditionSchema = storedCondition.transform(canonicalPredicate);
+export const conditionSchema = storedCondition.superRefine((condition, context) => {
+  if (condition.op === "regex" && typeof condition.value === "string") {
+    const issue = safeRegexIssue(condition.value);
+    if (issue) context.addIssue({ code: "custom", path: ["value"], message: issue });
+  }
+}).transform(canonicalPredicate);
+
+export function ruleRegexIssue(groups: Predicate[][] | undefined, stored?: Predicate[][]) {
+  for (const [i, group] of (groups ?? []).entries()) {
+    for (const [j, condition] of group.entries()) {
+      if (condition.op !== "regex") continue;
+      const previous = stored?.[i]?.[j];
+      if (previous?.op === condition.op && previous.field === condition.field && previous.value === condition.value) continue;
+      const issue = typeof condition.value === "string" ? safeRegexIssue(condition.value) : "需要字符串";
+      if (issue) return `条件组 ${i + 1} 第 ${j + 1} 项：${issue}`;
+    }
+  }
+}
 export type RuleCondition = Predicate;
 // Read the original operand before validating the rule's catalog version.
 export const storedConditionGroups = z.array(z.array(storedCondition).min(1).max(16)).min(1).max(256);
@@ -48,9 +66,21 @@ export function escapeRegex(value: string): string {
 export function matchConditions(
   groups: RuleCondition[][], provider: string, message: string, codes: string[], facts: Facts = {},
   candidates: readonly { message: string; codes: string[] }[] = [{ message, codes }],
+  sharedBudget?: RegexWorkBudget,
+): boolean {
+  const budget = sharedBudget ?? new RegexWorkBudget();
+  try { return matchGroups(groups, provider, message, codes, facts, candidates, budget); }
+  catch (error) {
+    if (sharedBudget || !(error instanceof RegexBudgetExceeded)) throw error;
+    return false;
+  }
+}
+
+function matchGroups(groups: RuleCondition[][], provider: string, message: string, codes: string[], facts: Facts,
+  candidates: readonly { message: string; codes: string[] }[], budget: RegexWorkBudget,
 ): boolean {
   return groups.some(group => group.every(condition => {
-    if (!legacyFields.includes(condition.field)) return testPredicate(condition, facts, "failed");
+    if (!legacyFields.includes(condition.field)) return testPredicate(condition, facts, "failed", budget);
     if (condition.op === "exists" || condition.op === "not_exists") {
       const result = readField("failed", condition.field, facts);
       if (result.status === "invalid" || result.status === "unavailable") return false;
@@ -99,7 +129,7 @@ export function matchConditions(
         case "not_equal": return value !== target;
         case "contains": return value.toLocaleLowerCase().includes(target.toLocaleLowerCase());
         case "wildcard": return matchWildcard(value, target);
-        case "regex": try { return new RegExp(target).test(value); } catch { return false; }
+        case "regex": return matchesSafeRegex(target, value, budget);
       }
     };
     return condition.op === "not_equal" ? values.length > 0 && values.every(match) : values.some(match);

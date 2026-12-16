@@ -1,3 +1,5 @@
+import { ruleRegexIssue } from "../shared/conditions";
+import { RULE_IMPORT_TOO_DEEP, RULE_IMPORT_TOO_LARGE, ruleImportDepthFits, ruleImportFits } from "./rule-import-budget";
 import { draftChanges } from "./rule-management";
 import { uniqueRuleId } from "../shared/rule-presets";
 import { z } from "zod";
@@ -132,9 +134,11 @@ export function parseImportedRulesConfig(
     };
   },
 ): ParseImportResult {
+  if (!ruleImportFits(rawText)) return { ok: false, error: RULE_IMPORT_TOO_LARGE };
   const trimmed = rawText.trim();
   if (!trimmed) return { ok: false, error: "请先粘贴要导入的 JSON 内容。" };
 
+  if (!ruleImportDepthFits(trimmed)) return { ok: false, error: RULE_IMPORT_TOO_DEEP };
   let rawJson: unknown;
   try {
     rawJson = JSON.parse(trimmed);
@@ -155,6 +159,20 @@ export function parseImportedRulesConfig(
   if (options.mode === "replace" && !["rules", "hookRules", "actionLists"].every(key => Object.hasOwn(rawJson, key))) {
     return { ok: false, error: "替换需要完整的 rules、hookRules 和 actionLists 数组。仅导入部分内容请使用合并模式。" };
   }
+  // Refuse oversized collections before recursively validating every member.
+  const raw = rawJson as Record<string, unknown>;
+  const previous = options.mode === "merge"
+    ? [options.currentRules.length, options.currentHookRules.length, options.currentActionLists.length]
+    : [0, 0, 0];
+  const checks = [
+    ["rules", MAX_RECOVERY_RULES, "恢复规则数量已达上限"],
+    ["hookRules", MAX_HOOK_RULES, `事件规则数量超过上限（${MAX_HOOK_RULES} 条）。`],
+    ["actionLists", MAX_ACTION_LISTS, `共享动作链数量已达上限（${MAX_ACTION_LISTS} 条）。`],
+  ] as const;
+  for (const [index, [key, limit, error]] of checks.entries()) {
+    const collection = raw[key];
+    if (Array.isArray(collection) && collection.length + previous[index] > limit) return { ok: false, error };
+  }
   const parsed = importBundleSchema.safeParse(rawJson);
   if (!parsed.success) {
     const details = parsed.error.issues.map(issue => `${issue.path.join(".") || "json"}: ${issue.message}`).join("\n");
@@ -162,6 +180,15 @@ export function parseImportedRulesConfig(
   }
 
   const incoming = parsed.data;
+  // Persisted catalogs may retain old unsupported patterns. An import is
+  // authoring a new configuration, so it must use only the safe subset.
+  for (const [id, groups] of [
+    ...incoming.rules.map(rule => [rule.id, rule.conditions] as const),
+    ...incoming.hookRules.map(rule => [rule.id, rule.tests] as const),
+  ]) {
+    const issue = ruleRegexIssue(groups);
+    if (issue) return { ok: false, error: id + " · " + issue };
+  }
   if (options.mode === "merge" && !incoming.rules.length && !incoming.hookRules.length && !incoming.actionLists.length) {
     return { ok: false, error: "导入内容中未包含任何规则或共享动作链。" };
   }

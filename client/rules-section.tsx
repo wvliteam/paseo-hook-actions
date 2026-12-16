@@ -75,7 +75,7 @@ export function RulesSection({
   isEditing: boolean;
   saving: boolean;
   rulesDraft: RecoveryRule[];
-  visibleRules: Array<{ rule: RecoveryRule; index: number; steps: string[]; summary: FailureConditionSummary }>;
+  visibleRules: Array<{ rule: RecoveryRule; index: number; steps: string[]; summary: FailureConditionSummary; regexIssue?: string }>;
   hookRules: HookRule[];
   visibleHookRules: Array<{ rule: HookRule; index: number; steps: string[]; summary: FailureConditionSummary; issues: string[] }>;
   timingCategory: RuleTimingCategory;
@@ -313,7 +313,7 @@ export function RulesSection({
         {showHeading && groupHeader(tx("失败恢复"), tx("从上到下，仅执行首条匹配规则"), visibleRules.length)}
         {compactRules ? (
           <View style={{ gap: 10 }}>
-            {visibleRules.map(({ rule, index, summary, steps }) => {
+            {visibleRules.map(({ rule, index, summary, steps, regexIssue }) => {
               const dimStyle = rule.enabled ? undefined : { opacity: 0.72 };
               return (
                 <View key={rule.id} ref={node => ruleDrag.register(rule.id, node)} collapsable={false}
@@ -340,6 +340,7 @@ export function RulesSection({
                       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{summary.caption}</Text>
                       {!!summary.value && <Text numberOfLines={3} style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}>{summary.value}</Text>}
                     </View>
+                    {regexIssue && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{builtin(regexIssue)}</Text>}
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                       <View style={{ flex: 1, minWidth: 0 }}>
                         <ActionStepPills steps={steps} theme={theme} muted={!rule.enabled} />
@@ -362,7 +363,7 @@ export function RulesSection({
               <Text style={[table.heading, { width: 82 }]}>{tx("状态")}</Text>
               <Text style={[table.heading, { width: isEditing ? 156 : 40, textAlign: "right" }]}>{isEditing ? tx("操作") : ""}</Text>
             </View>
-            {visibleRules.map(({ rule, index, summary, steps }, rowIdx) => {
+            {visibleRules.map(({ rule, index, summary, steps, regexIssue }, rowIdx) => {
               const dragging = ruleDrag.drag?.id === rule.id;
               const dimStyle = rule.enabled ? undefined : { opacity: 0.72 };
               return (
@@ -386,6 +387,7 @@ export function RulesSection({
                     <View style={[{ flex: 1.55, minWidth: 0, gap: 2 }, dimStyle]}>
                       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{summary.caption}</Text>
                       {!!summary.value && <Text numberOfLines={2} style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}>{summary.value}</Text>}
+                      {regexIssue && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 11.5 }}>{builtin(regexIssue)}</Text>}
                     </View>
                     <View style={[{ flex: 1.05, minWidth: 0 }, dimStyle]}>
                       <ActionStepPills steps={steps} theme={theme} muted={!rule.enabled} />

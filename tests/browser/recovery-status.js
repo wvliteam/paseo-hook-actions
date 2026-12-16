@@ -37,14 +37,14 @@ async page => {
     await page.getByText("latest event", { exact: true }).waitFor();
     await resolve(1, snapshot("recovered", 40, "same timestamp"));
     await nextPaint();
-    if (!await cancel.isEnabled()) throw new Error("相同时间戳的旧响应覆盖了实时状态");
+    if (!await page.getByText("latest event", { exact: true }).count()) throw new Error("相同时间戳的旧响应覆盖了实时状态");
     await button("取消自动续执行").click();
     await waitForRequest(3);
     await publish(snapshot("resume_waiting", 50, "before cancellation"));
     await page.getByText("before cancellation", { exact: true }).waitFor();
     await resolve(2, snapshot("paused", 60, "cancelled"));
     await page.getByText("cancelled", { exact: true }).waitFor();
-    if (await cancel.isEnabled()) throw new Error("较新的取消结果未生效");
+    if (!await cancel.isEnabled()) throw new Error("取消完成后仍无法重新取消将来的后台动作");
     results.push({ name: "同一时间戳保留实时状态，较新的取消结果正常生效", status: "passed" });
 
     await button("检查状态").click();
@@ -87,7 +87,7 @@ async page => {
     await waitForRequest(9);
     await resolve(8, snapshot("idle", 2, "hook stopped", "D"));
     await page.getByText("hook stopped", { exact: true }).waitFor();
-    if (await cancel.isEnabled()) throw new Error("动作停止后取消按钮仍可用");
+    if (await page.getByText("自动动作执行中", { exact: true }).count()) throw new Error("动作停止后仍显示正在执行");
     results.push({ name: "没有恢复任务时仍可检查并取消正在执行的 Hook 动作链", status: "passed" });
     await page.evaluate(() => window.host.open("E"));
     await waitForRequest(10);
@@ -121,8 +121,36 @@ async page => {
     await waitForRequest(16);
     await resolve(15, { ...snapshot("recovered", 10, "old recovery", "F"), incidentId: "recovery-A" });
     await page.getByText("old recovery", { exact: true }).waitFor({ timeout: 3000 });
-    if (await cancel.isEnabled()) throw new Error("完成的提示还占用取消入口");
-    results.push({ name: "提示结束后接受另一任务的较旧权威历史，并移除取消入口", status: "passed" });
+    if (await page.getByText("waiting for prompt", { exact: true }).count()) throw new Error("已经完成的提示仍显示为当前状态");
+    results.push({ name: "提示结束后接受另一任务的较旧权威历史", status: "passed" });
+    const count = await page.evaluate(() => window.host.requests.length);
+    await page.evaluate(() => {
+      window.host.hookActivity.set("G", false);
+      window.host.open("G");
+    });
+    await waitForRequest(count + 1);
+    await resolve(count, snapshot("idle", 1, "fresh idle state", "G"));
+    await page.getByText("fresh idle state", { exact: true }).waitFor();
+    if (!await cancel.isEnabled()) throw new Error("空闲快照阻止了随时可用的取消命令");
+    await page.evaluate(() => window.host.hookActivity.set("G", true));
+    await page.getByText("自动动作执行中", { exact: true }).waitFor();
+    await waitForRequest(count + 2);
+    await resolve(count + 1, { ...snapshot("idle", 2, "active", "G"), hookActive: true });
+    await page.evaluate(() => window.host.hookActivity.set("G", false));
+    await page.getByText("自动动作执行中", { exact: true }).waitFor({ state: "hidden" });
+    await waitForRequest(count + 3);
+    await resolve(count + 2, snapshot("idle", 3, "inactive again", "G"));
+    results.push({ name: "挂载面板期间普通 Hook 开始和结束自动更新，空闲缓存不阻止取消", status: "passed" });
+    await page.getByText("inactive again", { exact: true }).waitFor();
+    const historyCount = await page.evaluate(() => window.host.historyCalls.length);
+    await cancel.click();
+    await waitForRequest(count + 4);
+    await publish(snapshot("resume_waiting", 4, "newer event beats the cancellation response", "G"));
+    await page.getByText("newer event beats the cancellation response", { exact: true }).waitFor();
+    await resolve(count + 3, snapshot("idle", 5, "older cancellation journal", "G"));
+    await page.waitForFunction(n => window.host.historyCalls.length > n, historyCount);
+    if (await page.getByText("older cancellation journal", { exact: true }).count()) throw new Error("迟到的取消结果覆盖了状态");
+    results.push({ name: "取消 RPC 的状态丢弃时，历史仍自动刷新", status: "passed" });
     return results;
   } finally {
     await page.unroute(adapters);

@@ -8,10 +8,11 @@ import { runThresholdCompact } from "./compact";
 import { randomUUID } from "node:crypto";
 import type { PaseoApi } from "./sdk-types";
 import { STATUS_KEY, type HookExecutionStatus, type RecoverySettings, type RecoveryStatus } from "../shared/contracts";
-import { isSessionUpdate, matchesRuleError, stepIdentity } from "../shared/rules";
-import { assertIdle, assertUsable, bounded, hasUnconfirmedSubmission, Inbox, inputTurnId, latestInput, matchRecoveryRule, ruleVersion, runRecovery, sessionConfigHash, Stop, userSeq } from "./recovery";
+import { isSessionUpdate, matchesRuleError, selectRecoveryRule, stepIdentity } from "../shared/rules";
+import { assertIdle, assertUsable, bounded, hasUnconfirmedSubmission, Inbox, inputTurnId, latestInput, ruleVersion, runRecovery, sessionConfigHash, Stop, userSeq } from "./recovery";
 import { hash, Store, terminal, type Journal } from "./store";
 import { hookExecutionStatusForRecovery, publishHookExecutionSafely, sessionFor } from "./paseo-session";
+import { REGEX_BUDGET_REASON, RegexBudgetExceeded, RegexWorkBudget } from "../shared/safe-regex";
 import { DeliveryUncertain, type Session, type TurnEvent } from "./types";
 
 type Running = {
@@ -80,6 +81,7 @@ export class Controller {
   private retrying = new Map<string, Retrying>();
   private pendingRetries = new Set<Promise<void>>();
   private compactCount = 0;
+  private readonly compactCapacityListeners = new Set<() => void>();
   private thresholdInboxes = new Map<string, Inbox>();
   private stopped = false;
   private bootstrap: Promise<void> | undefined;
@@ -89,26 +91,44 @@ export class Controller {
   }
 
   private tryAcquireCompact(limit: number): (() => void) | undefined {
-    if (this.compactCount >= limit) return;
+    if (this.stopped || this.compactCount >= limit) return;
     this.compactCount++;
     let released = false;
     return () => {
-      if (!released) { released = true; this.compactCount--; }
+      if (released) return;
+      released = true;
+      this.compactCount--;
+      if (this.stopped) return;
+      for (const listener of this.compactCapacityListeners) {
+        try { listener(); } catch { console.error("Unable to wake compact capacity waiter"); }
+      }
     };
   }
 
-  async compact(session: Session, messageId: string, signal: AbortSignal, eligible: () => Promise<boolean>, startTimer?: () => () => void) {
-    const releaseWorkflow = await this.store.claimWorkflow(session.id, "compact");
-    try { return await this.compactOwned(session, messageId, signal, eligible, startTimer); }
-    finally { await releaseWorkflow(); }
+  reserveThresholdCompact(limit: number) { return this.tryAcquireCompact(limit); }
+
+  onCompactCapacityReleased(listener: () => void): () => void {
+    if (this.stopped) return () => {};
+    this.compactCapacityListeners.add(listener);
+    return () => { this.compactCapacityListeners.delete(listener); };
   }
 
-  private async compactOwned(session: Session, messageId: string, signal: AbortSignal, eligible: () => Promise<boolean>, startTimer?: () => () => void) {
+  async compact(session: Session, messageId: string, signal: AbortSignal, eligible: () => Promise<boolean>, startTimer?: () => () => void, reservation?: () => void) {
+    let releaseWorkflow: (() => Promise<void>) | undefined;
+    try {
+      releaseWorkflow = await this.store.claimWorkflow(session.id, "compact");
+      return await this.compactOwned(session, messageId, signal, eligible, startTimer, reservation);
+    } finally {
+      try { await releaseWorkflow?.(); } finally { reservation?.(); }
+    }
+  }
+
+  private async compactOwned(session: Session, messageId: string, signal: AbortSignal, eligible: () => Promise<boolean>, startTimer?: () => () => void, reservation?: () => void) {
     const settings = await this.settings();
     let releaseCapacity: (() => void) | undefined;
     let clearOnExit = false;
     try {
-      releaseCapacity = this.tryAcquireCompact(settings.maxConcurrentCompactions);
+      releaseCapacity = reservation ?? this.tryAcquireCompact(settings.maxConcurrentCompactions);
       if (!releaseCapacity) throw new Error("压缩并发数已达上限");
       await runThresholdCompact(session, messageId, settings, signal, this.pollMs, async () => {
         if (!await eligible()) throw new Error("压缩条件已发生变化");
@@ -335,6 +355,10 @@ export class Controller {
     const read = <T>(promise: Promise<T>) => bounded(promise, signal);
     const release = owned?.release ?? await this.store.acquire(session.id);
     let releaseWorkflow: (() => Promise<void>) | undefined = owned?.releaseWorkflow;
+    const reportBudget = () => publishHookReminder(session, {
+      executionId: hash(JSON.stringify(["recovery-regex-budget", session.id, event.turnId])),
+      state: "skipped", updatedAt: Date.now(), summary: REGEX_BUDGET_REASON,
+    });
     try {
       const settings = await this.settings();
       const agent = await read(session.snapshot());
@@ -344,9 +368,19 @@ export class Controller {
       const errorCandidates = evidence.candidates;
       const facts = failureFields({ ...event.agent, turnId: event.turnId,
         error: evidence.error });
-      const select = (current: RecoverySettings) => matchRecoveryRule(current.rules, agent.provider, errorCandidates, event.agent.workspaceId, facts);
-      const matchedRule = select(settings);
-      if (!matchedRule || (agent.workspaceId ?? null) !== event.agent.workspaceId) return;
+      const decide = (current: RecoverySettings) => selectRecoveryRule(current.rules, agent.provider, errorCandidates, event.agent.workspaceId, facts);
+      if ((agent.workspaceId ?? null) !== event.agent.workspaceId) return;
+      const selection = decide(settings);
+      if (selection.status === "budget-exhausted") {
+        reportBudget();
+        return;
+      }
+      if (selection.status !== "matched") return;
+      const matchedRule = selection.rule;
+      const select = (current: RecoverySettings) => {
+        const next = decide(current);
+        return next.status === "matched" ? next.rule : undefined;
+      };
       const rule = structuredClone(resolveFailure(matchedRule, settings.actionLists));
       const feedback = rule.actions.every(isSessionUpdate);
       worker.feedback = feedback;
@@ -360,10 +394,12 @@ export class Controller {
       };
       const turnKey = event.turnId ? hash(session.id + ":" + event.turnId) : undefined;
       if (turnKey && await finishFeedback(turnKey)) return;
+      const proofBudget = new RegexWorkBudget();
+      const matchesEvidence = (error: { code?: string; message: string }) => matchesRuleError(rule, error, agent.provider, facts, proofBudget);
       if (!feedback) {
         assertIdle(agent);
-        if (!agent.lastError || !(matchesRuleError(rule, { message: agent.lastError }, agent.provider, facts) ||
-          (event.outcome.error.message === agent.lastError && matchesRuleError(rule, event.outcome.error, agent.provider, facts)))) return;
+        if (!agent.lastError || !(matchesEvidence({ message: agent.lastError }) ||
+          (event.outcome.error.message === agent.lastError && matchesEvidence(event.outcome.error)))) return;
       }
       const page = await read(session.page());
       if (!isCompletePage(page, { allowNewer: true })) throw new Stop("paused", "无法定位失败时间线");
@@ -371,15 +407,17 @@ export class Controller {
       if (lastUser < 0) throw new Stop("paused", "无法定位失败前的用户输入");
       const input = latestInput(page.entries);
       if (event.turnId && inputTurnId(input, old) !== event.turnId) return;
-      const errors = page.entries.filter(entry => {
-        if (entry.item.type === "error") return matchesRuleError(rule, { message: entry.item.message }, agent.provider, facts);
+      // A verified turn already identifies the failure; only no-ID events
+      // need a fallback error sequence from the timeline.
+      const lastErrorSeq = event.turnId ? undefined : page.entries.findLast(entry => {
+        if (entry.seqEnd < lastUser) return false;
+        if (entry.item.type === "error") return matchesEvidence({ message: entry.item.message });
         if (entry.item.type === "assistant_message" && entry.item.text.startsWith("[System Error]")) {
-          return matchesRuleError(rule, { message: entry.item.text }, agent.provider, facts);
+          return matchesEvidence({ message: entry.item.text });
         }
         return false;
-      });
-      const lastErrorSeq = errors.at(-1)?.seqEnd;
-      if (!event.turnId && (lastErrorSeq === undefined || lastErrorSeq < lastUser)) return;
+      })?.seqEnd;
+      if (!event.turnId && lastErrorSeq === undefined) return;
       const key = hash(`${session.id}:${event.turnId ?? `${page.epoch}:${lastErrorSeq}:${lastUser}`}`);
       if (!turnKey && await finishFeedback(key)) return;
       const supersedesUncertain = old?.phase === "uncertain" && !!event.turnId &&
@@ -445,16 +483,22 @@ export class Controller {
       onPublished?.();
       worker.inbox = new Inbox(record, rule);
       await runRecovery(session, this.store, record, worker.inbox, rule, this.settings, signal, {
-        pollMs: this.pollMs, compactAbsoluteCapMs: this.compactAbsoluteCapMs,
+        selectRule: select, pollMs: this.pollMs, compactAbsoluteCapMs: this.compactAbsoluteCapMs,
         tryAcquireCompact: limit => this.tryAcquireCompact(limit),
-        reserveNotification: limit => this.hooks.reserveNotification(session.id, rule.id, limit),
+        reserveNotification: limit => this.hooks.reserveNotificationAttempt(session.id, rule.id, limit),
       });
+    } catch (error) {
+      if (!(error instanceof RegexBudgetExceeded)) throw error;
+      reportBudget();
     } finally {
       try { await releaseWorkflow?.(); } finally { await release(); }
     }
   }
+  hasHookActivity(agentId: string): boolean {
+    return this.hooks.hasAgentWork(agentId) || this.running.get(agentId)?.feedback === true;
+  }
   async inspect(agentId: string, session?: Session): Promise<RecoveryStatus> {
-    const hookActive = this.hooks.hasAgentWork(agentId) || this.running.get(agentId)?.feedback;
+    const hookActive = this.hasHookActivity(agentId);
     const active = hookActive ? { hookActive: true } : {};
     const prompt = session && !hookActive
       ? await this.hooks.prompts.inspect(session) : await this.hooks.prompts.pending(agentId);
@@ -535,14 +579,17 @@ export class Controller {
         }
       }
       const facts = failureFields({ ...agent, turnId, error });
-      const rule = matchRecoveryRule(settings.rules, agent.provider, error, agent.workspaceId, facts);
+      const selection = selectRecoveryRule(settings.rules, agent.provider, [error], agent.workspaceId, facts);
+      if (selection.status === "budget-exhausted") throw new Error(REGEX_BUDGET_REASON);
+      const rule = selection.status === "matched" ? selection.rule : undefined;
       if (!rule || resolveFailure(rule, settings.actionLists).actions.every(isSessionUpdate)) throw new Error("当前错误没有匹配可手动重试的恢复动作");
+      const proofBudget = new RegexWorkBudget();
       if (old?.phase === "accepted") {
         const page = await bounded(session.after(old.epoch, old.baselineSeq), abort.signal);
         const input = latestInput(page.entries);
         const laterFailure = input?.turnId && input.seqEnd > old.baselineSeq && page.entries.some(e =>
           e.turnId === input.turnId && e.seqEnd > input.seqEnd && e.item.type === "error" &&
-          matchesRuleError(rule, { message: e.item.message }, agent.provider, facts));
+          matchesRuleError(rule, { message: e.item.message }, agent.provider, facts, proofBudget));
         if (!isCompletePage(page) || page.epoch !== old.epoch || !laterFailure) {
           throw new Error("上次续执行提示已接收，请先核对其后的失败轮次");
         }
@@ -551,7 +598,7 @@ export class Controller {
       if (old?.phase === "uncertain") {
         const previousRule = old.rule ?? resolveFailure(rule, settings.actionLists);
         const confirmed = await hasRetryEvidence(old, session, abort.signal, message =>
-          matchesRuleError(previousRule, { message }, agent.provider, facts));
+          matchesRuleError(previousRule, { message }, agent.provider, facts, proofBudget));
         if (!confirmed) throw new Error("上次命令是否结束尚不确定，不能重复提交");
       }
       if (abort.signal.aborted) throw new Stop("paused", "自动续执行已取消；已提交的操作可能继续运行");
@@ -616,6 +663,7 @@ export class Controller {
   }
   async dispose() {
     this.stopped = true;
+    this.compactCapacityListeners.clear();
     this.disable();
     await Promise.all([this.hooks.stop(), this.waitIdle(), this.bootstrap?.catch(() => {})]);
   }

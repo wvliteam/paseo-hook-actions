@@ -1,5 +1,6 @@
 import { copyToClipboard } from "./rule-files";
 import { useI18n } from "./i18n";
+import { mergeStatusMetadata, resolveStatusRpc } from "./recovery-status-state";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { ActionButton } from "./hook-settings";
 import { classifyExecutionRecord, permissionHistory, submissionLabels } from "./status-classification";
@@ -14,7 +15,7 @@ import { useAgent, useRpc, type PluginAgentPanelProps, type PluginTimelineItemPr
 import { Icon, SettingsCard, SettingsSection, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { cancelRpc, historyPageRpc, inspectRpc, phaseLabels, releaseRpc, retryRpc, STATUS_KEY, statusSchema, type HistoryPage, type HookExecutionStatus, type Phase, type RecoveryStatus } from "../shared/contracts";
+import { cancelRpc, historyPageRpc, hookActivityRpc, inspectRpc, phaseLabels, releaseRpc, retryRpc, STATUS_KEY, statusSchema, type HistoryPage, type HookExecutionStatus, type Phase, type RecoveryStatus } from "../shared/contracts";
 
 const ACTIVE_PHASES = new Set<Phase>([
   "detected", "checking", "compact_dispatching", "compact_waiting",
@@ -131,22 +132,26 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
   const { tx } = useI18n();
   const queryClient = useQueryClient();
   const inspect = useRpc(inspectRpc);
+  const inspectActivity = useRpc(hookActivityRpc);
   const retry = useRpc(retryRpc);
   const release = useRpc(releaseRpc);
   const cancel = useRpc(cancelRpc);
   const metadata = useAgent(agentId, agent => agent.metadata?.[STATUS_KEY]);
   const statusQueryKey = ["paseo-hook-actions", "recovery-status", agentId] as const;
   const historyQueryKey = ["paseo-hook-actions", "hooks-history", agentId] as const;
+  const activityQueryKey = ["paseo-hook-actions", "hook-activity", agentId] as const;
+  const priorActivity = useRef<boolean | undefined>(undefined);
   const provisionalAck = useRef(false);
   const [actionError, setActionError] = useState<{ message: string; local: boolean } | null>(null);
   const [activeAction, setActiveAction] = useState<ActionKind | null>(null);
 
-  const commitStatus = useCallback((value: RecoveryStatus, authoritative = false, isProvisional = false) => {
+  const commitMetadata = useCallback((value: RecoveryStatus) => {
     if (value.agentId !== agentId) return;
-    queryClient.setQueryData<RecoveryStatus | undefined>(statusQueryKey, current => {
-      if (!authoritative && current && value.updatedAt < current.updatedAt) return current;
-      provisionalAck.current = isProvisional;
-      return value;
+    queryClient.setQueryData<RecoveryStatus>(statusQueryKey, current => {
+      const next = mergeStatusMetadata(current, value);
+      if (next !== current && (!current || current.incidentId !== next.incidentId ||
+          current.updatedAt !== next.updatedAt || current.phase !== next.phase)) provisionalAck.current = false;
+      return next;
     });
   }, [agentId, queryClient]);
 
@@ -156,25 +161,41 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
       const statusAtStart = queryClient.getQueryData<RecoveryStatus>(statusQueryKey);
       const value = await inspect({ agentId });
       const live = queryClient.getQueryData<RecoveryStatus>(statusQueryKey);
-      // An empty inspect gets a fresh timestamp without reading a newer journal record.
-      const provisional = value.phase === "idle";
-      if (live && live !== statusAtStart && (provisional || value.updatedAt === live.updatedAt)) return live;
-      // inspect() may fall back from a completed prompt to an older incident.
-      // Timestamps order updates within an incident, not the server's choice of incident.
-      const authoritative = live === statusAtStart && (!!value.workflowId || provisionalAck.current ||
-        (!!live && live.incidentId !== value.incidentId));
-      if (!authoritative && live && value.updatedAt < live.updatedAt) return live;
-      provisionalAck.current = false;
-      return value;
+      if (value.agentId !== agentId) {
+        if (live) return live;
+        throw new Error("Unexpected recovery status agent");
+      }
+      const { status, accepted } = resolveStatusRpc(live, statusAtStart, value, {
+        inspect: true, previousProvisional: provisionalAck.current,
+      });
+      if (accepted) provisionalAck.current = false;
+      return status;
     },
     retry: false,
     refetchOnWindowFocus: false,
   });
 
+  // Unlike a full inspect, this reads in-memory work state only. The host
+  // exposes no panel subscription for plugin timeline items in this SDK.
+  const activityQuery = useQuery({
+    queryKey: activityQueryKey,
+    queryFn: () => inspectActivity({ agentId }),
+    retry: false,
+    refetchInterval: query => query.state.status === "error" ? false : 3_000,
+    refetchIntervalInBackground: false,
+  });
+  useEffect(() => {
+    const active = activityQuery.data;
+    if (active === undefined) return;
+    const previous = priorActivity.current;
+    priorActivity.current = active;
+    if (previous !== undefined && previous !== active) void statusQuery.refetch();
+  }, [activityQuery.data, statusQuery.refetch]);
+
   useEffect(() => {
     const parsed = statusSchema.safeParse(metadata);
-    if (parsed.success) commitStatus(parsed.data);
-  }, [metadata, commitStatus]);
+    if (parsed.success) commitMetadata(parsed.data);
+  }, [metadata, commitMetadata]);
 
   const actionMutation = useMutation<RecoveryStatus, Error, { kind: ActionKind; run: () => Promise<RecoveryStatus> }, { statusAtStart?: RecoveryStatus }>({
     onMutate: ({ kind }) => {
@@ -184,15 +205,18 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
     },
     mutationFn: ({ run }) => run(),
     onSuccess: (value, { kind }, context) => {
+      if (kind !== "inspect") {
+        void queryClient.invalidateQueries({ queryKey: historyQueryKey });
+        void queryClient.invalidateQueries({ queryKey: activityQueryKey });
+      }
+      if (value.agentId !== agentId) return;
       const live = queryClient.getQueryData<RecoveryStatus>(statusQueryKey);
-      const statusAtStart = context?.statusAtStart;
       const retryAck = kind === "retry" && value.phase === "checking";
-      const provisional = value.phase === "idle" || retryAck;
-      if (live && live !== statusAtStart && (provisional || value.updatedAt === live.updatedAt)) return;
-      const authoritative = live === statusAtStart && (!!value.workflowId || (kind === "inspect" &&
-        (provisionalAck.current || (!!live && live.incidentId !== value.incidentId))));
-      commitStatus(value, authoritative, retryAck);
-      if (kind !== "inspect") void queryClient.invalidateQueries({ queryKey: historyQueryKey });
+      const { status, accepted } = resolveStatusRpc(live, context?.statusAtStart, value, {
+        inspect: kind === "inspect", previousProvisional: provisionalAck.current, retryAck,
+      });
+      if (accepted) provisionalAck.current = retryAck;
+      if (status !== live) queryClient.setQueryData(statusQueryKey, status);
     },
     onError: (err, { kind }, context) => {
       if (kind === "inspect" && queryClient.getQueryData<RecoveryStatus>(statusQueryKey) !== context?.statusAtStart) return;
@@ -208,13 +232,13 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
     : "";
   const error = actionError ? actionError.local ? tx(actionError.message) : actionError.message : queryError;
   const busy = activeAction !== null || actionMutation.isPending;
-  const canCancel = !!status && (ACTIVE_PHASES.has(status.phase) || status.phase === "awaiting_permission" || status.hookActive);
-  const hookOnly = status?.phase === "idle" && status.hookActive;
+  const hookActive = activityQuery.data ?? status?.hookActive ?? false;
+  const hookOnly = hookActive && (!status || status.phase === "idle");
   const tone = status ? phaseTone(hookOnly ? "checking" : status.phase, theme.colors) : null;
   const updatedText = status ? formatUpdatedAt(status.updatedAt) : "";
   const showStatusLoading = useDelayedFlag(!status && !error && statusQuery.isPending, 300, 500, !!error);
-  const heading = status
-    ? hookOnly ? tx("自动动作执行中") : tx(phaseLabels[status.phase])
+  const heading = hookOnly ? tx("自动动作执行中") : status
+    ? tx(phaseLabels[status.phase])
     : error
       ? tx("无法读取恢复状态")
       : showStatusLoading ? tx("正在读取恢复状态…") : tx("恢复状态");
@@ -250,7 +274,7 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
             />
             <CompactActionBtn
               label={activeAction === "cancel" ? tx("取消中…") : tx("取消自动续执行")}
-              disabled={busy || !canCancel}
+              disabled={busy}
               theme={theme}
               onPress={() => actionMutation.mutate({ kind: "cancel", run: () => cancel({ agentId }) })}
             />

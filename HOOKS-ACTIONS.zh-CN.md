@@ -101,7 +101,7 @@
 | 布尔 | equal、not_equal | exists、not_exists |
 | JSON | 无内容比较 | exists、not_exists、is_null、not_null |
 
-equal/not_equal 区分大小写；contains 忽略大小写；wildcard 仅把 * 解释为任意文本并匹配整个字符串；regex 使用 JavaScript 正则，保存时检查语法。失败错误码匹配还考虑结构化 code、JSON 包装和错误文本中的完整 token；缺失错误码不会命中 not_equal。
+equal/not_equal 区分大小写；contains 忽略大小写；wildcard 仅把 * 解释为任意文本并匹配整个字符串；regex 区分大小写，编辑和导入时校验支持的正则语法。普通分组、分支、字符类、锚点和常用量词可用，环视、反向引用和超限表达式不可用；已有不支持的条件会保留并不命中。失败错误码匹配还考虑结构化 code、JSON 包装和错误文本中的完整 token；缺失错误码不会命中 not_equal。
 
 普通比较遇到缺失、不可用、无效字段均不命中。not_exists 只匹配确认缺失；原权限请求未关联、类型错误或超限不等于不存在。exists 包含已提供的空字符串、0、false 和字段允许的 null。
 

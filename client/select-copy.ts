@@ -174,7 +174,7 @@ const operatorDescription: Record<Predicate["op"], string> = {
   not_equal: "字段有非 null 的有效值且与比较值不同；字段缺失不会自动匹配。",
   contains: "包含指定文本，忽略大小写。",
   wildcard: "使用 * 匹配任意片段，区分大小写；没有 * 时为完整文本匹配。",
-  regex: "使用 JavaScript 正则表达式；默认区分大小写。",
+  regex: "区分大小写；支持常用正则语法，不支持环视和反向引用。",
   in: "字段值等于所选值之一；多选值之间为或者关系。",
   gt: "数值严格大于比较值。", gte: "数值达到比较值即可匹配。",
   lt: "数值严格小于比较值。", lte: "数值低于或等于比较值。",
