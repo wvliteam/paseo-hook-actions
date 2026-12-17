@@ -1,3 +1,4 @@
+import { ObservationComparison } from "./observation-panel";
 import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Modal, useToast } from "@getpaseo/plugin/client/ui";
@@ -33,8 +34,8 @@ export function TargetsModal({ state, error, disabled, saving, theme, compact, c
   </Modal>;
 }
 
-export function DraftPreviewModal({ open, config, libraryReady, templates = [], sample, theme, compact, change, onOpenChange }: {
-  open: boolean; config: HookConfig; libraryReady: boolean; templates?: ActionTemplate[]; sample: RuleSample; theme: Theme; compact: boolean;
+export function DraftPreviewModal({ open, config, savedConfig, hostId, enabled = true, libraryReady, templates = [], sample, theme, compact, change, onOpenChange }: {
+  open: boolean; config: HookConfig; savedConfig?: HookConfig; hostId?: string; enabled?: boolean; libraryReady: boolean; templates?: ActionTemplate[]; sample: RuleSample; theme: Theme; compact: boolean;
   change(sample: RuleSample): void; onOpenChange(open: boolean): void;
 }) {
   const { tx } = useI18n();
@@ -46,6 +47,8 @@ export function DraftPreviewModal({ open, config, libraryReady, templates = [], 
             {tx("动作库暂不可用。启用的规则依赖已保存动作，请在动作库恢复后重新预览。")}
           </AlertBanner> :
           <DryRun config={config} templates={templates} sample={sample} change={change} theme={theme} />}
+        {open && hostId && <ObservationComparison key={hostId} hostId={hostId} savedConfig={libraryReady ? savedConfig : undefined}
+          config={config} templates={templates} enabled={enabled} theme={theme} />}
       </RuleEditorScroll>
     </Modal.Content>
   </Modal>;

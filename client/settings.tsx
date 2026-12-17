@@ -43,6 +43,8 @@ import {
 import { RuleOrderModal } from "./rule-list-views";
 import { isRuleDragDisabled, moveRuleToIndex } from "./rule-order";
 import { useRuleDrag } from "./rule-order-control";
+import { setupPriority } from "../shared/setup-priority";
+import { SetupPanel } from "./setup-panel";
 import { RulesSection } from "./rules-section";
 import { DiscardRulesModal, DraftPreviewModal, RuleImportExportModal, TargetsModal } from "./settings-modals";
 import { editableShortcutSettings, validateRuleSettings, validateShortcutChange } from "./shortcut-settings";
@@ -54,7 +56,7 @@ import { batchRules, deletedEntries, draftChanges, emptyFacets, matchesFacets, r
 import type { ExportableRulesBundle } from "./rule-import-export";
 type SettingsTab = "rules" | "actions" | "guards";
 
-export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
+export function RecoverySettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
   const { tx, locale, builtin } = useI18n();
   const settings = catalogState<typeof settingsSchema>(useSettings(preferences), viewRecovery);
   const reservedRuleIds = (settings.unavailable ?? [])
@@ -69,6 +71,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     [library.status, library.status === "ready" ? library.revision : null]);
   const targetDependenciesKnown = library.status === "ready" && !library.unavailable?.length && !settings.unavailable?.length;
   const toast = useToast();
+  const [setupRule, setSetupRule] = useState<{ id: string; hostId: string; stepId?: string }>();
   const [activeTab, setActiveTab] = useState<SettingsTab>("rules");
   const [timingCategory, setTimingCategory] = useState<RuleTimingCategory>("all");
   const draft = useRuleDraft();
@@ -242,11 +245,15 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     opacity: settings.saving ? 0.5 : 1,
   });
 
+  const setupAvailability = (state: typeof settings | typeof library) =>
+    state.status === "ready" ? (state.unavailable?.length ? "partial" : "ready") : state.status === "loading" ? "loading" : "unavailable";
+  const setupKey = `${settings.status === "ready" ? settings.revision : settings.status}:${library.status === "ready" ? library.revision : library.status}`;
   const showSettingsSkeleton = useDelayedFlag(settings.status === "loading", 300, 500, settings.status === "error" || settings.status === "invalid");
 
   if (settings.status !== "ready" || showSettingsSkeleton) {
     const isError = settings.status === "error" || settings.status === "invalid";
     return <View style={{ gap: 20 }}>
+      <SetupPanel key={host.id} revisionKey={setupKey} theme={theme} host={host} rules={setupAvailability(settings)} actions={setupAvailability(library)} disabled />
       <SettingsSection title={tx("规则配置")}><SettingsCard>
         <View style={{ padding: layout.compact ? 16 : 20, gap: 12, minHeight: 84 }} aria-busy={!isError || undefined}>
           {isError ? <>
@@ -582,6 +589,17 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const hasUnsavedChanges = draftChangeCount > 0;
   const requestCancelEditing = () => (hasUnsavedChanges ? setConfirmCancelOpen(true) : discardEditing());
 
+  const setupRuleId = setupRule?.hostId === host.id && hookDraft.hookRules.some(rule => rule.id === setupRule.id &&
+    rule.actions.some(action => action.stepId === setupRule.stepId))
+    ? setupRule.id : undefined;
+  const locateSetupRule = (id: string) => {
+    setActiveTab("rules");
+    setTimingCategory("all");
+    setStatusFilter("all");
+    setSearchQuery(id);
+    setFacets(emptyFacets);
+  };
+
   const tabOptions: Array<{ value: SettingsTab; label: string }> = [
     { value: "rules", label: `${tx("规则")} (${rulesDraft.length + hookDraft.hookRules.length})` },
     { value: "actions", label: `${tx("动作与目标")} (${templates.length + hookDraft.actionLists.length + settings.values.targets.length})` },
@@ -591,6 +609,26 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   return (
     <View onLayout={event => setScreenWidth(event.nativeEvent.layout.width)} style={{ gap: compactRules ? 16 : 20, minWidth: 0 }}>
       {executionGuards?.activationSection}
+      <SetupPanel key={host.id} revisionKey={setupKey} theme={theme} host={host} rules={setupAvailability(settings)} actions={setupAvailability(library)}
+        disabled={editingSessionActive || settings.saving || targetEdit !== null}
+        located={setupRuleId ? { id: setupRuleId, locate: () => locateSetupRule(setupRuleId) } : undefined}
+        explain={rule => {
+          const id = uniqueRuleId(rule.id, [...settings.values.rules.map(row => row.id), ...settings.values.hookRules.map(row => row.id), ...reservedRuleIds]);
+          return setupPriority(settings.values, templates, { ...rule, id }, targetDependenciesKnown);
+        }}
+        build={rule => {
+          if (editingSessionActive || settings.saving || targetEdit !== null) return;
+          const base = editableShortcutSettings(settings.values, templates);
+          const ids = new Set([...base.rules.map(row => row.id), ...base.hookRules.map(row => row.id), ...reservedRuleIds]);
+          const next = { ...rule, id: uniqueRuleId(rule.id, ids) };
+          setDraftBase({ values: base, revision: settings.revision });
+          applyDraft({ extras: { hookRules: [...base.hookRules, next], actionLists: base.actionLists, targets: base.targets } }, false, base);
+          setShowChanges(false);
+          setRulesError("");
+          setSetupRule({ id: next.id, hostId: host.id, stepId: next.actions[0].stepId });
+          locateSetupRule(next.id);
+          setIsEditing(true);
+        }} />
 
       {[settings.notice, library.notice].filter(Boolean).map(message => <AlertBanner key={message} tone="warning" theme={theme}>{message}</AlertBanner>)}
 
@@ -613,6 +651,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           visibleRules={visibleRules}
           hookRules={hookDraft.hookRules}
           visibleHookRules={visibleHookRules}
+          setupRuleId={setupRuleId}
           timingCategory={timingCategory}
           timingCounts={timingCounts}
           searchQuery={searchQuery}
@@ -779,7 +818,7 @@ export function RecoverySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         disabled={settings.saving || library.status !== "ready"} saving={savingTargetDialog} theme={theme} compact={layout.compact}
         change={targets => { if (!savingTargets.current) { setTargetError(""); setTargetEdit(current => current && { ...current, targets }); } }}
         close={() => { if (!savingTargets.current) setTargetEdit(null); }} save={() => void saveTargets()} />
-      <DraftPreviewModal open={dryOpen} libraryReady={library.status === "ready"} config={config} templates={templates} sample={sample} change={setSample} onOpenChange={setDryOpen} theme={theme} compact={layout.compact} />
+      <DraftPreviewModal open={dryOpen} hostId={host.id} enabled={settings.values.enabled} savedConfig={settings.values} libraryReady={library.status === "ready"} config={config} templates={templates} sample={sample} change={setSample} onOpenChange={setDryOpen} theme={theme} compact={layout.compact} />
       {importExportOpen && draftBase && <RuleImportExportModal
         open
         rules={rulesDraft}

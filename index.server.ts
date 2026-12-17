@@ -8,9 +8,10 @@ import { testWebhookTarget } from "./server/feedback";
 import { sessionFor } from "./server/paseo-session";
 import { Store } from "./server/store";
 import { cancelRpc, hookActivityRpc, historyRpc, historyPageRpc, userInputRpc, inspectRpc, PLUGIN_ID, preferences, releaseRpc, retryRpc, testWebhookRpc } from "./shared/contracts";
-
+import { observeRulesRpc } from "./shared/rule-observation";
 import { actionTemplates } from "./shared/action-templates";
 import { createSettingsCoordinator } from "./server/settings-state";
+import { registerSetupHealth } from "./server/setup-health";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(preferences);
@@ -18,6 +19,7 @@ export default function contribute(server: PluginServerContext) {
   const home = resolve(process.env.PASEO_HOME ?? join(homedir(), ".paseo"));
   const store = new Store(join(home, "plugin-data", PLUGIN_ID));
   const settingsState = createSettingsCoordinator(settings, library);
+  registerSetupHealth(server, settingsState);
   const readSettings = settingsState.readSettings;
   const controller = new Controller(store, readSettings);
   const hooks = controller.hooks;
@@ -38,13 +40,17 @@ export default function contribute(server: PluginServerContext) {
   });
   const remove = server.addHook("agent.turn.after", async (event, { paseo, signal: hookSignal }) => {
     if (hookSignal?.aborted) return;
+    controller.observation.turn(event);
     void hooks.runForAgent(event.agent.id, async signal => {
       await controller.connect(paseo, id => sessionWithEvents(paseo, id));
       const session = sessionWithEvents(paseo, event.agent.id);
       // A waiting recovery worker needs its terminal callback before doing any hook I/O.
       const active = controller.observeTurn(event);
+      const ticket = controller.observation.ticket(event);
+      if (active) controller.observation.recordFor(ticket, "delegated", { reasonCode: "active-recovery" });
       if (signal.aborted) return;
       const consumed = await hooks.turn(event, session, session.appendNote);
+      if (consumed && !active) controller.observation.recordFor(ticket, "delegated", { reasonCode: "consumed-by-existing-flow" });
       if (signal.aborted) return;
       void runtime.ended(event).catch(() => {});
       if (!active && !consumed && event.outcome.kind === "failed") controller.turn(event, session);
@@ -84,6 +90,11 @@ export default function contribute(server: PluginServerContext) {
       void runtime.closed(agent, archivedAt).catch(() => {});
     }),
   ];
+  server.handle(observeRulesRpc, async ({ agentId, operation }, { paseo }) => {
+    const agent = await sessionFor(paseo, agentId).snapshot().catch(() => undefined);
+    if (!agent || agent.id !== agentId || agent.background) return { state: "off" as const, startedAt: null, expiresAt: null, entries: [] };
+    return controller.observation.update(agentId, operation);
+  });
   server.handle(historyRpc, async ({ agentId, limit }, { paseo }) => {
     const session = sessionWithEvents(paseo, agentId);
     if (!hooks.hasAgentWork(agentId)) await hooks.prompts.inspect(session);

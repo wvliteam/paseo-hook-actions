@@ -79,7 +79,7 @@ function App() {
           <p>{tx("配置自动化触发条件与可复用动作，按优先级顺序执行恢复与事件响应链。")}</p>
         </div>
       </header>
-      <RecoverySettingsScreen theme={theme} layout={{ compact, platform: "web" }} host={{ id: "h5-preview", label: "H5 预览" }} />
+      <RecoverySettingsScreen theme={theme} layout={{ compact, platform: "web" }} host={{ id: "h5-preview", label: tx("H5 预览") }} />
       <footer className="preview-footer">{tx("复用插件配置页与规则编辑器；宿主控件使用 Web 适配，保存仅作用于当前浏览器。")}</footer>
     </main>
     <div id="preview-overlays" />

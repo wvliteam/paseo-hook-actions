@@ -22,6 +22,8 @@ const suites = [
   ["unified-rules-and-tabs", 10],
   ["rule-management", 11],
   ["rule-explanations", 4],
+  ["rule-observation", 3],
+  ["settings-setup", 3],
 ].map(([name, count]) => ({ name, count, file: `tests/browser/${name}.js` }));
 const requested = process.argv.slice(2);
 if (requested.length === 1 && requested[0] === "--list") {

@@ -215,8 +215,13 @@ export function evaluateRecoveryRule(rule: RecoveryRule, provider: string, error
 
 export function selectRecoveryRule(rules: readonly RecoveryRule[], provider: string, errors: readonly RuleError[],
   workspaceId?: string | null, facts: Facts = {}, budget = new RegexWorkBudget(),
+  observe?: (rule: RecoveryRule, result: ReturnType<typeof evaluateRecoveryRule>) => void,
 ) {
-  return firstRuleWithRegexBudget(rules, rule => evaluateRecoveryRule(rule, provider, errors, workspaceId, facts, budget));
+  return firstRuleWithRegexBudget(rules, rule => {
+    const result = evaluateRecoveryRule(rule, provider, errors, workspaceId, facts, budget);
+    try { observe?.(rule, result); } catch { /* Observation cannot affect rule selection. */ }
+    return result;
+  });
 }
 
 export function explainRecoveryRules(rules: RecoveryRule[], sample: RuleSample, facts: Facts = { "workspace.id": sample.workspaceId, "agent.title": sample.title, "outcome.kind": "failed", "outcome.error.code": sample.error.code }) {

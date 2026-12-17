@@ -219,9 +219,16 @@ export function evaluateHookRule(rule: HookRule, event: HookRule["event"], provi
 
 export function selectHookRule(rules: readonly HookRule[], event: HookRule["event"], provider: string, workspace?: string | null,
   facts: Facts = {}, lists: ActionList[] = [], ruleId?: string, budget = new RegexWorkBudget(),
+  observe?: (rule: HookRule, result: ReturnType<typeof evaluateHookRule>) => void,
 ) {
-  return firstRuleWithRegexBudget(rules, rule => ruleId && rule.id !== ruleId ? { matches: false } :
-    evaluateHookRule(rule, event, provider, workspace, facts, lists, budget));
+  return firstRuleWithRegexBudget(rules, rule => {
+    if (ruleId && rule.id !== ruleId) return { matches: false };
+    const result = evaluateHookRule(rule, event, provider, workspace, facts, lists, budget);
+    if (rule.event === event) {
+      try { observe?.(rule, result); } catch { /* Observation cannot affect rule selection. */ }
+    }
+    return result;
+  });
 }
 
 export function hookSkipReason(rule: HookRule, event: HookRule["event"], provider: string, workspace?: string | null, facts: Facts = {}, lists: ActionList[] = []) {

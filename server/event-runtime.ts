@@ -1,3 +1,4 @@
+import type { ObservationTicket } from "./rule-observation";
 import { isCompactAction, isSessionUpdate, ruleInScope } from "../shared/rules";
 import { performSessionUpdate } from "./feedback";
 import { randomUUID } from "node:crypto";
@@ -724,7 +725,7 @@ export class EventRuntime {
     };
     arm(state.start + Math.min(...initial) - Date.now());
   }
-  private dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, facts: Facts, parentSignal?: AbortSignal, ruleId?: string, initialRequestVersion?: string, compactReservation?: () => void) {
+  private dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, facts: Facts, parentSignal?: AbortSignal, ruleId?: string, initialRequestVersion?: string, compactReservation?: () => void, origin?: { ticket?: ObservationTicket }) {
     if (parentSignal?.aborted || this.lifetime.signal.aborted) return Promise.resolve();
     let noteOrdinal = 0;
     return this.runner.dispatch(event, agent, identity, facts, async (action, delivery, config, laneSignal, beforePermission, startSubmissionTimer) => {
@@ -808,27 +809,57 @@ export class EventRuntime {
         return "上下文已压缩";
       }
       throw new Error("此事件不支持该动作");
-    }, ruleId, sessionFor(this.api!, agent.id));
+    }, ruleId, sessionFor(this.api!, agent.id), origin);
   }
   async permission(event: RequestEvent) {
     const safeEvent = requestSnapshot(event)?.value as RequestEvent | undefined;
-    if (!safeEvent) return;
+    const observation = this.controller.observation;
+    if (!safeEvent) {
+      // Do not examine the rejected request or invoke its accessors; use
+      // only an own, ordinary agent/id value to associate the skip.
+      if (!event || typeof event !== "object" || types.isProxy(event)) return;
+      const rawAgent = Object.getOwnPropertyDescriptor(event, "agent")?.value;
+      const agentId = rawAgent && typeof rawAgent === "object" && !types.isProxy(rawAgent)
+        ? Object.getOwnPropertyDescriptor(rawAgent, "id")?.value : undefined;
+      if (typeof agentId === "string") {
+        const ticket = observation.begin(agentId, "permission");
+        observation.recordFor(ticket, "blocked", { reasonCode: "permission-projection-invalid" });
+      }
+      return;
+    }
+    const safeAgent = safeEvent.agent;
+    // The original request path is unchanged; only the observation checks that
+    // the projected source has a valid agent identifier before touching state.
+    const ticket = typeof safeAgent?.id === "string"
+      ? observation.begin(safeAgent.id, "permission", safeAgent.background ? "background" : "received") : undefined;
     const captured = captureRequest(safeEvent.request);
-    if (!captured) return;
+    if (!captured) {
+      observation.recordFor(ticket, "blocked", { reasonCode: "permission-request-invalid" });
+      return;
+    }
     const { request, requestId } = captured;
     const start = Date.now(), openAtArrival = this.openIds.get(safeEvent.agent.id);
     return this.enqueue(safeEvent.agent.id, async signal => {
       const { agent } = safeEvent;
       if (agent.background) return;
       const config = await this.reminderSettings();
-      if (config && (!config.enabled || !config.hookRules.some(r => r.enabled && isRequestLaneEvent(r.event)))) return;
+      if (config && (!config.enabled || !config.hookRules.some(r => r.enabled && isRequestLaneEvent(r.event)))) {
+        observation.recordFor(ticket, config.enabled ? "no-match" : "disabled");
+        return;
+      }
       const path = this.requestPath(agent.id, requestId);
-      if ((await readState<{ done?: boolean }>(path))?.done) return;
+      if ((await readState<{ done?: boolean }>(path))?.done) {
+        observation.recordFor(ticket, "deduplicated");
+        return;
+      }
       const facts = requestFacts(request);
       if (config) await writeAtomic(path, { agentId: agent.id, requestId, done: false, facts });
       const scheduled = await this.schedule({ agent, event: "slowRequest", id: requestId, start, facts }, false, signal, openAtArrival, !config);
-      if (!config || scheduled === "deferred") return;
-      await this.dispatch("permission", agent, requestId, facts, signal, undefined, captured.requestVersion);
+      if (!config || scheduled === "deferred") {
+        observation.recordFor(ticket, "deferred", { reasonCode: config ? "permission-schedule-deferred" : "settings-unavailable" });
+        return;
+      }
+      await this.dispatch("permission", agent, requestId, facts, signal, undefined, captured.requestVersion, undefined, { ticket });
     }, requestLane(safeEvent.agent.id, requestId));
   }
   private requestPath(agent: string, id: string) { return join(this.directory, "requests", hash(JSON.stringify([agent,id])) + ".json"); }

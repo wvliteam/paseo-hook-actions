@@ -27,6 +27,7 @@ export function RulesSection({
   visibleRules,
   hookRules,
   visibleHookRules,
+  setupRuleId,
   timingCategory,
   timingCounts,
   searchQuery,
@@ -77,6 +78,7 @@ export function RulesSection({
   rulesDraft: RecoveryRule[];
   visibleRules: Array<{ rule: RecoveryRule; index: number; steps: string[]; summary: FailureConditionSummary; regexIssue?: string }>;
   hookRules: HookRule[];
+  setupRuleId?: string;
   visibleHookRules: Array<{ rule: HookRule; index: number; steps: string[]; summary: FailureConditionSummary; issues: string[] }>;
   timingCategory: RuleTimingCategory;
   timingCounts: { all: number; failed: number; events: number; startup: number };
@@ -407,6 +409,8 @@ export function RulesSection({
     );
   };
 
+  const setupBadge = (id: string) => id === setupRuleId ?
+    <Text testID="setup-rule-highlight" style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>{tx("首条备注规则")}</Text> : null;
   const renderHookList = () => {
     if (!showHookGroup || !visibleHookRules.length) return null;
     const showHeading = timingCategory === "all" && (visibleRules.length > 0 || rulesDraft.length > 0);
@@ -419,7 +423,7 @@ export function RulesSection({
               const dimStyle = rule.enabled ? undefined : { opacity: 0.72 };
               return (
                 <View key={rule.id} ref={node => hookRuleDrag.register(rule.id, node)} collapsable={false}
-                  style={[{ borderWidth: 1, borderColor: hookRuleDrag.drag?.id === rule.id ? theme.colors.accent : theme.colors.border, borderRadius: 10, overflow: "hidden", backgroundColor: theme.colors.surface0 }, hookRuleDrag.rowStyle(rule.id, theme)]}>
+                  style={[{ borderWidth: 1, borderColor: (hookRuleDrag.drag?.id === rule.id || rule.id === setupRuleId) ? theme.colors.accent : theme.colors.border, borderRadius: 10, overflow: "hidden", backgroundColor: theme.colors.surface0 }, hookRuleDrag.rowStyle(rule.id, theme)]}>
                   <View style={{ padding: 12, gap: 10 }}>
                     <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
                       {selector(rule.id)}
@@ -429,6 +433,7 @@ export function RulesSection({
                             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{index + 1}</Text>
                           </View>
                           {ruleTitle(rule, index)}
+                          {setupBadge(rule.id)}
                         </View>
                         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingLeft: 29 }}>
                           {secondaryId(rule)}
@@ -472,7 +477,7 @@ export function RulesSection({
               const dimStyle = rule.enabled ? undefined : { opacity: 0.72 };
               return (
                 <View key={rule.id} ref={node => hookRuleDrag.register(rule.id, node)} collapsable={false}
-                  style={[{ borderTopWidth: rowIdx || dragging ? 1 : 0, borderBottomWidth: dragging ? 1 : 0, borderColor: dragging ? theme.colors.accent : theme.colors.border }, hookRuleDrag.rowStyle(rule.id, theme)]}>
+                  style={[{ borderTopWidth: rowIdx || dragging ? 1 : 0, borderBottomWidth: dragging ? 1 : 0, borderColor: dragging || rule.id === setupRuleId ? theme.colors.accent : theme.colors.border }, hookRuleDrag.rowStyle(rule.id, theme)]}>
                   <View style={table.row}>
                     {selector(rule.id)}
                     <View style={[{ flex: 1.25, minWidth: 0, gap: 4 }, dimStyle]}>
@@ -481,6 +486,7 @@ export function RulesSection({
                           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{index + 1}</Text>
                         </View>
                         {ruleTitle(rule, index)}
+                          {setupBadge(rule.id)}
                       </View>
                       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingLeft: 29 }}>
                         {secondaryId(rule)}

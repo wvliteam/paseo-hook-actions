@@ -103,14 +103,23 @@ export function useSettings(definition: { id: string }) {
 }
 
 export function useWorkspaces() { return [{ id: "preview-workspace" }]; }
-export function useWorkspace(id: string, select: (w: { title: string; name: string }) => string) {
-  return id === "preview-workspace" ? select({ title: "预览工作区", name: "预览工作区" }) : null;
+export function useWorkspace(id: string | { id: string }, select: (w: { title: string; name: string }) => string) {
+  return (typeof id === "string" ? id : id.id) === "preview-workspace" ? select({ title: "预览工作区", name: "预览工作区" }) : null;
 }
 
+export function useAgents(query?: { hosts?: readonly string[] }) {
+  return !query?.hosts || query.hosts.includes("h5-preview") ? [{ key: "preview-session", title: "Preview session", items: [{ id: "preview-session" }] }] : [];
+}
+export function useAgent(id: string, select: (a: { title: string }) => unknown) {
+  return id === "preview-session" ? select({ title: "Preview session" }) : null;
+}
 export function useRpc(contract: { name: string }) {
+  const preview = usePreviewSettings();
   return async (input: unknown) => {
     const custom = (globalThis as { __paseoPreviewRpc?: (name: string, payload: unknown) => Promise<unknown> }).__paseoPreviewRpc;
     if (custom) return custom(contract.name, input);
+    if (contract.name === "setup.health") return preview.recovery.status === "ready" ? { effective: "ready", enabled: preview.recovery.values.enabled } : { effective: "unavailable" };
+    if (contract.name === "hooks.observe-rules") return { state: "off", startedAt: null, expiresAt: null, entries: [] };
     if (contract.name === "targets.test-webhook") {
       return { ok: true, status: 200, durationMs: 42, message: "预览模式模拟测试成功（HTTP 200，耗时 42 ms）" };
     }

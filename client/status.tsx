@@ -1,3 +1,4 @@
+import { ObservationPanel } from "./observation-panel";
 import { copyToClipboard } from "./rule-files";
 import { useI18n } from "./i18n";
 import { mergeStatusMetadata, resolveStatusRpc } from "./recovery-status-state";
@@ -77,7 +78,7 @@ export function RecoveryRow({ item, theme }: PluginTimelineItemProps<RecoverySta
 type ActionKind = "inspect" | "retry" | "cancel" | "release";
 
 export function RecoveryPanel(props: PluginAgentPanelProps) {
-  return <AgentRecoveryPanel key={props.params.agentId} {...props} />;
+  return <AgentRecoveryPanel key={JSON.stringify([props.host?.id, props.params.agentId])} {...props} />;
 }
 
 function CompactActionBtn({
@@ -299,6 +300,7 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
         </View>
       </SettingsCard>
 
+      <ObservationPanel agentId={agentId} theme={theme} />
       <ExecutionHistory agentId={agentId} theme={theme} />
     </View>
   );

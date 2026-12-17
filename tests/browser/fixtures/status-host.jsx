@@ -24,7 +24,25 @@ async function readHookActivity({ agentId }) {
 }
 export const useRpc = contract => contract.name === "hooks.history" ? readHistory
   : contract.name === "hooks.history-page" ? readHistoryPage
-  : contract.name === "hooks.activity" ? readHookActivity : callRpc;
+  : contract.name === "hooks.activity" ? readHookActivity
+  : contract.name === "hooks.observe-rules" ? async input => {
+    host.observationCalls.push(input);
+    if (input.operation === "read" && host.failObservationReads > 0) {
+      host.failObservationReads--;
+      throw new Error("fixture: temporary observation read failure");
+    }
+    if (input.operation !== "read") {
+      host.observation = input.operation === "start"
+        ? { state: "active", windowId: "fixture-" + ++host.observationGeneration, startedAt: Date.now(), expiresAt: Date.now() + 60_000, entries: [] }
+        : { state: "off", startedAt: null, expiresAt: null, entries: [] };
+    }
+    if (input.operation === "read" && host.holdObservationRead) {
+      const snapshot = structuredClone(host.observation);
+      return new Promise(resolve => { host.resumeObservationRead = () => resolve(snapshot); });
+    }
+    return host.observation;
+  } : callRpc;
+export const useAgents = () => [];
 export const useWorkspaces = () => [];
 export const useWorkspace = () => null;
 export function useAgent() {
@@ -70,6 +88,10 @@ function Surface({ agentId, locale }) {
 
 export const host = {
   requests,
+  observationCalls: [],
+  observationGeneration: 0,
+  failObservationReads: 0,
+  observation: { state: "off", startedAt: null, expiresAt: null, entries: [] },
   history: [],
   hookActivity: new Map(),
   historyCalls: [],

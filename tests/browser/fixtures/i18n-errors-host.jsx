@@ -13,6 +13,7 @@ import { templateLibrarySchema } from "../../../shared/action-templates";
 // In-memory host errors exercise display boundaries without a daemon or network requests.
 export const useSettings = definition => definition.id === "recovery" ? host.recovery : host.library;
 export const useWorkspaces = () => [];
+export const useAgents = () => [];
 export const useWorkspace = () => null;
 export const useAgent = () => null;
 export const useRpc = () => async () => {
@@ -56,7 +57,7 @@ export const host = {
     let scene;
     if (kind === "settings-save") {
       this.recovery.saveError = raw;
-      scene = <RecoverySettingsScreen theme={theme} layout={layout} />;
+      scene = <RecoverySettingsScreen theme={theme} layout={layout} host={{ id: "fixture-host", label: "Fixture host" }} />;
     } else if (kind === "guard-save" || kind === "target-save") {
       this.resolveTargetSave = null;
       if (kind === "target-save") this.recovery.values = recoveryCatalog.schema.parse({ rules: [{
@@ -68,7 +69,7 @@ export const host = {
           if (!ok) this.recovery.saveError = "fixture target write rejected";
           resolve(ok);
         }; });
-      scene = <RecoverySettingsScreen theme={theme} layout={layout} />;
+      scene = <RecoverySettingsScreen theme={theme} layout={layout} host={{ id: "fixture-host", label: "Fixture host" }} />;
     } else if (kind.startsWith("library")) {
       if (kind === "library-load") this.library = { status: "error", error: raw, async reload() {} };
       if (kind === "library-save") this.library.save = async () => { throw new Error(raw); };

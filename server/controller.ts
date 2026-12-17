@@ -1,7 +1,9 @@
+import type { ObservationReasonCode } from "../shared/rule-observation";
 import { snapshotContract } from "../shared/execution-contract";
 import { correlatedFailure } from "../shared/error";
 import { canonicalType, completionFor, isModelAction } from "../shared/action-bindings";
 import { HookRunner } from "./hook-runner";
+import { RuleObservation } from "./rule-observation";
 import { isCompletePage, messageIds } from "./prompt-tracker";
 import { boundList, failureFields, renderActions, resolveFailure } from "../shared/hook-actions";
 import { runThresholdCompact } from "./compact";
@@ -86,8 +88,9 @@ export class Controller {
   private stopped = false;
   private bootstrap: Promise<void> | undefined;
   readonly hooks: HookRunner;
+  readonly observation = new RuleObservation();
   constructor(readonly store: Store, readonly settings: () => Promise<RecoverySettings>, readonly pollMs = 2000, readonly compactAbsoluteCapMs?: number) {
-    this.hooks = new HookRunner(store, settings, agent => this.busy(agent), this.compactOwned.bind(this));
+    this.hooks = new HookRunner(store, settings, agent => this.busy(agent), this.compactOwned.bind(this), { observation: this.observation });
   }
 
   private tryAcquireCompact(limit: number): (() => void) | undefined {
@@ -236,9 +239,15 @@ export class Controller {
     if (this.observeTurn(event)) return;
     if (this.stopped || event.agent.background || event.outcome.kind !== "failed") return;
     const worker = this.running.get(session.id);
-    if (worker) { worker.queued.push({ event, session }); return; }
+    if (worker) {
+      this.observation.recordFor(this.observation.ticket(event), "deferred", { reasonCode: "workflow-active" });
+      worker.queued.push({ event, session }); return;
+    }
     const pendingRetry = this.retrying.get(session.id);
-    if (pendingRetry) { pendingRetry.queued.push({ event, session }); return; }
+    if (pendingRetry) {
+      this.observation.recordFor(this.observation.ticket(event), "deferred", { reasonCode: "workflow-active" });
+      pendingRetry.queued.push({ event, session }); return;
+    }
     this.start(event, session, false);
   }
   private async publishFallbackStatus(session: Session, minUpdatedAt: number) {
@@ -362,21 +371,35 @@ export class Controller {
     try {
       const settings = await this.settings();
       const agent = await read(session.snapshot());
+      const ticket = !manual ? this.observation.ticket(event) : undefined;
+      const observe = (decision: import("../shared/rule-observation").ObservationEntry["decision"], rule?: { id: string; actionListId?: string }, reasonCode?: ObservationReasonCode) => {
+        if (this.observation.isCurrent(ticket)) this.observation.recordFor(ticket, decision, {
+          reasonCode, ...(rule && { ruleId: rule.id, revision: ruleVersion(rule, settings.actionLists) }),
+        });
+      };
       assertUsable(agent, settings);
       if (event.outcome.kind !== "failed") return;
       const evidence = correlatedFailure(event.outcome.error, agent.lastError);
       const errorCandidates = evidence.candidates;
       const facts = failureFields({ ...event.agent, turnId: event.turnId,
         error: evidence.error });
-      const decide = (current: RecoverySettings) => selectRecoveryRule(current.rules, agent.provider, errorCandidates, event.agent.workspaceId, facts);
-      if ((agent.workspaceId ?? null) !== event.agent.workspaceId) return;
-      const selection = decide(settings);
+      const decide = (current: RecoverySettings, trace = false) => selectRecoveryRule(current.rules, agent.provider,
+        errorCandidates, event.agent.workspaceId, facts, undefined, trace ? this.observation.evaluation(ticket) : undefined);
+      if ((agent.workspaceId ?? null) !== event.agent.workspaceId) {
+        observe("blocked", undefined, "workspace-mismatch");
+        return;
+      }
+      if (this.observation.isCurrent(ticket)) this.observation.backfillLimitCode(ticket, errorCandidates, agent.provider);
+      const selection = decide(settings, true);
       if (selection.status === "budget-exhausted") {
+        observe("budget-exhausted");
         reportBudget();
         return;
       }
-      if (selection.status !== "matched") return;
+      if (selection.status !== "matched") { observe("no-match"); return; }
       const matchedRule = selection.rule;
+      this.observation.lowerPriority(ticket, settings.rules, matchedRule);
+      observe("selected", matchedRule);
       const select = (current: RecoverySettings) => {
         const next = decide(current);
         return next.status === "matched" ? next.rule : undefined;
@@ -386,10 +409,11 @@ export class Controller {
       worker.feedback = feedback;
       const old = await this.store.read(session.id);
       const finishFeedback = async (key: string) => {
-        if ((!manual && old?.processed.includes(key)) || await this.hooks.hasFailureFeedback(session.id, key)) return true;
+        if ((!manual && old?.processed.includes(key)) || await this.hooks.hasFailureFeedback(session.id, key)) { observe("deduplicated", matchedRule); return true; }
         if (!feedback) return false;
         if (signal.aborted) return true;
-        await this.hooks.failed(session.id, key, event.turnId, matchedRule, settings, facts, select, (id, text) => session.appendNote(id, text), signal, session);
+        observe("started", matchedRule);
+        await this.hooks.failed(session.id, key, event.turnId, matchedRule, settings, facts, select, (id, text) => session.appendNote(id, text), signal, session, ticket);
         return true;
       };
       const turnKey = event.turnId ? hash(session.id + ":" + event.turnId) : undefined;
@@ -397,16 +421,23 @@ export class Controller {
       const proofBudget = new RegexWorkBudget();
       const matchesEvidence = (error: { code?: string; message: string }) => matchesRuleError(rule, error, agent.provider, facts, proofBudget);
       if (!feedback) {
-        assertIdle(agent);
+        try { assertIdle(agent); }
+        catch (error) { observe("blocked", matchedRule, "recovery-not-idle"); throw error; }
         if (!agent.lastError || !(matchesEvidence({ message: agent.lastError }) ||
-          (event.outcome.error.message === agent.lastError && matchesEvidence(event.outcome.error)))) return;
+          (event.outcome.error.message === agent.lastError && matchesEvidence(event.outcome.error)))) {
+          observe("blocked", matchedRule, "last-error-unverified");
+          return;
+        }
       }
       const page = await read(session.page());
       if (!isCompletePage(page, { allowNewer: true })) throw new Stop("paused", "无法定位失败时间线");
       const lastUser = userSeq(page.entries);
       if (lastUser < 0) throw new Stop("paused", "无法定位失败前的用户输入");
       const input = latestInput(page.entries);
-      if (event.turnId && inputTurnId(input, old) !== event.turnId) return;
+      if (event.turnId && inputTurnId(input, old) !== event.turnId) {
+        observe("blocked", matchedRule, "input-turn-mismatch");
+        return;
+      }
       // A verified turn already identifies the failure; only no-ID events
       // need a fallback error sequence from the timeline.
       const lastErrorSeq = event.turnId ? undefined : page.entries.findLast(entry => {
@@ -417,7 +448,10 @@ export class Controller {
         }
         return false;
       })?.seqEnd;
-      if (!event.turnId && lastErrorSeq === undefined) return;
+      if (!event.turnId && lastErrorSeq === undefined) {
+        observe("blocked", matchedRule, "last-error-unverified");
+        return;
+      }
       const key = hash(`${session.id}:${event.turnId ?? `${page.epoch}:${lastErrorSeq}:${lastUser}`}`);
       if (!turnKey && await finishFeedback(key)) return;
       const supersedesUncertain = old?.phase === "uncertain" && !!event.turnId &&
@@ -430,7 +464,9 @@ export class Controller {
         const blockedByState = old.phase === "tripped" || (!terminal.has(old.phase) && old.phase !== "uncertain");
         const blockedByUncertain = old.phase === "uncertain" && !supersedesUncertain;
         if (alreadyProcessed || blockedByState || blockedByUncertain) {
+          if (alreadyProcessed) observe("deduplicated", matchedRule);
           if (!alreadyProcessed) {
+            observe("blocked", matchedRule, blockedByUncertain ? "previous-uncertain" : old.phase === "tripped" ? "workflow-tripped" : "workflow-active");
             const summary = blockedByUncertain
               ? "此次自动恢复未开始：之前的接续结果仍待核对。为避免重复发送，没有发出新的压缩或接续请求。"
               : old.phase === "tripped"
@@ -476,17 +512,21 @@ export class Controller {
       };
       if (preflightError) {
         record.phase = limited ? "tripped" : "paused"; record.reason = preflightError; record.attempts = attempts;
-        await this.store.write(record); await session.publish(record); onPublished?.(); return;
+        await this.store.write(record); await session.publish(record); onPublished?.();
+        this.observation.recordFor(ticket, "terminal", { ruleId: matchedRule.id, result: record.phase });
+        return;
       }
       await this.store.write(record);
       void session.publish(record).catch(() => {});
       onPublished?.();
+      observe("started", matchedRule);
       worker.inbox = new Inbox(record, rule);
       await runRecovery(session, this.store, record, worker.inbox, rule, this.settings, signal, {
         selectRule: select, pollMs: this.pollMs, compactAbsoluteCapMs: this.compactAbsoluteCapMs,
         tryAcquireCompact: limit => this.tryAcquireCompact(limit),
         reserveNotification: limit => this.hooks.reserveNotificationAttempt(session.id, rule.id, limit),
       });
+      if (terminal.has(record.phase)) this.observation.recordFor(ticket, "terminal", { ruleId: matchedRule.id, result: record.phase });
     } catch (error) {
       if (!(error instanceof RegexBudgetExceeded)) throw error;
       reportBudget();
@@ -662,6 +702,7 @@ export class Controller {
     for (const worker of this.running.values()) worker.abort.abort();
   }
   async dispose() {
+    this.observation.clear();
     this.stopped = true;
     this.compactCapacityListeners.clear();
     this.disable();

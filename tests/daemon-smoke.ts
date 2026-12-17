@@ -13,6 +13,8 @@ import type { Execution } from "../shared/hook-actions";
 import { CUSTOM_METADATA_PREFIX, CUSTOM_STATUS_KEY } from "../shared/plugin-id";
 import { PLUGIN_ID, STATUS_KEY, settingsSchema, type HistoryPage } from "../shared/contracts";
 import { actionTemplates } from "../shared/action-templates";
+import { observeRulesRpc, type ObservationState } from "../shared/rule-observation";
+import { setupHealthRpc } from "../shared/setup-health";
 import { metadataNoteDelivered, stopOnClose } from "./smoke-helpers";
 
 const home = await mkdtemp(join(tmpdir(), "paseo-recovery-daemon-"));
@@ -66,6 +68,20 @@ try {
   const data = join(home, "plugin-data", "paseo-turn-limit-recovery");
   assert.ok((await readdir(data)).some(n => n.endsWith(".json")));
   console.log("PASS: real daemon hook -> native compact -> one continuation -> recovered; correct daemon home");
+  const observe = (operation: "read" | "start" | "stop") =>
+    daemon.invokePluginRpc(PLUGIN_ID, observeRulesRpc.name, { agentId: agent.id, operation }) as Promise<ObservationState>;
+  assert.deepEqual(await daemon.invokePluginRpc(PLUGIN_ID, setupHealthRpc.name, {}), { effective: "ready", enabled: true });
+  assert.deepEqual(await observe("read"), { state: "off", startedAt: null, expiresAt: null, entries: [] });
+  const observationWindow = await observe("start");
+  assert.equal(observationWindow.state, "active");
+  assert.equal(observationWindow.entries.length, 0);
+  assert.deepEqual(observationWindow.samples, []);
+  assert.ok(observationWindow.windowId);
+  assert.ok((observationWindow.expiresAt ?? 0) > (observationWindow.startedAt ?? 0));
+  const repeatedWindow = await observe("start");
+  assert.equal(repeatedWindow.expiresAt, observationWindow.expiresAt, "duplicate start must not extend the observation");
+  assert.equal(repeatedWindow.windowId, observationWindow.windowId);
+
   const saved = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string; values: unknown };
   const library = await daemon.invokePluginRpc(PLUGIN_ID, "settings.action-templates.read", {}) as { revision: string; values: unknown };
   assert.deepEqual(library.values, { definitionVersion: 1, templates: [] });
@@ -111,6 +127,27 @@ try {
   const after = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line).method);
   assert.equal(after.filter(m => m === "turn/start").length, 3, "writing the note starts zero model turns");
   console.log("PASS: renamed shortcut with new parameters -> existing success rule writes the updated note, zero additional model turns");
+  let observation: ObservationState | undefined;
+  for (let i = 0; i < 30; i++) {
+    observation = await observe("read");
+    if (observation.entries.some(e => e.event === "completed" && e.decision === "started" && e.ruleId === "success-note")) break;
+    await pause(100);
+  }
+  assert.ok(observation, "observation RPC should be readable");
+  const retainedSample = observation.samples?.find(e => e.sample?.event === "completed" && e.sample.hasTurn);
+  assert.ok(retainedSample?.correlation, "the daemon must expose an independently retained, correlated sample");
+  assert.ok(observation.entries.some(e => e.event === "completed" && e.decision === "started" && e.ruleId === "success-note" &&
+    e.correlation === retainedSample.correlation), "capturing observations must not change the live winner");
+  assert.equal(observation.windowId, observationWindow.windowId);
+  assert.doesNotMatch(JSON.stringify(observation), /Confirmed user task|RECOVERY_FIXTURE_SUCCESS|本次执行读取到更新后的动作/);
+  assert.deepEqual(await observe("stop"), { state: "off", startedAt: null, expiresAt: null, entries: [] });
+  assert.equal((await observe("read")).entries.length, 0);
+  const restartedWindow = await observe("start");
+  assert.notEqual(restartedWindow.windowId, observationWindow.windowId);
+  assert.deepEqual(restartedWindow.samples, []);
+  assert.deepEqual(await observe("stop"), { state: "off", startedAt: null, expiresAt: null, entries: [] });
+  console.log("PASS: setup health, grouped redacted samples, exactly-once hook action and observation cleanup");
+
   const ready = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
   await agent.refresh();
   assert.ok(agent.workspaceId);

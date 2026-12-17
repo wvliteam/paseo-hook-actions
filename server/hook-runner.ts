@@ -1,3 +1,4 @@
+import type { ObservationTicket, RuleObservation } from "./rule-observation";
 import { HistoryReader } from "./history-reader";
 import { HistoryMaintenance, notificationLane, NOTIFY_WINDOW_MS, type PruneOptions } from "./history-maintenance";
 import { HistoryLedger } from "./history-ledger";
@@ -47,18 +48,22 @@ export class HookRunner {
   private historyMaintenance: HistoryMaintenance;
   private historyLedger: HistoryLedger;
   readonly prompts: PromptTracker;
+  private observation?: RuleObservation;
+  private observedExecutions = new WeakMap<Execution, ObservationTicket | null>();
   constructor(
     private store: Store,
     private settings: () => Promise<RecoverySettings>,
     private busy: (agentId: string) => boolean,
     private compact?: OwnedCompact,
     options?: {
+      observation?: RuleObservation;
       readRecordFile?: (path: string) => Promise<unknown>;
       readDedupRawFile?: (path: string) => Promise<string>;
       onMaintenanceLockRetry?: (agentHash: string) => void;
       onMaintenance?: () => Promise<unknown>;
     },
   ) {
+    this.observation = options?.observation;
     this.locks = new Store(join(store.directory, "hooks", "locks"));
     this.historyReader = new HistoryReader(store, this.abort.signal, this.tasks, options?.readRecordFile);
     this.historyLedger = new HistoryLedger(options?.readDedupRawFile);
@@ -178,21 +183,31 @@ export class HookRunner {
   async turn(event: TurnEvent, session: Session, append: (id: string, text: string) => Promise<void>): Promise<boolean> {
     const agent = event.agent.id;
     if (this.abort.signal.aborted || event.agent.background) return false;
+    const ticket = this.observation?.ticket(event);
     const terminal = event.turnId ? { turnId: event.turnId, kind: event.outcome.kind, observedAt: Date.now() } : undefined;
     return this.runForAgent(agent, signal => this.serial(modelLane(agent), async () => {
       const config = await this.settings().catch(() => undefined);
-      const decide = (s: RecoverySettings) => selectHookRule(s.hookRules, "completed", event.agent.provider, event.agent.workspaceId,
-        { ...eventFields(event.agent), "turn.id": event.turnId, "outcome.kind": event.outcome.kind }, s.actionLists);
+      const decide = (s: RecoverySettings, trace = false) => selectHookRule(s.hookRules, "completed", event.agent.provider, event.agent.workspaceId,
+        { ...eventFields(event.agent), "turn.id": event.turnId, "outcome.kind": event.outcome.kind }, s.actionLists,
+        undefined, undefined, trace ? this.observation?.evaluation(ticket) : undefined);
       const select = (s: RecoverySettings) => {
         const selection = decide(s);
         return selection.status === "matched" ? selection.rule : undefined;
       };
-      const selection = config?.enabled && event.outcome.kind === "completed" ? decide(config) : undefined;
+      const selection = config?.enabled && event.outcome.kind === "completed" ? decide(config, true) : undefined;
       const rule = selection?.status === "matched" ? selection.rule : undefined;
+      if (rule && config && this.observation?.isCurrent(ticket)) this.observation.lowerPriority(ticket, config.hookRules.filter(r => r.event === "completed"), rule);
+      const observedRule = rule && this.observation?.isCurrent(ticket) ? { ruleId: rule.id, revision: ruleVersion(rule, config!.actionLists) } : undefined;
+      if (config?.enabled === false) this.observation?.recordFor(ticket, "disabled");
+      else if (selection?.status === "budget-exhausted") this.observation?.recordFor(ticket, "budget-exhausted");
+      else if (selection) this.observation?.recordFor(ticket, rule ? "selected" : "no-match", observedRule);
       // Settle earlier submissions even when their rule was subsequently removed.
       const model = await this.prompts.model(agent);
       if (event.turnId && (await readJson(this.prompts.terminalPath(agent, event.turnId)) ||
-        await this.historyLedger.isAutomatic(this.dir(agent), event.turnId))) return true;
+        await this.historyLedger.isAutomatic(this.dir(agent), event.turnId))) {
+        this.observation?.recordFor(ticket, "deduplicated", observedRule);
+        return true;
+      }
       // A disabled rule can still receive the first terminal for a recovery message.
       let candidate = !!model.pending || this.busy(agent);
       if (!candidate && !rule && event.outcome.kind === "completed") {
@@ -252,13 +267,14 @@ export class HookRunner {
       if (!config || !rule || event.outcome.kind !== "completed") return false;
       const id = hash(JSON.stringify(["completed", agent, event.turnId ?? ["unidentified", page?.epoch, page?.window.maxSeq]]));
       const path = this.path(agent, id);
-      if (await this.executionRecord(agent, id)) return false;
+      if (await this.executionRecord(agent, id)) { this.observation?.recordFor(ticket, "deduplicated", observedRule); return false; }
       const list = boundList(rule, config.actionLists);
       const actions = hookActions(rule, config.actionLists);
       const record: Execution = { schemaVersion: 3, contract: snapshotContract("completed", agent, event.turnId, rule, actions, event.agent),
         cursor: page && { epoch: page.epoch, baselineSeq: page.window.maxSeq, inputSeq: origin?.input.seqEnd }, id, ruleId: rule.id, event: "completed", source: origin ? "user" : "unknown",
         turnId: event.turnId, configHash: ruleVersion(rule, config.actionLists), actionListId: list?.id, revision: list?.revision,
         state: "skipped", reason: "", updatedAt: Date.now(), startedAt: Date.now(), steps: actions.map((a, i) => ({ stepId: stepIdentity(a, i), type: a.type, completion: completionFor(a), state: "未提交" })) };
+      this.observedExecutions.set(record, ticket ?? null);
       const save = async () => { record.updatedAt = Date.now(); await writeAtomic(path, record); };
       const skip = async (reason: string) => {
         record.state = "skipped"; record.reason = reason;
@@ -276,6 +292,7 @@ export class HookRunner {
         if (issue) return skip(issue);
         if (!actions.some(isModelAction)) {
           if (!event.turnId) return skip("缺少稳定的轮次标识");
+          this.observation?.recordFor(ticket, "started", observedRule);
           await this.executeSteps(agent, path, record, actions, facts, select, (action, delivery, current, signal) => performSessionUpdate(action, {
             session, delivery, config: current, signal, event: "completed", agentId: agent,
             workspaceId: event.agent.workspaceId, append, unsupportedMessage: "成功反馈规则包含模型动作",
@@ -292,6 +309,7 @@ export class HookRunner {
           if (settings.enabled && latest &&
               ruleVersion(latest, settings.actionLists) === record.configHash) return settings;
         };
+        this.observation?.recordFor(ticket, "started", observedRule);
         await runSuccessChain({
           session, store: this.store, tracker: this.prompts, actions: renderActions(actions, facts, "completed"),
           workspace: event.agent.workspaceId, sessionConfig: sessionConfigHash(snapshot), origin: { epoch: page.epoch, seq: origin.input.seqEnd },
@@ -316,37 +334,53 @@ export class HookRunner {
   }
 
   async dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, details: Facts,
-    perform: Perform, ruleId?: string, session?: Session) {
-    if (agent.background || this.abort.signal.aborted) return;
+    perform: Perform, ruleId?: string, session?: Session, origin?: { ticket?: ObservationTicket }) {
+    if (agent.background || this.abort.signal.aborted) {
+      if (agent.background && !origin) this.observation?.begin(agent.id, event, "background");
+      return;
+    }
+    const ticket = origin ? origin.ticket : this.observation?.begin(agent.id, event);
     const lane = isRequestLaneEvent(event) ? requestLane(agent.id, identity) : agent.id;
     return this.runForAgent(agent.id, signal => this.serial(lane, async () => {
       const config = await this.settings();
-      if (!config.enabled || signal.aborted) return;
+      if (!config.enabled || signal.aborted) {
+        if (!config.enabled) this.observation?.recordFor(ticket, "disabled");
+        return;
+      }
       const facts = { ...eventFields(agent), ...details };
-      const decide = (s: RecoverySettings) => selectHookRule(s.hookRules, event, agent.provider, agent.workspaceId, facts, s.actionLists, ruleId);
-      const selection = decide(config);
+      const decide = (s: RecoverySettings, trace = false) => selectHookRule(s.hookRules, event, agent.provider, agent.workspaceId,
+        facts, s.actionLists, ruleId, undefined, trace ? this.observation?.evaluation(ticket) : undefined);
+      const selection = decide(config, true);
       if (selection.status === "budget-exhausted") this.reportRuleBudget(session, event, agent.id, identity);
-      if (selection.status !== "matched") return;
+      if (selection.status !== "matched") {
+        this.observation?.recordFor(ticket, selection.status === "budget-exhausted" ? "budget-exhausted" : "no-match");
+        return;
+      }
       const rule = selection.rule;
+      if (!ruleId && this.observation?.isCurrent(ticket)) this.observation.lowerPriority(ticket, config.hookRules.filter(r => r.event === event), rule);
+      const observedRule = this.observation?.isCurrent(ticket) ? { ruleId: rule.id, revision: ruleVersion(rule, config.actionLists) } : undefined;
+      this.observation?.recordFor(ticket, "selected", observedRule);
       // Earlier releases keyed one timeout delivery by the original turn/request ID.
       // Honor that receipt when upgrading to per-rule escalation identities.
       const previousIdentity = event === "slowTurn" ? details["turn.id"] : event === "slowRequest" ? details["request.id"] : undefined;
       if (ruleId && typeof previousIdentity === "string") {
         const previous = await this.executionRecord(agent.id, hash(JSON.stringify([agent.id, event, previousIdentity])));
-        if (previous && previous.ruleId === rule.id) return;
+        if (previous && previous.ruleId === rule.id) { this.observation?.recordFor(ticket, "deduplicated", observedRule); return; }
       }
       const id = hash(JSON.stringify([agent.id, event, identity]));
       const path = this.path(agent.id, id);
-      if (await this.executionRecord(agent.id, id)) return;
+      if (await this.executionRecord(agent.id, id)) { this.observation?.recordFor(ticket, "deduplicated", observedRule); return; }
       const list = boundList(rule, config.actionLists);
       const actions = hookActions(rule, config.actionLists);
       const record: Execution = { schemaVersion: 3, contract: snapshotContract(event, agent.id, identity, rule, actions, agent), id, event, ruleId: rule.id, source: "event", actionListId: list?.id, revision: list?.revision,
         turnId: String(details["turn.id"] ?? "") || null, configHash: ruleVersion(rule, config.actionLists), startedAt: Date.now(), updatedAt: Date.now(),
         state: "pending", reason: "准备执行", steps: [] };
+      this.observedExecutions.set(record, ticket ?? null);
       const response = actions.find(a => a.type === "permission");
       if (response) record.permission = {
         requestId: identity, decision: response.decision, option: response.option, submission: "not_sent",
       };
+      this.observation?.recordFor(ticket, "started", observedRule);
       await this.executeSteps(agent.id, path, record, actions, facts, current => {
         const latest = decide(current);
         return latest.status === "matched" ? latest.rule : undefined;
@@ -453,6 +487,13 @@ export class HookRunner {
   }
 
   private publishExecutionStatus(session: Session | undefined, record: Execution, stateOverride?: import("../shared/contracts").HookExecutionStatus["state"]) {
+    if (session && this.observation?.isActive(session.id) && record.state !== "pending") {
+      const state = hookExecutionStatusForRecord(record, stateOverride).state;
+      const details = { ruleId: record.ruleId, revision: record.configHash, result: state };
+      const ticket = this.observedExecutions.get(record);
+      if (ticket) this.observation.recordFor(ticket, "terminal", details);
+      else if (ticket === undefined) this.observation.record(session.id, record.event, "terminal", details);
+    }
     if (!session?.publishHookExecution) return;
     publishHookExecutionSafely(session, hookExecutionStatusForRecord(record, stateOverride));
   }
@@ -488,7 +529,7 @@ export class HookRunner {
   async hasFailureFeedback(agent: string, incident: string) { return !!(await this.executionRecord(agent, incident)); }
 
   async failed(agent: string, id: string, turnId: string | null, rule: RecoveryRule, config: RecoverySettings, facts: Facts,
-    winner: (settings: RecoverySettings) => RecoveryRule | undefined, append: (id: string, text: string) => Promise<void>, signal: AbortSignal, session?: Session) {
+    winner: (settings: RecoverySettings) => RecoveryRule | undefined, append: (id: string, text: string) => Promise<void>, signal: AbortSignal, session?: Session, ticket?: ObservationTicket) {
     const path = this.path(agent, id);
     const list = boundList(rule, config.actionLists);
     const record: Execution = { schemaVersion: 3, contract: snapshotContract("failed", agent, turnId ?? id, rule, list?.actions ?? rule.actions, {
@@ -496,6 +537,7 @@ export class HookRunner {
       workspaceId: typeof facts["workspace.id"] === "string" ? facts["workspace.id"] : null }), id, event: "failed", source: "event", turnId, ruleId: rule.id, actionListId: list?.id,
       revision: list?.revision, configHash: ruleVersion(rule, config.actionLists), startedAt: Date.now(), updatedAt: Date.now(),
       state: "pending", reason: "", steps: [] };
+    this.observedExecutions.set(record, ticket ?? null);
     // The controller holds the failure journal lock across the duplicate check and dispatch.
     await this.executeSteps(agent, path, record, list?.actions ?? rule.actions, facts, winner, (action, delivery, latest, signal) => performSessionUpdate(action, {
       session, delivery, config: latest, signal, event: "failed", agentId: agent,

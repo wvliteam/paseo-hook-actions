@@ -1,0 +1,110 @@
+async page => {
+  const url = page.url();
+  const results = [];
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  const button = name => page.getByRole("button", { name, exact: typeof name === "string" });
+  const settingsModule = await page.evaluate(() => performance.getEntriesByType("resource")
+    .find(entry => new URL(entry.name).pathname.endsWith("/client/settings.tsx"))?.name);
+  if (!settingsModule) throw new Error("Open the H5 preview first");
+  const fixture = new URL("../tests/browser/fixtures/status-host.jsx", settingsModule).href;
+  const adapters = /\/(settings-store|host-ui)\.tsx(?:\?.*)?$/;
+  const harness = new URL("/observation-panel-test.html", url).href;
+  const storage = "paseo-recovery-h5-preview-v1";
+  const original = await page.evaluate(key => localStorage.getItem(key), storage);
+  try {
+    await page.route(adapters, route => route.fulfill({ contentType: "text/javascript", body: `export * from ${JSON.stringify(fixture)}` }));
+    await page.route(harness, route => route.fulfill({ contentType: "text/html", body:
+      `<div id="root"></div><script type="module">import {host} from ${JSON.stringify(fixture)}; window.host=host; host.open("test-A");</script>` }));
+    await page.goto(harness);
+    await button("开始限时观察").click({ timeout: 5000 });
+    await page.getByText("本次观察尚无记录。", { exact: true }).waitFor();
+    await page.evaluate(() => window.host.observation.entries.push({
+      id: 1, at: Date.now(), event: "completed", decision: "no-match",
+    }));
+    await button("刷新观察记录").click();
+    await page.getByText(/completed · 无符合规则/).waitFor();
+    await page.evaluate(() => { window.host.holdObservationRead = true; });
+    await page.waitForFunction(() => Boolean(window.host.resumeObservationRead));
+    await button("停止观察").click();
+    await page.getByText("未开启或已过期", { exact: true }).waitFor();
+    await page.evaluate(() => {
+      window.resumeOldWindow = window.host.resumeObservationRead;
+      window.host.holdObservationRead = false;
+    });
+    await button("开始限时观察").click();
+    await page.getByText("本次观察尚无记录。", { exact: true }).waitFor();
+    await page.evaluate(() => window.resumeOldWindow());
+    check(await page.getByText(/completed · 无符合规则/).count() === 0, "A late poll restored a stopped observation");
+    check(await page.evaluate(() => window.host.observationCalls.every(call => call.agentId === "test-A")), "Observation RPC leaked across sessions");
+    results.push({ name: "会话面板限时观察可以启动、刷新并停止，目标只限所选会话", status: "passed" });
+    await page.evaluate(() => {
+      window.host.failObservationReads = 1;
+      window.host.observation.entries = [
+        { id: 201, correlation: 42, at: Date.now(), event: "completed", decision: "selected" },
+        { id: 202, correlation: 42, at: Date.now(), event: "completed", decision: "blocked", reasonCode: "workspace-mismatch" },
+        { id: 203, at: Date.now(), event: "completed", decision: "terminal", result: "skipped" },
+      ];
+    });
+    await page.getByText("无法读取或更新观察状态，请重试。", { exact: true }).waitFor();
+    await page.getByText(/当前工作区与事件归属不一致/).waitFor();
+    check(await page.getByText(/已选中规则/).count() === 0, "The event should start collapsed");
+    check(await page.getByTestId("observation-event").count() === 2, "Two correlated rows and an unassociated terminal should form two groups");
+    await button("展开事件 #42 (2)").click();
+    await page.getByText(/#42 · 已选中规则/).waitFor();
+    check(await page.getByText(/已记录执行结果 · skipped/).count() === 1, "Unassociated terminal should remain visible");
+    results.push({ name: "短暂读取失败后自动恢复；关联事件可展开，独立终态不被归并", status: "passed" });
+    await page.unroute(adapters);
+    await page.unroute(harness);
+    await page.goto(url);
+    await page.evaluate(key => localStorage.setItem(key, JSON.stringify({ enabled: false, hookRules: ["saved-note", "draft-fallback"].map(id => ({
+      id, event: "completed", enabled: true, providers: ["*"], workspaceIds: ["preview-workspace"],
+      actions: [{ type: "note", text: "do not display the action text", stepId: "note-1" }],
+    })) })), storage);
+    await page.reload();
+    await page.evaluate(() => {
+      window.observationRequests = [];
+      const now = Date.now();
+      window.__paseoPreviewRpc = async (name, argv) => {
+        window.observationRequests.push({ name, ...argv });
+        if (name !== "hooks.observe-rules") throw Error("Unexpected RPC: " + name);
+        return { state: "active", windowId: "synthetic-observation", startedAt: now, expiresAt: now + 60_000,
+          entries: [], samples: [{ id: 20, correlation: 42, at: now, event: "completed", decision: "received",
+            sample: { event: "completed", provider: "codex", workspaceId: "preview-workspace", hasTurn: false } }] };
+      };
+    });
+    await button("编辑规则列表").click();
+    await page.getByRole("checkbox", { name: "选择规则 saved-note", exact: true }).click();
+    await button("批量停用").click();
+    await button("预览匹配").click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByText("用真实观察样本比较").waitFor();
+    await dialog.getByRole("button", { name: /^当前宿主会话[:：]/ }).click();
+    await page.getByTestId("rule-select-options").getByRole("button", { name: /Preview session/ }).click();
+    await dialog.getByRole("button", { name: "读取观察样本" }).click();
+    await dialog.getByRole("button", { name: /^观察样本（仅本会话）[:：]/ }).click();
+    await page.getByTestId("rule-select-options").getByRole("button", { name: /轮次成功/ }).click();
+    await dialog.getByText("当前已保存规则", { exact: true }).waitFor();
+    await dialog.getByText(/当前总开关已关闭，实际不会执行/).waitFor();
+    check(await dialog.getByText(/样本缺少稳定轮次标识/).count() === 2, "Both matches should disclose the runtime guard");
+    check(await dialog.getByText(/首条匹配（不保证能执行）: saved-note/).count() === 1 &&
+      await dialog.getByText(/首条匹配（不保证能执行）: draft-fallback/).count() === 1,
+      "Draft disable must change the observed comparison's winner without changing saved rules");
+    check(await page.evaluate(key => {
+      const saved = JSON.parse(localStorage.getItem(key));
+      return saved.enabled === false && saved.hookRules[0].enabled;
+    }, storage), "Observed comparison must not commit the draft or enable automatic rules");
+    check(await page.evaluate(() => window.observationRequests.length > 0 &&
+      window.observationRequests.every(r => r.operation === "read" && r.agentId === "preview-session")),
+      "Comparison should only read the explicitly selected session");
+    check(!(await dialog.innerText()).includes("do not display the action text"), "Observed comparison must not render action parameter values");
+    results.push({ name: "按当前宿主选会话，真实样本只读同时比较已保存和草稿", status: "passed" });
+    return results;
+  } finally {
+    await page.unroute(adapters);
+    await page.unroute(harness);
+    await page.goto(url);
+    await page.evaluate(({ key, previous }) => previous === null ? localStorage.removeItem(key) : localStorage.setItem(key, previous),
+      { key: storage, previous: original });
+    await page.reload();
+  }
+}

@@ -1,7 +1,9 @@
+import { setupMessages } from "./setup-messages";
 import { previewMessages } from "./preview-messages";
 
 /** Source-owned UI copy. Never translate saved configuration or provider output. */
 export const uiCatalog: Readonly<Record<string, string>> = {
+  ...setupMessages,
   ...previewMessages,
   "动作库暂不可用。启用的规则依赖已保存动作，请在动作库恢复后重新预览。": "The action library is unavailable. Enabled rules use saved actions. Preview again when the library is ready.",
   "日期或时间无效，请检查格式。": "Enter a valid date or time in the format shown.",

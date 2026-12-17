@@ -5,7 +5,7 @@ Use `npm run build:preview` to build the standalone page into `preview/dist/`.
 
 The preview imports the actual `RecoverySettingsScreen`, `RuleBuilder`, validation schemas, and expression formatter. Vite aliases React Native to React Native Web, the host settings hook to a browser-only store, and host UI controls to HTML equivalents. Native host menus and spacing can differ from these adapters.
 
-The initial data includes three example rules. Rule and settings saves use the `paseo-recovery-h5-preview-v1` localStorage key; reusable actions use `paseo-action-templates-h5-preview-v1`. No daemon connections or recovery actions run. “重置演示” / “Reset demo” restores the example settings. The toolbar switches between light and dark colors and between Simplified Chinese and English; `?lang=en` opens the English preview. Resizing the browser sets the plugin's compact layout.
+The initial data includes three example rules. Rule and settings saves use the `paseo-recovery-h5-preview-v1` localStorage key; reusable actions use `paseo-action-templates-h5-preview-v1`. The setup check and observation RPCs are simulated; no daemon connections or recovery actions run. “重置演示” / “Reset demo” restores the example settings. The toolbar switches between light and dark colors and between Simplified Chinese and English; `?lang=en` opens the English preview. Resizing the browser sets the plugin's compact layout.
 
 The target editor's Webhook test is simulated in this preview. A successful preview result does not prove that the daemon can reach a real target. Browser regressions can inject a preview-only RPC handler to exercise pending requests and late responses; that handler is accessed only by the preview adapter.
 
@@ -43,7 +43,7 @@ npm run preview:h5 -- --port 4179
 BROWSER_TEST_URL=http://127.0.0.1:4179 npm run test:browser
 ```
 
-The 17 suites contain 102 cases. Run `npm run test:browser -- --list` for the current suite names and counts.
+The 19 suites contain 108 cases. Run `npm run test:browser -- --list` for the current suite names and counts.
 
 | Suite | Cases | Coverage |
 | --- | ---: | --- |
@@ -64,6 +64,8 @@ The 17 suites contain 102 cases. Run `npm run test:browser -- --list` for the cu
 | `unified-rules-and-tabs` | 10 | Tabs and filters, creation and revision conflicts, draft changes, import validation, replacement and undo |
 | `rule-management` | 11 | Full-capacity searches, filtered batch operations, narrow screens, export and file import, renamed IDs, searchable notes, English labels, revision conflicts, timing changes, concurrent edits and live action filters |
 | `rule-explanations` | 4 | Priority conflicts, invalid references, condition failures, independent reminders and English preview labels |
+| `rule-observation` | 3 | Session-scoped observation, stop during a pending read, transient-read retry, event grouping, and read-only saved/draft comparison when automatic rules are off |
+| `settings-setup` | 3 | Effective settings and visible connection, synthetic example, first-rule highlight, and a saved rule that remains disabled |
 
 The runner creates its own browser session, runs suites sequentially because they share a page, and closes only that session in `finally`. It checks CLI errors, result format, expected case counts and every case status; a failed assertion or incomplete result makes the command exit nonzero. Each run writes raw command logs, `results.json` and `junit.xml` to `test-results/browser/`, replacing the previous run's files for the selected suites. Archive that directory before rerunning if evidence must be retained. Avoid concurrent runs in the same checkout because they share the report directory.
 
