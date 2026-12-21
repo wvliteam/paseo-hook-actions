@@ -428,12 +428,20 @@ async page => {
 
       check(await button("确认覆盖并保存").isDisabled(), "写入中的竞态刷新也应要求重新核对");
       await button("已核对最新差异").click();
+      // A fresh r2 review starts without the r1 error. Closing it must not
+      // discard the draft, and opening that new review still must not write.
+      await button("取消").click();
+      await conflictDialog.waitFor({ state: "hidden" });
+      await button("核对差异并覆盖…").click();
+      await conflictDialog.getByText(/远端修订 r2/).waitFor();
+      check(await page.evaluate(() => window.saveRevs.join(",") === "r1"), "重新打开核对弹窗不得写入");
       // Save failure at r2 preserves draft and Undo history, then retry succeeds preserving remote targets
       await page.evaluate(() => {
         window.shouldFail = true;
         window.host.recovery.save = async (values, rev) => {
           window.saveRevs.push(rev);
           if (window.shouldFail) {
+            if (window.writeFailureText.includes("\n")) throw new Error(window.writeFailureText);
             window.host.recovery.saveError = window.writeFailureText;
             return false;
           }
@@ -444,7 +452,8 @@ async page => {
       });
       const failureViewport = page.viewportSize();
       await page.setViewportSize({ width: 375, height: 420 });
-      const longSingleLine = "simulated write error " + "long-detail-".repeat(30) + "single-line-end";
+      const longSingleLine = "EACCES /tmp/hook-actions-fixture/overwrite.json rpc=settings.recovery.write " + "long-detail-".repeat(30) + "single-line-end";
+      const overwriteGuidance = "覆盖保存失败。草稿已保留。请重试；若远端有更新，请先重新核对差异。";
       for (const failureText of [longSingleLine, "simulated write error\nCancel\n" + longSingleLine + "\nlast-multiline-detail"]) {
         await page.evaluate(value => { window.writeFailureText = value; }, failureText);
         const conflictScroll = conflictDialog.getByTestId("rule-editor-scroll");
@@ -453,8 +462,14 @@ async page => {
         await button("确认覆盖并保存").click();
         const errorDetails = conflictDialog.getByTestId("rule-editor-error-details");
         await errorDetails.waitFor({ state: "visible" });
-        check((await errorDetails.textContent()).trim() === failureText, "覆盖失败时单行或多行错误必须完整保留在滚动区");
-        await page.waitForFunction(el => el.scrollTop <= 1, await conflictScroll.elementHandle());
+        check((await errorDetails.textContent()).trim() === overwriteGuidance, "SDK 返回失败或 Promise 抛错时，滚动区均应只显示覆盖重试指引");
+        if (failureText === longSingleLine) {
+          await page.waitForFunction(el => el.scrollTop <= 1, await conflictScroll.elementHandle());
+        }
+        const conflictText = await conflictDialog.textContent();
+        for (const marker of ["EACCES", "/tmp/hook-actions-fixture/", "rpc=settings.recovery.write", "last-multiline-detail"]) {
+          check(!conflictText.includes(marker), "覆盖核对弹窗不得显示原始失败详情: " + marker);
+        }
         await conflictScroll.evaluate(el => { el.scrollTop = el.scrollHeight; });
         await button("查看完整错误").click();
         check(await conflictScroll.evaluate(el => el.scrollTop) <= 1, "底栏入口必须定位到完整错误");

@@ -64,13 +64,6 @@ import type { ExportableRulesBundle } from "./rule-import-export";
 type SettingsTab = "rules" | "actions" | "guards";
 type RuleSaveFailure = { kind: "save-failure" };
 type DraftPauseProof = { base: DraftBaseSnapshot; expectedWire: string };
-type ConflictSaveAttempt = {
-  previousError: string | null;
-  sawClearedError: boolean;
-  sdkError?: string;
-  thrown?: string;
-  failed: boolean;
-};
 
 export function RecoverySettingsScreen(props: PluginSurfaceProps) {
   // A different host is a different settings and draft session, even when its
@@ -151,19 +144,9 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
     needsReview: boolean;
   } | null>(null);
   const [savingConflict, setSavingConflict] = useState(false);
-  const conflictAttempt = useRef<ConflictSaveAttempt | null>(null);
-  // Failure belongs to the attempted write, not the currently displayed revision.
-  const [conflictFailure, setConflictFailure] = useState<string | null>(null);
-  useLayoutEffect(() => {
-    const attempt = conflictAttempt.current;
-    if (!attempt) return;
-    const { status, saving, saveError } = recoveryDocument;
-    if (status === "ready" && saving && !saveError) attempt.sawClearedError = true;
-    if (!saveError || attempt.sdkError || (saveError === attempt.previousError && !attempt.sawClearedError)) return;
-    attempt.sdkError = saveError;
-    // The SDK can publish the error separately, even after the Promise settled.
-    if (attempt.failed && !attempt.thrown) setConflictFailure(saveError);
-  }, [recoveryDocument.status, recoveryDocument.saving, recoveryDocument.saveError]);
+  // Keep the fact that this conflict write failed across refreshes. SDK/transport
+  // errors remain in the host's diagnostics; the confirmation UI uses local copy.
+  const [conflictSaveFailed, setConflictSaveFailed] = useState(false);
   const editingSessionActive = isEditing || editingRule !== null || editingHook !== null || newRuleDraft !== null || importExportOpen;
   // Keep mounted editors and their locally owned input (e.g. import JSON) during
   // transient failures. The snapshot is display-only and cannot write/reset.
@@ -462,8 +445,7 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
 
   const openConflictReview = () => {
     if (!canWriteSettings || recoveryDocument.status !== "ready" || settings.saving || !revisionConflict) return;
-    conflictAttempt.current = null;
-    setConflictFailure(null);
+    setConflictSaveFailed(false);
     setConflictReview({
       revision: settings.revision,
       wire: cloneJsonConfig(recoveryDocument.values),
@@ -485,25 +467,17 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
     savingRules.current = true;
     setSavingConflict(true);
     executionGuards?.clearSaveStatus();
-    const attempt: ConflictSaveAttempt = { previousError: recoveryDocument.saveError, sawClearedError: false, failed: false };
-    conflictAttempt.current = attempt;
-    setConflictFailure(null);
-    const fail = (thrown?: string) => {
-      attempt.failed = true;
-      attempt.thrown = thrown;
-      setConflictFailure(thrown || attempt.sdkError || "");
-    };
+    setConflictSaveFailed(false);
     try {
       // Commit the exact wire document already checked and displayed for this revision.
       if (await recoveryDocument.save(conflictPlan.checkedWire, conflictReview.revision)) {
-        conflictAttempt.current = null;
         setConflictReview(null);
         setRulesError("");
         setIsEditing(false);
         toast.show(tx("更改已保存"), { variant: "success" });
-      } else fail();
-    } catch (error) {
-      fail(error instanceof Error ? error.message : undefined);
+      } else setConflictSaveFailed(true);
+    } catch {
+      setConflictSaveFailed(true);
     } finally {
       savingRules.current = false;
       setSavingConflict(false);
@@ -998,7 +972,7 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
     <View onLayout={event => setScreenWidth(event.nativeEvent.layout.width)} style={{ gap: compactRules ? 16 : 20, minWidth: 0 }}>
       {executionGuards?.activationSection}
       {!canWriteSettings && <AlertBanner tone="warning" theme={theme} action={retrySettings}>
-        {settingsReadError ? `${settingsReadError} ${settingsWriteBlocked}` : settingsWriteBlocked}
+        {!conflictReview && settingsReadError ? `${settingsReadError} ${settingsWriteBlocked}` : settingsWriteBlocked}
       </AlertBanner>}
       <SetupPanel key={host.id} revisionKey={setupKey} theme={theme} host={host} rules={setupAvailability(observedSettings)} actions={setupAvailability(library)}
         disabled={!canWriteSettings || editingSessionActive || settings.saving || targetEdit !== null}
@@ -1292,8 +1266,8 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
           comparisonKey: JSON.stringify([conflictReview.revision, conflictReview.libraryBasis]),
           needsReview: conflictReview.needsReview || (canWriteSettings && !reviewIsCurrent),
           canAcknowledge: reviewIsCurrent,
-          readUnavailable: !canWriteSettings ? (settingsReadError ? `${settingsReadError} ${settingsWriteBlocked}` : settingsWriteBlocked) : "",
-          error: conflictFailure === null ? "" : conflictFailure || tx("保存失败，请重试或取消以保留当前草稿。"),
+          readUnavailable: !canWriteSettings ? settingsWriteBlocked : "",
+          error: conflictSaveFailed ? tx("覆盖保存失败。草稿已保留。请重试；若远端有更新，请先重新核对差异。") : "",
           remoteChanges,
           plan: conflictPlan,
         } : null}
@@ -1302,8 +1276,7 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
         compact={layout.compact}
         onClose={() => {
           if (savingRules.current || settings.saving || savingConflict) return;
-          conflictAttempt.current = null;
-          setConflictFailure(null);
+          setConflictSaveFailed(false);
           setConflictReview(null);
         }}
         onAcknowledge={acknowledgeConflictReview}

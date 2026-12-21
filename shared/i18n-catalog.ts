@@ -1504,7 +1504,7 @@ export const uiCatalog: Readonly<Record<string, string>> = {
   "调整列表顺序": "Reorder list",
   "修改并调整列表顺序": "Edit & reorder list",
   "覆盖修改并调整列表顺序": "Overwrite & reorder list",
-  "保存失败，请重试或取消以保留当前草稿。": "Save failed. Retry or cancel to keep your local draft.",
+  "覆盖保存失败。草稿已保留。请重试；若远端有更新，请先重新核对差异。": "Could not save the overwrite. Your draft is kept. Try again, or review the differences first if the remote settings changed.",
   "存在外部更新冲突，请核对差异并覆盖或放弃草稿": "External update conflict—review overwrite differences or discard draft",
   "核对覆盖": "Review overwrite",
   "放弃（快捷入口）": "Discard (quick action)",

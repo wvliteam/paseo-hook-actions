@@ -529,8 +529,8 @@ export function RevisionConflictModal({
     </View>
   );
 
-  // The SDK message is external text; only the locally generated validation reason is translated.
-  const rawConflictError = state ? [...new Set([state.error, formatConflictValidationError(state.plan, builtin)].filter(Boolean))].join("\n") : "";
+  // Combine the localized retry guidance with locally generated validation details.
+  const conflictError = state ? [...new Set([state.error, formatConflictValidationError(state.plan, builtin)].filter(Boolean))].join("\n") : "";
 
   return (
     <Modal title={tx("核对冲突并确认覆盖")} open={!!state} onOpenChange={open => { if (!open && !saving) onClose(); }}>
@@ -540,14 +540,14 @@ export function RevisionConflictModal({
             key={state.comparisonKey}
             theme={theme}
             compact={compact}
-            errorDetails={rawConflictError}
+            errorDetails={conflictError}
             footer={
               <RuleFooter
                 theme={theme}
                 bordered={false}
                 tone="danger"
                 label={saving ? tx("正在保存…") : tx("确认覆盖并保存")}
-                error={rawConflictError}
+                error={conflictError}
                 disabled={saving || state.needsReview || !!state.readUnavailable || !!state.plan.validationError}
                 cancelDisabled={saving}
                 onCancel={onClose}

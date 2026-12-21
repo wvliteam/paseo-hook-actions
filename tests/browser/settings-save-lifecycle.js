@@ -17,12 +17,20 @@ async page => {
   const redo = button("重做更改", bar);
   const discard = button("放弃", bar);
   const observation = "local fixture: settings unavailable while saving";
-  const rejected = "local fixture: overwrite denied by storage";
+  const rejected = "EACCES: overwrite denied at /tmp/hook-actions-fixture/overwrite.json rpc=settings.recovery.write";
+  const conflictFailureGuidance = "覆盖保存失败。草稿已保留。请重试；若远端有更新，请先重新核对差异。";
+  const readBlocked = "规则设置暂不可用，已保留编辑内容，恢复后才能保存。";
   const storageFailure = "EACCES: permission denied, /tmp/hook-actions-fixture/recovery.json requestType=plugin.rpc.invoke.request";
   const saveGuidance = "草稿已保留，请重试保存。";
   const pauseGuidance = "未能确认自动规则已暂停。请核对开关状态后重试。";
   const opaque = { id: "save-future", definitionVersion: 3, opaqueFields: { values: [null, false, 0, { name: "未识别" }] } };
   const check = (condition, message) => { if (!condition) throw new Error(message); };
+  const checkNoConflictErrorDetails = async () => {
+    const content = await page.locator("body").textContent();
+    for (const marker of ["EACCES", "/tmp/hook-actions-fixture/", "rpc=settings.recovery.write", "requestType=plugin.rpc.invoke.request"]) {
+      check(!content.includes(marker), "覆盖保存不可显示底层异常、路径或 RPC 细节: " + marker);
+    }
+  };
   const checked = rule => rule.getAttribute("aria-checked");
   const waitForCalls = count => page.waitForFunction(expected => window.saveLifecycle.calls.length === expected, count);
   const calls = () => page.evaluate(() => window.saveLifecycle.calls);
@@ -245,7 +253,7 @@ async page => {
       await bar.waitFor({ state: "hidden" });
     });
 
-    await run("冲突覆盖保存期间断读且写入失败时保留冲突弹窗与失败详情，恢复后可重试", async () => {
+    await run("冲突覆盖保存失败只显示安全指引，恢复到同一修订后可重试", async () => {
       await boot();
       await button("编辑规则列表").click();
       await toggle("save-a").click();
@@ -259,14 +267,16 @@ async page => {
       await transition("outage");
       await settle(0, false);
       check(await dialog.isVisible(), "冲突覆盖在断读中失败时不得静默关闭弹窗");
-      await dialog.getByText(new RegExp(observation)).first().waitFor({ state: "visible" });
+      await dialog.getByText(readBlocked, { exact: true }).waitFor({ state: "visible" });
+      check(!(await page.locator("body").innerText()).includes(observation), "冲突核对期间不可显示 SDK 断读原文");
       check(await dialog.getByText(/远端配置在确认前已再次更新/).count() === 0, "断读期间不得误报远端已再次更新");
-      await dialog.getByTestId("rule-editor-error-details").getByText(/保存失败，请重试或取消以保留当前草稿/).waitFor({ state: "visible" });
+      await dialog.getByTestId("rule-editor-error-details").getByText(conflictFailureGuidance, { exact: true }).waitFor({ state: "visible" });
       check(await confirmBtn.isDisabled(), "断读期间必须禁用确认覆盖按钮");
       await page.evaluate(message => window.saveLifecycle.publishOutageSaveError(message), rejected);
-      await dialog.getByTestId("rule-editor-error-details").getByText(rejected, { exact: true }).waitFor();
+      await dialog.getByTestId("rule-editor-error-details").getByText(conflictFailureGuidance, { exact: true }).waitFor();
+      await checkNoConflictErrorDetails();
       await transition("recover");
-      await dialog.getByText(new RegExp(observation)).first().waitFor({ state: "hidden" });
+      await dialog.getByText(readBlocked, { exact: true }).waitFor({ state: "hidden" });
       check(await confirmBtn.isEnabled(), "恢复到同一修订后应重新允许重试确认覆盖");
       await confirmBtn.click();
       await waitForCalls(2);
@@ -277,7 +287,7 @@ async page => {
       await bar.waitFor({ state: "hidden" });
     });
 
-    await run("覆盖失败的精确原因在恢复到 R2 后仍可读，旧授权不能写 R2", async () => {
+    await run("覆盖失败保留安全指引；恢复到 R2 后须重新核对，取消保留草稿", async () => {
       await boot();
       await button("编辑规则列表").click();
       await toggle("save-a").click();
@@ -289,9 +299,10 @@ async page => {
       await waitForCalls(1);
       await transition("outage");
       await page.evaluate(message => window.saveLifecycle.publishOutageSaveError(message), rejected);
-      await dialog.getByText(new RegExp(observation)).first().waitFor();
+      await dialog.getByText(readBlocked, { exact: true }).waitFor();
       await settle(0, false);
-      await dialog.getByTestId("rule-editor-error-details").getByText(rejected, { exact: true }).waitFor();
+      await dialog.getByTestId("rule-editor-error-details").getByText(conflictFailureGuidance, { exact: true }).waitFor();
+      await checkNoConflictErrorDetails();
       await transition("recover");
       await page.evaluate(() => {
         const host = window.host;
@@ -301,8 +312,15 @@ async page => {
         host.setLanguage("zh-CN");
       });
       await dialog.getByText(/远端修订 first-r2/).waitFor();
-      await dialog.getByTestId("rule-editor-error-details").getByText(rejected, { exact: true }).waitFor();
+      await dialog.getByTestId("rule-editor-error-details").getByText(conflictFailureGuidance, { exact: true }).waitFor();
+      await checkNoConflictErrorDetails();
       check(await confirmBtn.isDisabled() && (await calls()).length === 1, "R2 须重新核对，不能自动写入");
+      await page.evaluate(() => window.host.setLanguage("en"));
+      const enDialog = page.getByRole("dialog", { name: "Review conflicts and confirm overwrite" });
+      await enDialog.getByTestId("rule-editor-error-details").getByText("Could not save the overwrite. Your draft is kept. Try again, or review the differences first if the remote settings changed.", { exact: true }).waitFor();
+      await page.evaluate(() => window.host.setLanguage("zh-CN"));
+      await button("已核对最新差异", dialog).click();
+      check(await confirmBtn.isEnabled() && (await calls()).length === 1, "明确重新核对后可重试，但不得自动保存");
       await button("取消", dialog).click();
       check(await undo.isEnabled() && await checked(toggle("save-a")) === "false", "保存失败后取消保留 Undo 和草稿");
     });
