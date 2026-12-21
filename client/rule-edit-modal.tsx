@@ -41,7 +41,7 @@ function RuleEditorModal({ title, theme, open, onClose, onBack, children }: {
   onBack(): void;
   children: ReactNode;
 }) {
-  const { locale, tx } = useI18n();
+  const { locale } = useI18n();
   // Paseo's host portal restores its own contexts, not plugin-local contexts.
   const content = <UiLocaleProvider locale={locale}>{children}</UiLocaleProvider>;
 
@@ -57,6 +57,8 @@ function RuleEditorModal({ title, theme, open, onClose, onBack, children }: {
   // for the Android IME where the host allows it. Avoid the keyboard explicitly
   // on edge-to-edge Android, where the dialog can keep its full window height.
   const colors = theme.colors;
+  // This dismisses a dialog; the shared “关闭” catalog entry names a switch state (Off).
+  const closeLabel = locale === "en" ? "Close" : "关闭";
   const scrim = withAlpha(isDarkSurface(colors.surface0) ? colors.surface0 : colors.foreground, 0.45);
   return <NativeModal accessibilityLabel={title} visible={open} transparent animationType="fade" onRequestClose={onBack}>
     <KeyboardAvoidingView behavior="height" style={{ flex: 1, justifyContent: "flex-end", alignItems: "center" }}>
@@ -67,7 +69,7 @@ function RuleEditorModal({ title, theme, open, onClose, onBack, children }: {
         <View style={{ flexShrink: 0, minHeight: 52, paddingHorizontal: 16, flexDirection: "row", alignItems: "center",
           gap: 8, borderBottomWidth: 1, borderBottomColor: colors.border }}>
           <Text accessibilityRole="header" style={{ flex: 1, color: colors.foreground, fontSize: 17, fontWeight: "600" }}>{title}</Text>
-          <Pressable accessibilityRole="button" accessibilityLabel={tx("关闭")} onPress={onClose}
+          <Pressable accessibilityRole="button" accessibilityLabel={closeLabel} onPress={onClose}
             style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}>
             <Icon name="X" size={18} color={colors.foregroundMuted} />
           </Pressable>

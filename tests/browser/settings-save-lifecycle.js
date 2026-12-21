@@ -390,6 +390,8 @@ async page => {
         const dialog = page.getByRole("dialog", { name: "Edit rule", exact: true });
         await edit.click();
         await dialog.waitFor();
+        const close = button("Close", dialog);
+        check(await close.count() === 1, "Android 规则弹窗的英文关闭按钮必须读作 Close，而不是开关 Off");
         await page.keyboard.press("Escape"); // RN Web emits the same Modal onRequestClose callback.
         await dialog.waitFor({ state: "hidden" });
         await edit.click();
@@ -401,6 +403,10 @@ async page => {
         await dialog.getByTestId("modal-discard-confirm").waitFor();
         await button("Keep editing", dialog).click();
         check(await name.inputValue() === "Local rule title", "继续编辑须保留本地名称");
+        await close.click();
+        await dialog.getByTestId("modal-discard-confirm").waitFor();
+        await button("Keep editing", dialog).click();
+        check(await name.inputValue() === "Local rule title", "标题栏关闭按钮也须保护未提交的规则名称");
         await name.fill("");
         const enabled = dialog.getByRole("checkbox", { name: "Enable rule", exact: true });
         await enabled.click();
@@ -410,7 +416,11 @@ async page => {
         await dialog.waitFor({ state: "hidden" });
         await edit.click();
         check(await enabled.isChecked() && (await calls()).length === 0, "已确认丢弃的弹窗改动不得写宿主");
-        await page.keyboard.press("Escape");
+        await page.evaluate(() => window.host.setLanguage("zh-CN"));
+        const zhDialog = page.getByRole("dialog", { name: "编辑规则", exact: true });
+        const zhClose = button("关闭", zhDialog);
+        await zhClose.click();
+        await zhDialog.waitFor({ state: "hidden" });
       } finally {
         if (original) await page.setViewportSize(original);
       }
