@@ -9,20 +9,47 @@ export function pointerInWindow(point: PointerCoordinates) {
   return { x: point.clientX ?? point.pageX - (target?.scrollX ?? 0), y: point.clientY ?? point.pageY - (target?.scrollY ?? 0) };
 }
 
+type EscapeKeyHandler = (event: { key: string; preventDefault(): void; stopPropagation(): void }) => void;
+type EscapeWindow = {
+  addEventListener(type: "keydown", handler: EscapeKeyHandler, capture: boolean): void;
+  removeEventListener(type: "keydown", handler: EscapeKeyHandler, capture: boolean): void;
+};
+
+const escapeStack: Array<{ dismiss: () => void; layer: "overlay" | "base" }> = [];
+let attachedEscapeWindow: EscapeWindow | null = null;
+
+const handleStackedEscape: EscapeKeyHandler = event => {
+  if (event.key !== "Escape" || escapeStack.length === 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  for (let i = escapeStack.length - 1; i >= 0; i--) {
+    if (escapeStack[i].layer === "overlay") {
+      escapeStack[i].dismiss();
+      return;
+    }
+  }
+  escapeStack[escapeStack.length - 1].dismiss();
+};
+
 // Keep DOM-only behavior isolated so the same editor remains safe on native.
-export function onEscape(dismiss: () => void) {
+// Uses a LIFO stack so the topmost active overlay/prompt handles Escape exclusively.
+export function onEscape(dismiss: () => void, layer: "overlay" | "base" = "base") {
   if (Platform.OS !== "web") return () => {};
-  type KeyHandler = (event: { key: string; preventDefault(): void; stopPropagation(): void }) => void;
-  const target = (globalThis as unknown as { window?: {
-    addEventListener(type: "keydown", handler: KeyHandler, capture: boolean): void;
-    removeEventListener(type: "keydown", handler: KeyHandler, capture: boolean): void;
-  } }).window;
-  const handle: KeyHandler = event => {
-    if (event.key !== "Escape") return;
-    event.preventDefault();
-    event.stopPropagation();
-    dismiss();
+  const target = (globalThis as unknown as { window?: EscapeWindow }).window;
+  if (!target) return () => {};
+  const entry = { dismiss, layer };
+  escapeStack.push(entry);
+  if (attachedEscapeWindow !== target) {
+    attachedEscapeWindow?.removeEventListener("keydown", handleStackedEscape, true);
+    target.addEventListener("keydown", handleStackedEscape, true);
+    attachedEscapeWindow = target;
+  }
+  return () => {
+    const index = escapeStack.lastIndexOf(entry);
+    if (index >= 0) escapeStack.splice(index, 1);
+    if (escapeStack.length === 0 && attachedEscapeWindow) {
+      attachedEscapeWindow.removeEventListener("keydown", handleStackedEscape, true);
+      attachedEscapeWindow = null;
+    }
   };
-  target?.addEventListener("keydown", handle, true);
-  return () => target?.removeEventListener("keydown", handle, true);
 }

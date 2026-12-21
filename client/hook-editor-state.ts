@@ -1,3 +1,4 @@
+import { cloneJsonConfig } from "../shared/clone-json-config";
 import { eventNames } from "../shared/event-catalog";
 import type { HookAction, HookRule } from "../shared/hook-actions";
 import { uniqueRuleId, type RulePreset } from "../shared/rule-presets";
@@ -109,7 +110,7 @@ export function duplicateHookRuleEntry(
   if (!source) return null;
   const existingIds = collectRuleIds(recoveryRules, hookRules, reservedRuleIds);
   const copy: HookRule = {
-    ...structuredClone(source),
+    ...cloneJsonConfig(source),
     id: uniqueRuleId(`${source.id}-copy`, existingIds),
     enabled: false,
   };
@@ -190,6 +191,6 @@ export function undoDeletedHookRule(
 }
 
 export function detachShortcutStep(action: HookAction, stepId: string): HookAction {
-  const { shortcutId: _detached, ...inline } = structuredClone(action);
+  const { shortcutId: _detached, ...inline } = cloneJsonConfig(action);
   return { ...inline, stepId };
 }

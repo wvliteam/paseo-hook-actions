@@ -1,3 +1,5 @@
+import { hasIndependentThresholds } from "../shared/event-catalog";
+import { serializeDirtySnapshot } from "./config-snapshot";
 import type { HookRule, ActionList } from "../shared/hook-actions";
 import type { RecoveryRule } from "../shared/rules";
 import { canonicalType } from "../shared/action-bindings";
@@ -47,18 +49,63 @@ export function deletedEntries<T extends ManagedRule>(rules: T[], ids: ReadonlyS
   return rules.flatMap((rule, index) => ids.has(rule.id) ? [{ rule, index }] : []).reverse();
 }
 
-export function draftChanges(before: ExportableRulesBundle, after: ExportableRulesBundle) {
-  const changes: { id: string; group: keyof ExportableRulesBundle; kind: "added" | "removed" | "changed" | "moved" | "changedAndMoved" }[] = [];
-  for (const group of ["rules", "hookRules", "actionLists"] as const) {
-    const previous = new Map(before[group].map((entry, index) => [entry.id, { entry, index }] as const));
-    after[group].forEach((entry, index) => {
-      const old = previous.get(entry.id);
-      if (!old) changes.push({ group, id: entry.id, kind: "added" });
-      else if (JSON.stringify(old.entry) !== JSON.stringify(entry)) changes.push({ group, id: entry.id, kind: old.index !== index ? "changedAndMoved" : "changed" });
-      else if (old.index !== index) changes.push({ group, id: entry.id, kind: "moved" });
-      previous.delete(entry.id);
-    });
-    for (const id of previous.keys()) changes.push({ group, id, kind: "removed" });
+type RuleGroup = keyof ExportableRulesBundle;
+type Entry = { id: string; event?: unknown };
+export type ChangeKind = "added" | "removed" | "changed" | "moved" | "changedAndMoved"
+  | "listMoved" | "changedAndListMoved";
+
+export function sharesPriority(group: RuleGroup, left: Entry, right: Entry) {
+  if (group === "rules") return true;
+  if (group === "actionLists") return false;
+  // An opaque rule without a readable event may still compete with either neighbor.
+  if (typeof left.event !== "string" || typeof right.event !== "string") return true;
+  if (hasIndependentThresholds(left.event)) return false;
+  return left.event === right.event;
+}
+
+export function collectionChanges(group: RuleGroup, before: readonly Entry[], after: readonly Entry[]) {
+  const changes: { group: RuleGroup; id: string; kind: ChangeKind }[] = [];
+  const originals = new Map(before.map((entry, index) => [entry.id, { entry, index }]));
+  const survivingIds = new Set(after.map(entry => entry.id));
+
+  // Compare surviving pairs. A new or deleted neighbor only shifts the index.
+  for (const [position, entry] of after.entries()) {
+    const { id } = entry;
+    const original = originals.get(id);
+    if (!original) {
+      changes.push({ group, id, kind: "added" });
+      continue;
+    }
+    const changed = serializeDirtySnapshot(original.entry) !== serializeDirtySnapshot(entry);
+    let moved = false;
+    let priorityChanged = false;
+    for (const [neighborPosition, neighbor] of after.entries()) {
+      const previous = originals.get(neighbor.id);
+      if (!previous || neighbor.id === id) continue;
+      const wasLater = previous.index > original.index;
+      const nowLater = neighborPosition > position;
+      if (wasLater === nowLater) continue;
+      moved = true;
+      if (sharesPriority(group, entry, neighbor) && sharesPriority(group, original.entry, previous.entry)) {
+        priorityChanged = true;
+        break;
+      }
+    }
+    if (priorityChanged) {
+      changes.push({ group, id, kind: changed ? "changedAndMoved" : "moved" });
+    } else if (moved) {
+      changes.push({ group, id, kind: changed ? "changedAndListMoved" : "listMoved" });
+    } else if (changed) {
+      changes.push({ group, id, kind: "changed" });
+    }
+  }
+  for (const id of originals.keys()) {
+    if (!survivingIds.has(id)) changes.push({ group, id, kind: "removed" });
   }
   return changes;
+}
+
+export function draftChanges(before: ExportableRulesBundle, after: ExportableRulesBundle) {
+  const groups = ["rules", "hookRules", "actionLists"] as const;
+  return groups.flatMap(group => collectionChanges(group, before[group], after[group]));
 }

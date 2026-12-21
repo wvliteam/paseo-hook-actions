@@ -4,6 +4,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PanResponder, Platform, Pressable, View, type ViewStyle } from "react-native";
 import { ruleDropTarget, type RuleFrame } from "./rule-order";
+import { settingsTableActionSize } from "./settings-table";
 import { isHovered, withAlpha } from "./ui-primitives";
 
 type Drag = { id: string; offset: number; targetId: string; after: boolean; frames: RuleFrame[] };
@@ -127,6 +128,7 @@ type HandleProps = {
   total: number;
   disabled: boolean;
   active: boolean;
+  compact?: boolean;
   theme: PluginSurfaceProps["theme"];
   onChoosePosition(): void;
   onStart(): boolean;
@@ -189,12 +191,13 @@ export function RuleOrderHandle(props: HandleProps) {
     });
   }, []);
   // Only the handle owns the touch gesture; scrolling elsewhere stays host-owned.
+  const position = tx("列表位置 {{p0}}，共 {{p1}} 条规则", { p0: props.index + 1, p1: props.total });
   const webStyle = Platform.OS === "web" ? ({ touchAction: "none", userSelect: "none", cursor: props.disabled ? "default" : props.active ? "grabbing" : "grab" } as unknown as ViewStyle) : undefined;
   return <View {...responder.panHandlers} style={webStyle}>
     <Pressable accessibilityRole="button" accessibilityLabel={tx("调整规则顺序 ") + props.id}
-      accessibilityHint={tx("长按并上下拖动排序；轻点选择匹配优先级")} accessibilityState={{ disabled: props.disabled, selected: props.active }}
-      accessibilityValue={{ text: `匹配优先级 ${props.index + 1}，共 ${props.total} 条规则` }}
-      aria-selected={props.active} aria-disabled={props.disabled} aria-valuetext={tx("匹配优先级 {{p0}}，共 {{p1}} 条规则", { p0: props.index + 1, p1: props.total })}
+      accessibilityHint={tx("长按并上下拖动排序，轻点选择列表位置")} accessibilityState={{ disabled: props.disabled, selected: props.active }}
+      accessibilityValue={{ text: position }}
+      aria-selected={props.active} aria-disabled={props.disabled} aria-valuetext={position}
       disabled={props.disabled} onPress={event => {
         const detail = (event.nativeEvent as typeof event.nativeEvent & { detail?: number }).detail;
         if (!latest.current.disabled && (!suppressClick.current || detail === 0)) latest.current.onChoosePosition();
@@ -202,9 +205,10 @@ export function RuleOrderHandle(props: HandleProps) {
       }}
       style={state => {
         const hovered = isHovered(state);
+        const size = settingsTableActionSize(props.compact);
         return {
-          width: 36,
-          height: 36,
+          width: size,
+          height: size,
           alignItems: "center",
           justifyContent: "center",
           borderRadius: 8,

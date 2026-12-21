@@ -72,6 +72,9 @@ function PreviewModal({ title, open, onOpenChange, children }: ModalProps) {
       preferred.focus();
     }
     const handleKeyDown = (event: KeyboardEvent) => {
+      // A target dialog can open above a rule editor. Only the top dialog owns Escape and Tab.
+      const dialogs = document.querySelectorAll("#preview-overlays [role=dialog]");
+      if (dialog !== dialogs.item(dialogs.length - 1)) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();

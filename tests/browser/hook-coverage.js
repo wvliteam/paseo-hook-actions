@@ -19,10 +19,15 @@ async page => {
   await btn(targets, "登记目标").click();
   await box(targets, "目标标识").fill("hook");
   await box(targets, "服务地址（HTTP/HTTPS）").fill("https://example.com/hook");
+  await btn(targets, "请求头：JSON 源码").click();
   await box(targets, "请求头（JSON）").fill("{");
   await btn(targets, "保存目标").click();
   if (!await targets.isVisible()) throw new Error("invalid target JSON was silently saved");
   await box(targets, "请求头（JSON）").fill('{"Authorization":{"env":"HOOK_TOKEN"}}');
+  await btn(targets, "请求头：可视化表单").click();
+  if (await box(targets, "请求头名称 1").inputValue() !== "Authorization" || await box(targets, "请求头环境变量名 1").inputValue() !== "HOOK_TOKEN") {
+    throw new Error("headers did not sync into visual key-value form");
+  }
   await pick(targets, "请求方法", "PUT");
   await box(targets, "请求超时（毫秒）").fill("1500");
   await box(targets, "请求体（JSON，可选）").fill('{"content":"{{text}}"}');
@@ -40,10 +45,21 @@ async page => {
   await box(targets, "目标标识").nth(1).fill("local");
   await pick(targets, "MCP 传输方式", "进程通信");
   await box(targets, "MCP 启动命令").fill("node");
-  await box(targets, "启动参数（JSON 数组）").fill('["server.mjs"]');
-  await box(targets, "进程环境变量（JSON）").fill('{"TOKEN":{"env":"MCP_TOKEN"}}');
-  await btn(targets, "始终加载: 使用宿主默认").waitFor();
-  await pick(targets, "始终加载", "开启");
+  await btn(targets, "添加启动参数").click();
+  await box(targets, "启动参数 1").fill("server.mjs");
+  await btn(targets, "添加环境变量").click();
+  await box(targets, "环境变量名 1").fill("TOKEN");
+  await targets.getByRole("radiogroup", { name: "进程环境变量 1：值模式" }).getByRole("radio", { name: "环境变量", exact: true }).click();
+  await box(targets, "引用环境变量名 1").fill("MCP_TOKEN");
+  const alwaysLoad = targets.getByRole("radiogroup", { name: "始终加载" });
+  const alwaysLoadOption = name => alwaysLoad.getByRole("radio", { name, exact: true });
+  const hostDefault = alwaysLoadOption("使用宿主默认");
+  await hostDefault.waitFor();
+  if (!await hostDefault.isChecked()) throw new Error("alwaysLoad 应默认使用宿主配置");
+  await alwaysLoadOption("开启").waitFor();
+  await alwaysLoadOption("关闭").waitFor();
+  await hostDefault.press("ArrowRight");
+  if (!await alwaysLoadOption("开启").isChecked()) throw new Error("方向键未切换 alwaysLoad");
   await btn(targets, "保存目标").click();
   await targets.waitFor({ state: "hidden" });
   saved = await page.evaluate(k => JSON.parse(localStorage.getItem(k)), key);
@@ -51,7 +67,7 @@ async page => {
   for (const [option, expected] of [["关闭", false], ["使用宿主默认", undefined]]) {
     await openTab(/^动作与目标 /);
     await btn(page, "通知与 MCP").click();
-    await pick(targets, "始终加载", option);
+    await alwaysLoadOption(option).click();
     await btn(targets, "保存目标").click();
     await targets.waitFor({ state: "hidden" });
     await page.reload();
@@ -64,6 +80,7 @@ async page => {
   await btn(page, "新增规则").click();
   const rule = page.getByRole("dialog", { name: "新增规则" });
   await pick(rule, "触发时机", "轮次开始时");
+  await btn(rule, "规则标识与备注").click();
   await box(rule, "规则标识").fill("typed-custom");
   await btn(rule, "添加匹配条件").click();
   await pick(rule, "字段", "自定义元数据字段…");

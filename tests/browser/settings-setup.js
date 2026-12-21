@@ -6,18 +6,37 @@ async page => {
   const check = (value, message) => { if (!value) throw new Error(message); };
   const prefs = { enabled: false, rules: [], hookRules: [], targets: [], actionLists: [] };
   const read = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+  const connection = page.getByText("Paseo 中的连接：H5 预览", { exact: true });
+  const unchecked = page.getByText("尚未检查 daemon", { exact: true });
+  const connectionStep = page.getByText("步骤 1：核对连接与 daemon 状态", { exact: true });
+  const noteStep = page.getByText("步骤 2：在单个工作区试用首条备注规则", { exact: true });
   try {
     await page.evaluate(({ key, prefs }) => localStorage.setItem(key, JSON.stringify(prefs)), { key, prefs });
     await page.reload();
+    await connection.waitFor();
+    await unchecked.waitFor();
+    check(!await button("检查当前 daemon").isVisible(), "配置可读时应折叠体检详情");
+    const connectionBox = await connection.boundingBox();
+    const statusBox = await unchecked.boundingBox();
+    const toggleBox = await button("打开安装体检").boundingBox();
+    check(connectionBox && statusBox && toggleBox, "折叠摘要缺少连接名称、检查状态或展开按钮");
+    check(connectionBox.x < statusBox.x && statusBox.x < toggleBox.x, "折叠摘要应横向排列");
+    check(toggleBox.y < connectionBox.y + connectionBox.height && connectionBox.y < toggleBox.y + toggleBox.height,
+      "折叠摘要的连接名称与展开按钮应在同一行");
     await button("打开安装体检").click();
-    await page.getByText("Paseo 中的连接：H5 预览", { exact: true }).waitFor();
+    await connectionStep.waitFor();
+    await noteStep.waitFor();
+    await page.getByText("规则设置：可读", { exact: true }).waitFor();
+    await page.getByText("动作库：可读", { exact: true }).waitFor();
+    await unchecked.waitFor();
     await button("检查当前 daemon").click();
     await page.getByText("daemon 可用，但自动规则已关闭", { exact: true }).waitFor();
     await button("收起安装体检").click();
-    await page.getByText("Paseo 中的连接：H5 预览", { exact: true }).waitFor();
+    await connection.waitFor();
     await page.getByText("daemon 可用，但自动规则已关闭", { exact: true }).waitFor();
+    check(!await connectionStep.isVisible() && !await noteStep.isVisible(), "收起后应隐藏两步详情");
     await button("打开安装体检").click();
-    results.push({ name: "连接名称及 daemon 检查结果在折叠时仍可见", status: "passed" });
+    results.push({ name: "紧凑折叠态保留连接名称与检查结果，显式展开两步详情", status: "passed" });
 
     await button("选择一个工作区").click();
     await page.getByRole("button", { name: /preview-workspace$/ }).click();

@@ -34,8 +34,12 @@ async page => {
     await button(page,"Notifications & MCP").click();
     const targets=page.getByRole("dialog",{name:"Notification targets and MCP servers",exact:true});
     await button(targets,"Register target").click();
-    const privateNetworkLabel = "Private network access";
-    await button(targets, "Private network access: Off").waitFor();
+    const privateNetwork = targets.getByRole("checkbox", {
+      name: "Allow access to local and private network addresses",
+      exact: true,
+    });
+    await privateNetwork.waitFor();
+    check(!await privateNetwork.isChecked(), "private-network opt-in should start disabled");
     await targets.getByText(/Validation does not resolve DNS names/).waitFor();
     const targetId = "formats";
     await input(targets, "Target ID").fill(targetId);
@@ -50,7 +54,8 @@ async page => {
     const testSuccess = targets.getByText(/Preview test succeeded/);
     await sendTest.click();
     await testSuccess.waitFor();
-    await pick(targets, privateNetworkLabel, "On");
+    await privateNetwork.press("Space");
+    check(await privateNetwork.isChecked(), "Space should enable the private-network opt-in");
     await testSuccess.waitFor({ state: "hidden" });
     await sendTest.click();
     await testSuccess.waitFor();
@@ -81,12 +86,14 @@ async page => {
     check(savedTarget.body.user === "取消", "user body changed on save");
 
     await button(page, "Notifications & MCP").click();
-    await button(targets, "Private network access: On").waitFor();
-    await pick(targets, privateNetworkLabel, "Off");
+    await privateNetwork.waitFor();
+    check(await privateNetwork.isChecked(), "private-network opt-in was not restored");
+    await privateNetwork.click();
+    check(!await privateNetwork.isChecked(), "click should disable the private-network opt-in");
     const address = input(targets, "Server URL (HTTP/HTTPS)");
     await address.fill("http://localhost/hooks");
     await button(targets, "Save target").click();
-    await targets.getByText(/To use a local or private hostname/).waitFor();
+    await targets.getByTestId("rule-editor-error-details").getByText(/To use a local or private hostname/).waitFor();
     const unchanged = await readSettings();
     const unchangedTarget = findTarget(unchanged);
     check(unchanged.definitionVersion === saved.definitionVersion, "a rejected edit changed the document version");

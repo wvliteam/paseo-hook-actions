@@ -1,18 +1,21 @@
 import { uiText } from "../shared/i18n";
 import { useI18n } from "./i18n";
-import { useState } from "react";
+import { useContext, useState } from "react";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
 import { canAppendAction, canPlaceActions, canonicalType, completionFor } from "../shared/action-bindings";
 import { bindShortcut, shortcutIdFor, shortcutIssue, templateTimings, type ActionTemplate } from "../shared/action-templates";
+import { cloneJsonConfig } from "../shared/clone-json-config";
 import { builtinToolNames, builtinTools } from "../shared/builtin-tools";
 import { eventActions, eventNames, type ActionKind, type HookEvent } from "../shared/event-catalog";
 import { newHookAction, supportsAction, type HookAction, type Target } from "../shared/hook-actions";
 import { isCompactAction, newAction, newStepId, stepIdentity } from "../shared/rules";
 import { ActionParameters, actionLabels } from "./action-parameters";
+import { initialMetadataKey } from "./metadata-editor";
+import { clearPendingFields, pendingFieldId, PendingRuleInputContext } from "./modal-dirty-guard";
 import { stepIssue } from "./hook-draft";
 import { RuleButton, RuleCard } from "./rule-form";
-import { RuleSelect } from "./rule-select";
+import { ActionMenuButton, RuleSelect } from "./rule-select";
 import { shortcutSummary } from "./shortcut-summary";
 import { actionChoice } from "./select-copy";
 
@@ -74,6 +77,9 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
 }) {
   const { tx, locale, builtin } = useI18n();
   const [editingStepId, setEditingStepId] = useState<string | null>(null);
+  const pendingInputs = useContext(PendingRuleInputContext);
+  const metadataKeyId = (stepId: string) => pendingFieldId(["metadata-key", event, stepId]);
+  const setMetadataKey = (stepId: string, value: string | undefined) => pendingInputs?.set(metadataKeyId(stepId), value);
   const systems = systemActions(event, targets, locale);
   const library = new Map(templates.map(entry => [shortcutIdFor(entry), entry]));
   const stored = actions.map((action, index) => ({ ...action, stepId: stepIdentity(action, index) }));
@@ -100,7 +106,7 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
     ...systems,
   ].filter(choice => !stepIssue(event, choice.action));
   const materialize = (choice: Choice, stepId: string) => choice.template
-    ? bindShortcut(choice.template, stepId) : { ...structuredClone(choice.action), stepId };
+    ? bindShortcut(choice.template, stepId) : { ...cloneJsonConfig(choice.action), stepId };
   const appendChoices = choices.filter(choice => canAppendAction(event, steps, choice.action));
   const moved = <T,>(rows: T[], from: number, to: number): T[] => {
     const next = [...rows];
@@ -119,6 +125,7 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
   return <>
     {steps.map((action, i) => {
       const step = stored[i];
+      const inputScope = ["step", event, step.stepId];
       const entry = step.shortcutId && library.get(step.shortcutId);
       const system = !step.shortcutId && systems.find(choice => systemSignature(choice.action) === systemSignature(action));
       const selected = step.shortcutId ? "user:" + step.shortcutId : system ? system.value : "";
@@ -127,6 +134,10 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
       const options = replacements(i);
       const inlineEditable = !step.shortcutId && !isCompactAction(action);
       const isExpanded = inlineEditable && editingStepId === step.stepId;
+      // Metadata literals keep their input text and selected type locally while
+      // the user types. Keep these controls mounted when folding the step.
+      const mountParameters = isExpanded || (inlineEditable && action.type === "metadata.set");
+      const invalidMetadata = action.type === "metadata.set" && !!issues[i];
       return <RuleCard theme={theme} key={step.stepId}>
         <View style={{ flexDirection: "row", flexWrap: compact ? "wrap" : "nowrap", alignItems: "center", gap: 10 }}>
           <View style={{ width: 24, height: 24, borderRadius: 12, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0, alignItems: "center", justifyContent: "center" }}>
@@ -138,6 +149,8 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
                 if (id === selected) return;
                 const choice = options.find(item => item.value === id);
                 if (choice) {
+                  setMetadataKey(step.stepId, undefined);
+                  clearPendingFields(pendingInputs, inputScope);
                   change(stored.map((old, n) => n === i ? materialize(choice, step.stepId) : old));
                   setEditingStepId(choice.openInline ? step.stepId : null);
                 }
@@ -157,19 +170,31 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
             </>}
             {(steps.length > 1 || issues[i]) && <RuleButton label={tx("删除")} theme={theme} disabled={disabled} onPress={() => {
               if (editingStepId === step.stepId) setEditingStepId(null);
+              setMetadataKey(step.stepId, undefined);
+              clearPendingFields(pendingInputs, inputScope);
               change(stored.filter((_, n) => i !== n));
             }} />}
           </View>
         </View>
         {!!issues[i] && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{tx("步骤")}{i + 1} · {builtin(issues[i] || "")}</Text>}
-        {isExpanded && <View style={{ paddingTop: 6, borderTopWidth: 1, borderColor: theme.colors.border }}>
-          <ActionParameters action={action} targets={targets} theme={theme}
+        {mountParameters && <View style={{
+          display: isExpanded ? "flex" : "none",
+          paddingTop: 6,
+          borderTopWidth: 1,
+          borderColor: theme.colors.border,
+        }}>
+          <ActionParameters scope={inputScope} action={action} targets={targets} theme={theme}
+            metadataKeyDraft={pendingInputs && action.type === "metadata.set" ? {
+              value: pendingInputs.values.get(metadataKeyId(step.stepId)) ?? initialMetadataKey(action.patch),
+              onChange: value => setMetadataKey(step.stepId, value === initialMetadataKey(action.patch) ? undefined : value),
+              onAdded: () => setMetadataKey(step.stepId, undefined),
+            } : undefined}
             change={updated => change(stored.map((old, n) => n === i ? { ...updated, stepId: step.stepId } : old))} />
         </View>}
-        {!isExpanded && (!step.shortcutId || entry) && <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>{shortcutSummary(action, locale)}</Text>}
+        {!isExpanded && !invalidMetadata && (!step.shortcutId || entry) && <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>{shortcutSummary(action, locale)}</Text>}
       </RuleCard>;
     })}
-    {appendChoices.length > 0 && <RuleSelect label={tx("添加动作")} buttonText={tx("＋ 添加动作")} value="" options={appendChoices} theme={theme} disabled={disabled}
+    {appendChoices.length > 0 && <ActionMenuButton label={tx("添加动作")} accessibilityLabel={tx("＋ 添加动作")} options={appendChoices} theme={theme} disabled={disabled}
       onSelect={id => {
         const choice = appendChoices.find(item => item.value === id);
         if (choice) {

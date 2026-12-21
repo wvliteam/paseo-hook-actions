@@ -1,4 +1,5 @@
 import { resolveShortcutSettings, templateTimings, type ActionTemplate } from "../shared/action-templates";
+import { cloneJsonConfig } from "../shared/clone-json-config";
 import { actionChainIssue, actionListSchema, type ActionList, type HookAction, type HookConfig, type HookRule, type Target } from "../shared/hook-actions";
 import { actionSchema, legacyActionOrderIssue, newStepId, type RecoveryRule } from "../shared/rules";
 import { uniqueRuleId } from "../shared/rule-presets";
@@ -66,7 +67,7 @@ export function detachRuleActionList<R extends ActionListRule>(rule: R, lists: A
   if (!rule.actionListId) return { values: rule };
   const list = lists.find(item => item.id === rule.actionListId);
   if (!list) return { error: actionListCopy.missing };
-  const actions = structuredClone(list.actions);
+  const actions = cloneJsonConfig(list.actions);
   if (!("event" in rule) && !actions.every(action => actionSchema.safeParse(action).success)) {
     return { error: actionListCopy.unsupported };
   }

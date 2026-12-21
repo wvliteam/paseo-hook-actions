@@ -300,7 +300,11 @@ export function validateBindings(config: HookConfig, ctx: z.RefinementCtx) {
           }
         }
       } catch (error) {
-        ctx.addIssue({ code: "custom", path: [collection, index], message: `${rule.id} · ${(error as Error).message}` });
+        const reason = (error as Error).message;
+        ctx.addIssue({
+          code: "custom", path: [collection, index], message: `${rule.id} · ${reason}`,
+          params: { ruleId: rule.id, reason },
+        });
       }
     });
   }

@@ -108,6 +108,8 @@ export function useWorkspace(id: string | { id: string }, select: (w: { title: s
 }
 
 export function useAgents(query?: { hosts?: readonly string[] }) {
+  const override = (globalThis as { __paseoPreviewAgents?: Array<{ key: string; title: string; items: Array<{ id: string }> }> }).__paseoPreviewAgents;
+  if (override) return override;
   return !query?.hosts || query.hosts.includes("h5-preview") ? [{ key: "preview-session", title: "Preview session", items: [{ id: "preview-session" }] }] : [];
 }
 export function useAgent(id: string, select: (a: { title: string }) => unknown) {

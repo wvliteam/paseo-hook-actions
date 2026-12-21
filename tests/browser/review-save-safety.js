@@ -30,8 +30,8 @@ async page => {
       await page.getByRole("checkbox", { name: /^启用规则 / }).first().click({ timeout: 2500 });
       await button("保存规则").click({ timeout: 2500 });
       try {
-        await page.getByRole("alert").filter({ hasText: /无法写入预览存储/ }).waitFor({ timeout: 2000 });
-        if (await page.getByText("已保存预览数据", { exact: true }).count() || !await button("保存规则").isEnabled()) {
+        await page.getByRole("alert").filter({ hasText: /草稿已保留，请重试保存/ }).waitFor({ timeout: 2000 });
+        if (await page.getByText("已保存预览数据", { exact: true }).count() || !await button("重试保存").isEnabled()) {
           throw new Error("失败后错误报告成功或关闭了草稿");
         }
       } finally {
@@ -53,13 +53,15 @@ async page => {
       await page.getByRole("alert").filter({ hasText: /fixture save conflict/ }).waitFor({ timeout: 2000 });
       if (await input.inputValue() !== "450" || !await button("保存压缩等待时长").isEnabled()) throw new Error("没有保留可重试的输入");
     });
-    await observe("动作页切换总开关失败时保留原值及失败原因", async () => {
+    await observe("动作页切换总开关失败时保留原值并提示核对重试", async () => {
       await page.evaluate(() => window.host.open("guard-save", "zh-CN", "fixture toggle rejected"));
       await page.getByRole("radio", { name: /^动作与目标 / }).click();
       const toggle = page.getByRole("switch", { name: "启用自动规则" });
       const before = await toggle.getAttribute("aria-checked");
       await toggle.click();
-      await page.getByRole("alert").filter({ hasText: /fixture toggle rejected/ }).waitFor({ timeout: 2000 });
+      const alert = page.getByRole("alert").filter({ hasText: /请核对开关状态后重试/ });
+      await alert.waitFor({ timeout: 2000 });
+      if ((await alert.textContent()).includes("fixture toggle rejected")) throw new Error("显示了底层写入错误");
       if (await toggle.getAttribute("aria-checked") !== before) throw new Error("保存失败但开关变更了");
     });
     await observe("目标保存期间不能关闭或更改快照，失败后还可编辑", async () => {
@@ -79,6 +81,7 @@ async page => {
       await page.getByRole("alert").filter({ hasText: /目标保存失败/ }).waitFor();
       if (await page.getByLabel("目标标识").inputValue() !== "safe-fixture" || !await button("取消").isEnabled()) throw new Error("目标保存失败后修改丢失");
       await button("取消").click();
+      await button("放弃更改").click();
       await page.getByRole("radio", { name: /^规则 / }).click();
       await button("编辑规则列表").waitFor();
       if (await page.getByRole("alert").filter({ hasText: /fixture target write rejected/ }).count()) {
@@ -91,7 +94,12 @@ async page => {
       await button("编辑规则列表").click();
       await page.getByRole("checkbox", { name: "启用规则 fixture-rule" }).click();
       await button("保存规则").click();
-      await page.getByRole("alert").filter({ hasText: /规则保存失败 · fixture rule write rejected/ }).waitFor();
+      const alert = page.getByRole("alert").filter({ hasText: /规则保存失败.*草稿已保留，请重试保存/ });
+      await alert.waitFor();
+      if ((await alert.textContent()).includes("fixture rule write rejected") || await alert.count() !== 1 ||
+          await page.getByTestId("draft-savebar").getByRole("alert").filter({ hasText: /草稿已保留，请重试保存/ }).count() !== 1) {
+        throw new Error("Web 应只在保存栏显示一份完整规则写入错误");
+      }
     });
     return results;
   } finally {

@@ -52,7 +52,7 @@ export function useSelectTooltip(viewport: RefObject<View | null>, theme: Plugin
 
   useEffect(() => () => { clearTimers(); ++revision.current; }, [clearTimers]);
   const visible = !!hint;
-  useEffect(() => visible ? onEscape(dismissForEscape) : undefined, [visible, dismissForEscape]);
+  useEffect(() => visible ? onEscape(dismissForEscape, "overlay") : undefined, [visible, dismissForEscape]);
 
   const present = useCallback((target: Target) => {
     clearTimers();

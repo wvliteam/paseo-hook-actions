@@ -36,13 +36,17 @@ async page => {
         await button('Save action').click();
         await page.getByRole('alert').waitFor();
         const messages = [];
+        const footer = page.getByTestId('rule-editor-footer');
         for (const locale of ['en', 'zh-CN', 'en']) {
           await switchLanguage(locale);
           await button(locale === 'en' ? 'Save action' : '保存动作').waitFor();
-          const actual = await page.getByRole('alert').textContent(); messages.push({locale, actual});
+          const summary = await footer.getByRole('alert').textContent();
+          const actual = await page.getByTestId('rule-editor-error-details').textContent();
+          messages.push({locale, actual});
           const expected = kind === 'revision' ? (locale === 'en' ? 'The action list changed. Reopen this action before saving.' : '动作列表已更新，请重新打开此动作后再保存。')
             : kind === 'save-false-raw' ? (locale === 'en' ? 'Could not save the action. Check the message and try again.' : '动作保存失败，请查看提示后重试。') + '\n' + raw
             : locale === 'en' ? 'Could not save the action' : '动作保存失败';
+          check(summary === expected.split('\n')[0], 'unexpected alert summary: ' + JSON.stringify({summary, expected: expected.split('\n')[0]}));
           check(actual === expected, 'unexpected alert: ' + JSON.stringify({actual, expected}));
           check(await page.getByRole('textbox', {name: locale === 'en' ? 'Action name' : '动作名称', exact: true}).inputValue() === '取消', 'raw name draft changed');
         }
@@ -59,7 +63,7 @@ async page => {
       const messages = [];
       for (const locale of ['en', 'zh-CN', 'en']) {
         await switchLanguage(locale);
-        await page.getByRole('textbox', {name: locale === 'en' ? 'Rule ID' : '规则标识', exact: true}).waitFor();
+        await page.getByRole('textbox', {name: locale === 'en' ? 'Rule name' : '规则名称', exact: true}).waitFor();
         check(await page.getByRole('button', {name: /^取消: /}).count() === 1, 'explicit label was rewritten');
         const chineseDescription = (await page.locator('body').innerText()).includes('实时轮次成功结束。');
         check(chineseDescription === (locale === 'zh-CN'), 'description did not use active language');

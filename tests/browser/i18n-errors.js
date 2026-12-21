@@ -17,16 +17,21 @@ async page => {
   try {
     await page.goto(harness);
     await page.waitForFunction(()=>!!window.host);
-    for(const kind of ['settings-save','library-load','timeline-recovery','timeline-hook']) {
+    await observe('settings-save: 规则写入错误只显示本地化指导而不展示底层细节',async()=>{
+      const raw='EACCES: permission denied /tmp/hook-actions-fixture/recovery.json requestType=plugin.rpc.invoke.request';
+      for(const locale of ['en','zh-CN']) {
+        await page.evaluate(({locale,raw})=>window.host.open('settings-save',locale,raw),{locale,raw});
+        const message = locale==='en'?'Failed to save rules. Try again.':'规则保存失败，请重试。';
+        await page.getByRole('alert').filter({hasText:message}).waitFor();
+        check(!(await page.locator('body').textContent()).includes(raw),'raw settings write error visible');
+      }
+    });
+    for(const kind of ['library-load','timeline-recovery','timeline-hook']) {
       await observe(kind+': 中英双向、单行和多行远端/历史字符串原文保留',async()=>{
         for(const locale of ['en','zh-CN']) for(const raw of ['取消','provider details\n取消','Cancel','provider details\nCancel']) {
           await page.evaluate(({kind,locale,raw})=>window.host.open(kind,locale,raw),{kind,locale,raw});
           await page.waitForFunction(raw=>document.body.textContent.includes(raw),raw);
-          if(kind==='settings-save') {
-            const title = locale==='en'?'Failed to save rules':'规则保存失败';
-            check(await page.getByRole('alert').textContent()===title+' · '+raw,'save error title or raw content changed');
-          }
-          else if(kind==='library-load') check(await page.getByRole('alert').textContent()===raw,'error changed for '+kind);
+          if(kind==='library-load') check(await page.getByRole('alert').textContent()===raw,'error changed for '+kind);
           else check((await page.getByText(raw,{exact:true}).allTextContents()).every(value=>value===raw),'timeline text changed');
         }
       });
@@ -41,7 +46,8 @@ async page => {
           await page.getByRole('textbox',{name:locale==='en'?'Prompt text':'提示内容',exact:true}).fill('test');
           await button(locale==='en'?'Save action':'保存动作').click();
           await page.getByRole('alert').waitFor();
-          check((await page.getByRole('alert').textContent()).endsWith(raw),'save error changed: '+await page.getByRole('alert').textContent());
+          const details = await page.getByTestId('rule-editor-error-details').textContent();
+          check(details.endsWith(raw),'save error changed: '+details);
         }
       });
     }
