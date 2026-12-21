@@ -1,6 +1,6 @@
 import { resolveShortcutSettings, type ActionTemplate } from "./action-templates";
 import { conditionSchema, matchConditions } from "./conditions";
-import { conditionValueIssue, readField, testPredicate, type Facts, type HookEvent, type Predicate } from "./event-catalog";
+import { conditionValueIssue, hasIndependentThresholds, readField, testPredicate, type Facts, type HookEvent, type Predicate } from "./event-catalog";
 import { PERMISSION_FIELDS_VERSION } from "./event-projection";
 import { errorCodes } from "./error";
 import {
@@ -112,7 +112,7 @@ export function explainRuleSample(config: HookConfig, templates: readonly Action
   const candidates = event === "failed" ? config.rules : config.hookRules;
   const resolvedRules = new Map((event === "failed" ? values.rules : values.hookRules).map(rule => [rule.id, rule]));
   const issuesByRule = new Map(issues.filter(issue => issue.ruleId).map(issue => [issue.ruleId, issue]));
-  const independent = event === "slowTurn" || event === "slowRequest";
+  const independent = hasIndependentThresholds(event);
   const facts: Facts = event === "failed" ? { ...failureFields(sample), ...extra } : {
     ...eventFields(sample),
     "$requestFieldsVersion": PERMISSION_FIELDS_VERSION,

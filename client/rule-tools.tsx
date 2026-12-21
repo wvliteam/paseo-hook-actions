@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useI18n } from "./i18n";
 import { actionLabels } from "./select-copy";
-import { UiButton, withAlpha } from "./ui-primitives";
+import { checkboxWebProps, UI_HEIGHT, UI_RADIUS, UiButton, withAlpha } from "./ui-primitives";
+import { settingsTableActionSize } from "./settings-table";
 import type { BatchOperation, Facets, ruleFacets } from "./rule-management";
 
 type Theme = PluginSurfaceProps["theme"];
@@ -15,7 +16,8 @@ export type ManagementProps = {
   onBatch(ids: Set<string>, op: BatchOperation | "export"): void;
 };
 
-export function RuleTools({ theme, facets, facetIndex, onFacets, onBatch, editing, disabled, visible, selected, select }: ManagementProps & {
+export function RuleTools({ theme, timingFilter, facets, facetIndex, onFacets, onBatch, editing, disabled, visible, selected, select }: ManagementProps & {
+  timingFilter: ReactNode;
   theme: Theme; editing: boolean; disabled: boolean; visible: string[]; selected: Set<string>; select(ids: Set<string>): void;
 }) {
   const { tx } = useI18n();
@@ -32,6 +34,7 @@ export function RuleTools({ theme, facets, facetIndex, onFacets, onBatch, editin
   };
   return <View style={{ gap: 8 }}>
     <View style={row}>
+      {timingFilter}
       <UiButton theme={theme} label={tx(open ? "收起筛选" : "更多筛选") + (count ? " · " + count : "")}
         selected={open} onPress={() => setOpen(!open)} />
       {editing && visible.length > 0 && <>
@@ -64,11 +67,12 @@ export function RuleTools({ theme, facets, facetIndex, onFacets, onBatch, editin
           {[...values].sort().map(value => {
             const active = facets[key] === value;
             const label = key === "action" ? tx(actionLabels[value]) ?? value : value;
-            return <Pressable key={value} accessibilityRole="checkbox" accessibilityLabel={label}
+            return <Pressable key={value} {...checkboxWebProps(disabled, () => onFacets({ ...facets, [key]: active ? "" : value }))}
+              accessibilityRole="checkbox" accessibilityLabel={label}
               accessibilityState={{ checked: active }} aria-checked={active} disabled={disabled}
               onPress={() => onFacets({ ...facets, [key]: active ? "" : value })}
-              style={{ maxWidth: "100%", minHeight: 34, flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 10,
-                borderRadius: 7, borderWidth: 1, borderColor: active ? colors.accent : colors.border,
+              style={{ maxWidth: "100%", minHeight: UI_HEIGHT.compact, flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 10,
+                borderRadius: UI_RADIUS.sm, borderWidth: 1, borderColor: active ? colors.accent : colors.border,
                 backgroundColor: active ? withAlpha(colors.accent, 0.10) : colors.surface0 }}>
               {active && <Icon name="Check" size={13} color={colors.foreground} />}
               <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 12 }}>{label}</Text>
@@ -80,14 +84,15 @@ export function RuleTools({ theme, facets, facetIndex, onFacets, onBatch, editin
   </View>;
 }
 
-export function RuleSelector({ theme, id, checked, toggle, disabled }: {
-  theme: Theme; id: string; checked: boolean; toggle(): void; disabled: boolean;
+export function RuleSelector({ theme, id, checked, toggle, disabled, compact = false }: {
+  theme: Theme; id: string; checked: boolean; toggle(): void; disabled: boolean; compact?: boolean;
 }) {
   const { tx } = useI18n();
-  return <Pressable accessibilityRole="checkbox" accessibilityLabel={tx("选择规则 {{p0}}", { p0: id })}
-    accessibilityState={{ checked, disabled }} aria-checked={checked} onPress={toggle} disabled={disabled}
-    style={{ width: 30, height: 36, justifyContent: "center", alignItems: "center" }}>
-    <View style={{ width: 18, height: 18, borderRadius: 5, borderWidth: 1, justifyContent: "center", alignItems: "center",
+  const size = settingsTableActionSize(compact);
+  return <Pressable {...checkboxWebProps(disabled, toggle)} accessibilityRole="checkbox" accessibilityLabel={tx("选择规则 {{p0}}", { p0: id })}
+    accessibilityState={{ checked, disabled }} aria-checked={checked} hitSlop={4} onPress={toggle} disabled={disabled}
+    style={{ width: size, height: size, justifyContent: "center", alignItems: "center" }}>
+    <View style={{ width: 18, height: 18, borderRadius: UI_RADIUS.xs, borderWidth: 1, justifyContent: "center", alignItems: "center",
       borderColor: checked ? theme.colors.accent : theme.colors.foregroundMuted,
       backgroundColor: checked ? theme.colors.accent : theme.colors.surface0 }}>
       {checked && <Icon name="Check" size={13} color={theme.colors.accentForeground} />}

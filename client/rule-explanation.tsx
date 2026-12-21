@@ -5,7 +5,7 @@ import type { explainRuleSample, PreviewTiming, RulePreviewRow } from "../shared
 import { useI18n } from "./i18n";
 import { RuleCard } from "./rule-form";
 import { fieldChoice, operatorChoice } from "./select-copy";
-import { AlertBanner, StatusPill } from "./ui-primitives";
+import { AlertBanner, CountPill, StatusPill } from "./ui-primitives";
 
 type Theme = PluginSurfaceProps["theme"];
 type Preview = ReturnType<typeof explainRuleSample>;
@@ -48,7 +48,7 @@ function PreviewRow({ row, event, theme }: { row: RulePreviewRow; event: Preview
   return <View style={{ gap: 4, paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border, minWidth: 0 }}>
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", minWidth: 0, gap: 6 }}>
       <StatusPill label={tx(label)} color={color} muted={row.status === "skipped"} theme={theme} />
-      <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: selected ? "600" : "500", flexShrink: 1, minWidth: 0 }}>
+      <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: selected ? "600" : "500", flexShrink: 1, minWidth: 0 }}>
         {row.displayName && row.displayName !== row.id ? `${row.displayName} · ${row.id}` : row.id}
       </Text>
     </View>
@@ -70,10 +70,30 @@ function PreviewRow({ row, event, theme }: { row: RulePreviewRow; event: Preview
   </View>;
 }
 
-export function RulePreviewResults({ result, event, theme }: { result: Preview; event: PreviewTiming; theme: Theme }) {
+export function RulePreviewResults({
+  result,
+  event,
+  theme,
+  enabled = true,
+  basisLabel,
+}: {
+  result: Preview;
+  event: PreviewTiming;
+  theme: Theme;
+  enabled?: boolean | null;
+  basisLabel?: string;
+}) {
   const { tx } = useI18n();
   return <RuleCard theme={theme}>
-    <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>{tx("规则评估结果")}</Text>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+      <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>{tx("规则评估结果")}</Text>
+      {(!!basisLabel || enabled === false) && (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", maxWidth: "100%", flexShrink: 1, minWidth: 0, gap: 6 }}>
+          {!!basisLabel && <CountPill theme={theme}>{basisLabel}</CountPill>}
+          {enabled === false && <StatusPill label={tx("总开关已关闭 · 不会执行")} color={theme.colors.statusWarning} theme={theme} />}
+        </View>
+      )}
+    </View>
     {result.independent && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
       {tx("使用样例的等待时长判断哪几条规则已到期。每条规则可对同一请求或轮次独立触发一次。")}
     </Text>}

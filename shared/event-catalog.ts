@@ -364,8 +364,12 @@ export function matchWildcard(actual: string, pattern: string): boolean {
   }
   return position <= limit;
 }
+export function hasIndependentThresholds(event: string) {
+  return event === "slowTurn" || event === "slowRequest";
+}
+
 export function thresholdField(event: HookEvent) {
-  if (event === "slowTurn" || event === "slowRequest") return "wait.minutes";
+  if (hasIndependentThresholds(event)) return "wait.minutes";
   if (event === "contextHigh") return "context.percent";
 }
 export function defaultTests(event: HookEvent): Predicate[][] {

@@ -48,6 +48,16 @@ function affectedItems(config: RecoverySettings, issue: ShortcutIssue) {
   return { rule, list };
 }
 
+type RuleValidationDetail = { context?: string; message: string };
+type RuleSettingsValidation =
+  | { values: RecoverySettings; error?: never; details?: never }
+  | { values?: never; error: string; details?: RuleValidationDetail[] };
+
+const detailedSettingsError = (details: RuleValidationDetail[]): RuleSettingsValidation => ({
+  error: details.map(({ context, message }) => context ? context + " · " + message : message).join("\n"),
+  details,
+});
+
 export function validateRuleSettings(
   config: RecoverySettings,
   entries: ActionTemplate[],
@@ -55,7 +65,7 @@ export function validateRuleSettings(
   reservedRuleIds: readonly string[] = [],
   protectedActionListIds: readonly string[] = [],
   targetDependenciesKnown = true,
-) {
+): RuleSettingsValidation {
   // An unchanged pre-upgrade regex can be preserved alongside unrelated
   // edits. Newly authored regex predicates must pass the bounded matcher.
   const savedRules = new Map(saved.rules.map(rule => [rule.id, rule.conditions]));
@@ -66,7 +76,7 @@ export function validateRuleSettings(
   ] as const) {
     for (const [id, groups] of rules) {
       const issue = ruleRegexIssue(groups, previous.get(id));
-      if (issue) return { error: id + " · " + issue };
+      if (issue) return detailedSettingsError([{ context: id, message: issue }]);
     }
   }
   // Both ID and kind belong to a target's identity. Check removals only:
@@ -105,10 +115,19 @@ export function validateRuleSettings(
       const original = before.rule && after.rule?.enabled === false ? { ...before, rule: { ...before.rule, enabled: false } } : before;
       return JSON.stringify(original) !== JSON.stringify(after);
     });
-    if (blocking.length) return { error: blocking.map(issue => (issue.ruleId || issue.actionListId) + " · " + issue.reason).join("\n") };
+    if (blocking.length) return detailedSettingsError(blocking.map(issue => ({
+      context: issue.ruleId || issue.actionListId, message: issue.reason,
+    })));
   }
   const checked = settingsSchema.safeParse(editableValues(config, result));
-  if (!checked.success) return { error: checked.error.issues.map(issue => issue.path.join(".") + " · " + issue.message).join("\n") };
+  if (!checked.success) return detailedSettingsError(checked.error.issues.map(issue => {
+    const context = issue.path.join(".");
+    const params = issue.code === "custom" ? issue.params : undefined;
+    if (typeof params?.ruleId === "string" && typeof params.reason === "string") {
+      return { context: [context, params.ruleId].filter(Boolean).join(" · "), message: params.reason };
+    }
+    return { context, message: issue.message };
+  }));
   if (protectedActionListIds.length) {
     // Compare the same editable projection on both sides, including resolved shortcuts.
     const previous = editableShortcutSettings(saved, entries).actionLists;
@@ -122,11 +141,9 @@ export function validateRuleSettings(
     const reserved = new Set(reservedRuleIds);
     const conflicting = [...checked.data.rules, ...checked.data.hookRules].filter(rule => reserved.has(rule.id));
     if (conflicting.length) {
-      return {
-        error: conflicting
-          .map(rule => `${rule.id} · 该规则标识已被高版本保留规则占用，请换用其他标识。`)
-          .join("\n"),
-      };
+      return detailedSettingsError(conflicting.map(rule => ({
+        context: rule.id, message: "该规则标识已被高版本保留规则占用，请换用其他标识。",
+      })));
     }
   }
   return { values: checked.data };

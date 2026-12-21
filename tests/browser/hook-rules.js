@@ -64,6 +64,8 @@ async page => {
     if (await edit.getByRole("textbox", { name: "提示内容" }).count()) throw new Error("规则允许修改固定动作的参数");
     await selectAction(edit, 0, "逐项复盘");
     await edit.getByRole("button", { name: "取消", exact: true }).click();
+    await edit.getByRole("button", { name: "放弃更改", exact: true }).click();
+    await edit.waitFor({ state: "hidden" });
     await button("编辑规则 transient-error-prompt").click();
     await edit.getByText(/^提示内容 · 旧参数/).waitFor();
     await selectAction(edit, 0, "独立复盘");
@@ -72,8 +74,10 @@ async page => {
     await button("新增规则").click();
     const dialog = page.getByRole("dialog", { name: "新增规则" });
     if (await dialog.getByRole("button", { name: /模板/ }).count()) throw new Error("新增规则仍显示模板按钮");
+    await dialog.getByRole("button", { name: "规则标识与备注", exact: true }).click();
     await dialog.getByRole("textbox", { name: "规则标识" }).fill("temporary-upstream");
     await dialog.getByRole("textbox", { name: "值" }).fill("upstream_busy");
+    await dialog.getByRole("checkbox", { name: "启用规则", exact: true }).click();
     if (await dialog.getByRole("button", { name: /共享|引用|内联/ }).count()) throw new Error("新增规则仍暴露共享链入口");
     await selectAction(dialog, 0, "内置 · 压缩上下文");
     const appendAction = async name => {
@@ -99,6 +103,8 @@ async page => {
     }
     await choose("触发时机", "轮次开始时");
     await eventDialog.getByRole("button", { name: "取消", exact: true }).click();
+    await eventDialog.getByRole("button", { name: "放弃更改", exact: true }).click();
+    await eventDialog.waitFor({ state: "hidden" });
     await button("编辑规则 old-success").click();
     await eventDialog.getByText(/^提示内容 · 旧参数/).waitFor();
     await choose("触发时机", "轮次开始时");
@@ -174,7 +180,7 @@ async page => {
     }, storageKey);
     await page.reload();
     await button("预览匹配").click();
-    const previewDialog = page.getByRole("dialog", { name: "草稿预览匹配" });
+    const previewDialog = page.getByRole("dialog", { name: "预览规则匹配" });
     await choose("预览时机", "请求待处理时");
     await choose("请求种类", "提问");
     await previewDialog.getByText("other-note", { exact: true }).waitFor();

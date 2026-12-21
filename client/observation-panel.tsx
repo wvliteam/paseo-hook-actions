@@ -8,7 +8,7 @@ import { observeRulesRpc, type ObservationEntry, type ObservationReasonCode, typ
 import { useI18n } from "./i18n";
 import { compareObservedRules, type ObservedPreview } from "./observed-rule-preview";
 import { RuleSelect } from "./rule-select";
-import { AlertBanner, UiButton } from "./ui-primitives";
+import { AlertBanner, UI_FONT, UI_RADIUS, UiButton } from "./ui-primitives";
 
 type Theme = PluginSurfaceProps["theme"];
 const messages = {
@@ -98,7 +98,10 @@ function windowIdentity(reply?: ObservationState) {
     : undefined;
 }
 
-function useObservation(agentId: string, monitor: boolean) {
+function useObservation(agentId: string, { monitor, pollingEnabled = true }: {
+  monitor: boolean;
+  pollingEnabled?: boolean;
+}) {
   const rpc = useRpc(observeRulesRpc);
   const [reply, setReply] = useState<ObservationState>();
   const [busy, setBusy] = useState(false);
@@ -166,13 +169,13 @@ function useObservation(agentId: string, monitor: boolean) {
     return () => clearTimeout(timer);
   }, [scope, identity, expiry]);
   useEffect(() => {
-    if (!identity || expiry == null || poll.suspended || busy) return;
+    if (!pollingEnabled || !identity || expiry == null || poll.suspended || busy) return;
     const delay = poll.failures === 0 ? (monitor ? 3_000 : 5_000) : READ_RETRY_DELAYS[poll.failures - 1];
     // Do not poll solely to discover a new observation, or past the known lease.
     if (delay === undefined || Date.now() + delay >= expiry) return;
     const timer = setTimeout(() => void run("read", identity), delay);
     return () => clearTimeout(timer);
-  }, [identity, expiry, monitor, busy, poll]);
+  }, [pollingEnabled, identity, expiry, monitor, busy, poll]);
   return { reply, busy, failed, run };
 }
 
@@ -214,7 +217,7 @@ function ObservationGroup({ rows, theme }: { rows: ObservationEntry[]; theme: Th
 
 export function ObservationPanel({ agentId, theme }: { agentId: string; theme: Theme }) {
   const t = useObservationCopy();
-  const { reply, busy, failed, run } = useObservation(agentId, true);
+  const { reply, busy, failed, run } = useObservation(agentId, { monitor: true });
   const active = reply?.state === "active";
   return <View style={{ gap: 7, padding: 14, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10 }}>
     <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>{t("heading")}</Text>
@@ -237,20 +240,20 @@ export function ObservationPanel({ agentId, theme }: { agentId: string; theme: T
 function ComparisonResult({ heading, result, theme }: { heading: "saved" | "draft"; result: ObservedPreview; theme: Theme }) {
   const t = useObservationCopy();
   return <View style={{ flex: 1, minWidth: 140, gap: 4 }}>
-    <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>{t(heading)}</Text>
-    <Text selectable style={{ color: theme.colors.foreground }}>
+    <Text style={{ color: theme.colors.foreground, fontSize: UI_FONT.body, fontWeight: "600" }}>{t(heading)}</Text>
+    <Text selectable style={{ color: theme.colors.foreground, fontSize: UI_FONT.body, lineHeight: 19 }}>
       {result.state === "match" ? `${t("match")}: ${result.id}\n${result.steps.join(" → ")}` : t(result.state)}
     </Text>
     {result.state === "match" && result.runtimeBlock === "missing-turn-id" &&
-      <Text style={{ color: theme.colors.foregroundMuted }}>{t("missingTurn")}</Text>}
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: UI_FONT.helper, lineHeight: 18 }}>{t("missingTurn")}</Text>}
   </View>;
 }
 
-function SessionComparison({ agentId, savedConfig, config, templates, enabled, theme }: {
-  agentId: string; savedConfig: HookConfig; config: HookConfig; templates: ActionTemplate[]; enabled: boolean; theme: Theme;
+function SessionComparison({ agentId, savedConfig, config, templates, enabled, active, showDisabledBanner = true, theme }: {
+  agentId: string; savedConfig: HookConfig; config: HookConfig; templates: ActionTemplate[]; enabled: boolean; active: boolean; showDisabledBanner?: boolean; theme: Theme;
 }) {
   const t = useObservationCopy();
-  const { reply, busy, failed, run } = useObservation(agentId, false);
+  const { reply, busy, failed, run } = useObservation(agentId, { monitor: false, pollingEnabled: active });
   const [selected, setSelected] = useState("");
   const samples = !failed && reply?.state === "active" && (reply.expiresAt ?? 0) > Date.now() ?
     (reply.samples ?? reply.entries).filter(entry => entry.sample).reverse() : [];
@@ -258,18 +261,18 @@ function SessionComparison({ agentId, savedConfig, config, templates, enabled, t
   const observed = entry && entry.correlation !== undefined ?
     reply?.entries.filter(item => item.correlation === entry.correlation && item.id !== entry.id) ?? [] : [];
   return <View style={{ gap: 8 }}>
-    {!enabled && <AlertBanner tone="warning" theme={theme}>{t("assumeEnabled")}</AlertBanner>}
+    {!enabled && showDisabledBanner && <AlertBanner tone="warning" theme={theme}>{t("assumeEnabled")}</AlertBanner>}
     <UiButton theme={theme} label={t("read")} disabled={busy} onPress={() => { setSelected(""); void run("read"); }} />
     {failed && <AlertBanner tone="warning" theme={theme}>{t("failure")}</AlertBanner>}
-    {!!reply && !failed && !samples.length && <Text style={{ color: theme.colors.foregroundMuted }}>{t("noSample")}</Text>}
+    {!!reply && !failed && !samples.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: UI_FONT.helper, lineHeight: 18 }}>{t("noSample")}</Text>}
     {!!samples.length && <RuleSelect theme={theme} label={t("example")} value={entry ? selected : ""}
       options={[{ value: "", label: t("example") }, ...samples.map(item => ({ value: String(item.id), label: `${formatTime(item.at)} · ${t(item.sample!.event)}${item.correlation === undefined ? "" : ` #${item.correlation}`}` }))]}
       onSelect={setSelected} />}
     {entry?.sample && <>
-      <Text style={{ color: theme.colors.foregroundMuted }}>{t("recorded")}</Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: UI_FONT.helper }}>{t("recorded")}</Text>
       <EntryLine entry={entry} theme={theme} />
       {observed.map(row => <EntryLine key={row.id} entry={row} theme={theme} />)}
-      <Text selectable style={{ color: theme.colors.foregroundMuted }}>
+      <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: UI_FONT.helper }}>
         {[entry.sample.provider, entry.sample.workspaceId, entry.sample.errorCode].filter(Boolean).join(" · ")}
       </Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
@@ -280,8 +283,8 @@ function SessionComparison({ agentId, savedConfig, config, templates, enabled, t
   </View>;
 }
 
-export function ObservationComparison({ hostId, savedConfig, config, templates, enabled, theme }: {
-  hostId: string; savedConfig?: HookConfig; config: HookConfig; templates: ActionTemplate[]; enabled: boolean; theme: Theme;
+export function ObservationComparison({ hostId, savedConfig, config, templates, enabled, active, showDisabledBanner = true, theme }: {
+  hostId: string; savedConfig?: HookConfig; config: HookConfig; templates: ActionTemplate[]; enabled: boolean; active: boolean; showDisabledBanner?: boolean; theme: Theme;
 }) {
   const t = useObservationCopy();
   const agents = useAgents({
@@ -291,16 +294,16 @@ export function ObservationComparison({ hostId, savedConfig, config, templates, 
   }).slice(0, 50);
   const [agentId, setAgentId] = useState("");
   const selection = agents.find(agent => agent.key === agentId);
-  return <View style={{ gap: 8, padding: 10, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 8 }}>
-    <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>{t("compare")}</Text>
-    <Text style={{ color: theme.colors.foregroundMuted }}>{t("compareNote")}</Text>
-    {!savedConfig ? <Text style={{ color: theme.colors.foregroundMuted }}>{t("compareUnavailable")}</Text> : !agents.length ?
-      <Text style={{ color: theme.colors.foregroundMuted }}>{t("noSession")}</Text> : <>
+  return <View style={active ? { gap: 8, padding: 12, borderWidth: 1, borderColor: theme.colors.border, borderRadius: UI_RADIUS.md } : { display: "none" }}>
+    <Text style={{ color: theme.colors.foreground, fontSize: UI_FONT.title, fontWeight: "600" }}>{t("compare")}</Text>
+    <Text style={{ color: theme.colors.foregroundMuted, fontSize: UI_FONT.helper, lineHeight: 18 }}>{t("compareNote")}</Text>
+    {!savedConfig ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: UI_FONT.helper }}>{t("compareUnavailable")}</Text> : !agents.length ?
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: UI_FONT.helper }}>{t("noSession")}</Text> : <>
         <RuleSelect theme={theme} label={t("session")} value={selection?.key ?? ""} options={[
           { value: "", label: t("choose") }, ...agents.map(agent => ({ value: agent.key, label: agent.title ? `${agent.title} · ${agent.key.slice(0, 8)}` : agent.key })),
         ]} onSelect={setAgentId} />
         {selection && <SessionComparison key={selection.key} agentId={selection.key} savedConfig={savedConfig} config={config}
-          templates={templates} enabled={enabled} theme={theme} />}
+          templates={templates} enabled={enabled} active={active} showDisabledBanner={showDisabledBanner} theme={theme} />}
       </>}
   </View>;
 }

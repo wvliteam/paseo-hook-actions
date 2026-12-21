@@ -3,14 +3,15 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { PendingRuleInputContext, type PendingRuleInputs } from "./modal-dirty-guard";
 import { useSelectTooltip } from "./select-tooltip";
-import { isHovered, withAlpha } from "./ui-primitives";
+import { calibrateReadableColor, isHovered, withAlpha } from "./ui-primitives";
 import { onEscape } from "./web";
 
 type Theme = PluginSurfaceProps["theme"];
 export type SelectOption<Value extends string = string> = { value: Value; label: string; subtitle?: string; description?: string };
 type MenuPlacement = { left: number; width: number; maxHeight: number; top?: number; bottom?: number };
-type OpenSelect = { anchor: View; options: readonly SelectOption[]; value: string; choose(value: string): void; focusOnOpen?: boolean };
+type OpenSelect = { anchor: View; options: readonly SelectOption[]; value?: string; choose(value: string): void; focusOnOpen?: boolean };
 const optionHeight = 44;
 const menuHeightLimit = 280;
 const MenuContext = createContext<{
@@ -18,6 +19,7 @@ const MenuContext = createContext<{
   toggle(menu: OpenSelect): void;
   close(anchor?: View): void;
   tooltip: ReturnType<typeof useSelectTooltip>;
+  revealErrorDetails?: () => void;
 } | null>(null);
 
 function useMenu() {
@@ -28,16 +30,50 @@ function useMenu() {
 
 const ignoreClose = () => {};
 export function useCloseRuleMenu() { return useContext(MenuContext)?.close ?? ignoreClose; }
+export function useRevealRuleErrorDetails() { return useContext(MenuContext)?.revealErrorDetails; }
+export function useHasOpenRuleOverlay() {
+  const menu = useContext(MenuContext);
+  return !!menu?.active || !!menu?.tooltip.owner;
+}
 
-export function RuleSelect<Value extends string>({ label, value, displayValue, description, buttonText, options, disabled = false, showSelectedSubtitle = true, onSelect, theme }: {
-  label: string; value: Value; displayValue?: string; description?: string; buttonText?: string; options: readonly SelectOption<Value>[]; disabled?: boolean;
-  onSelect(value: Value): void; theme: Theme; showSelectedSubtitle?: boolean;
-}) {
+type MenuButtonProps<Value extends string> = {
+  label: string;
+  options: readonly SelectOption<Value>[];
+  disabled?: boolean;
+  onSelect(value: Value): void;
+  theme: Theme;
+};
+
+type SelectionProps<Value extends string> = {
+  value: Value;
+  displayValue?: string;
+  description?: string;
+  showSelectedSubtitle?: boolean;
+  wrapSelectedValue?: boolean;
+};
+
+type ActionMenuProps<Value extends string> = MenuButtonProps<Value> & {
+  accessibilityLabel?: string;
+};
+
+export function RuleSelect<Value extends string>(props: MenuButtonProps<Value> & SelectionProps<Value>) {
+  return <RuleMenuTrigger {...props} />;
+}
+
+export function ActionMenuButton<Value extends string>(props: ActionMenuProps<Value>) {
+  return <RuleMenuTrigger {...props} />;
+}
+
+function RuleMenuTrigger<Value extends string>({
+  label, value, displayValue, description, accessibilityLabel, options, disabled = false,
+  showSelectedSubtitle = true, wrapSelectedValue = false, onSelect, theme,
+}: MenuButtonProps<Value> & Partial<SelectionProps<Value>> & { accessibilityLabel?: string }) {
   const { tx } = useI18n();
   const menu = useMenu();
   const anchor = useRef<View>(null);
   const helpAnchor = useRef<View>(null);
   const open = !!anchor.current && menu.active === anchor.current;
+  const actionMenu = value === undefined;
   const selected = options.find(option => option.value === value);
   const help = selected?.description ?? description;
   const helpOpen = !!helpAnchor.current && menu.tooltip.owner === helpAnchor.current;
@@ -89,10 +125,17 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
     },
   } : {};
 
+  const chevron = <View style={{ transform: [{ rotate: open ? "180deg" : "0deg" }] }}>
+    <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
+  </View>;
+  const selectLabel = <Text numberOfLines={1} style={{
+    color: colors.foregroundMuted, fontSize: 11, fontWeight: "500", lineHeight: 14,
+    ...(wrapSelectedValue ? { flex: 1, minWidth: 0 } : undefined),
+  }}>{label}</Text>;
   return <View style={{ width: "100%", minWidth: 0, gap: 6 }}>
     <View style={{ position: "relative", minWidth: 0 }}>
     <Pressable ref={anchor} collapsable={false} testID="rule-select-trigger" accessibilityRole="button"
-    accessibilityLabel={buttonText ?? (label + ": " + (selected?.label ?? displayValue ?? value))} accessibilityHint={help}
+    accessibilityLabel={actionMenu ? accessibilityLabel ?? label : label + ": " + (selected?.label ?? displayValue ?? value)} accessibilityHint={help}
     accessibilityState={{ disabled, expanded: open }} aria-expanded={open} disabled={disabled}
     {...triggerKeyProps}
     onPress={() => openMenu(false)}
@@ -104,26 +147,37 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
         minHeight: 44,
         justifyContent: "center",
         gap: 2,
-        paddingHorizontal: 12,
-        paddingRight: help && buttonText ? 44 : 12,
+        paddingLeft: 12,
+        paddingRight: help ? 48 : 12,
         paddingVertical: 6,
         borderRadius: 8,
         borderWidth: 1,
+        borderStyle: actionMenu ? "dashed" : "solid",
         borderColor: open ? colors.accent : hovered && !disabled ? colors.foregroundMuted : colors.border,
-        backgroundColor: state.pressed ? colors.surface2 : colors.surface0,
+        backgroundColor: state.pressed ? colors.surface2 : actionMenu && hovered ? colors.surface1 : colors.surface0,
         opacity: disabled ? 0.45 : 1,
       };
     }}>
-    <View style={{ minWidth: 0, gap: 2 }}>
-      {!buttonText && <Text numberOfLines={1} style={{ paddingRight: help ? 20 : 0, color: colors.foregroundMuted, fontSize: 11, fontWeight: "500", lineHeight: 14 }}>{label}</Text>}
-      <View style={{ minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 13, lineHeight: 18 }}>{buttonText ?? displayValue ?? selected?.label ?? (value || tx("请选择"))}</Text>
-        <View style={{ transform: [{ rotate: open ? "180deg" : "0deg" }] }}>
-          <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
-        </View>
+    {actionMenu ? (
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6 }}>
+        <Icon name="Plus" size={15} color={colors.foreground} />
+        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>{label}</Text>
       </View>
-      {!buttonText && showSelectedSubtitle && selected?.subtitle && <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>{selected.subtitle}</Text>}
-    </View>
+    ) : (
+      <View style={{ minWidth: 0, gap: 2 }}>
+        {wrapSelectedValue
+          ? <View style={{ minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>{selectLabel}{chevron}</View>
+          : selectLabel}
+        <View style={{ minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Text testID={wrapSelectedValue ? "rule-select-selected-value" : undefined} numberOfLines={wrapSelectedValue ? undefined : 1} style={{
+            flex: 1, minWidth: 0, color: colors.foreground, fontSize: 13, lineHeight: 18,
+            ...(wrapSelectedValue && Platform.OS === "web" ? { overflowWrap: "anywhere" } : undefined),
+          }}>{displayValue ?? selected?.label ?? (value || tx("请选择"))}</Text>
+          {!wrapSelectedValue && chevron}
+        </View>
+        {showSelectedSubtitle && selected?.subtitle && <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>{selected.subtitle}</Text>}
+      </View>
+    )}
     </Pressable>
     {help && <Pressable ref={helpAnchor} collapsable={false} accessibilityRole="button" accessibilityLabel={label + tx("说明")} hitSlop={4}
       accessibilityHint={tx("查看当前选项的完整说明")}
@@ -131,9 +185,9 @@ export function RuleSelect<Value extends string>({ label, value, displayValue, d
       {...(Platform.OS === "web" && helpOpen ? { "aria-describedby": "rule-select-help" } : {})}
       onHoverIn={() => showHelp("hover")} onHoverOut={() => hideHelp("hover")}
       onFocus={() => showHelp("focus")} onBlur={() => hideHelp("focus")} onPress={() => showHelp("press")}
-      style={({ pressed }) => ({ position: "absolute", right: 2, top: 2, ...(buttonText ? { bottom: 2, width: 38, minHeight: 40 } : { width: 28, height: 22 }),
-        alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: pressed || helpOpen ? colors.surface2 : undefined })}>
-      <Icon name="Info" size={buttonText ? 15 : 12} color={helpOpen ? colors.accent : colors.foregroundMuted} />
+      style={({ pressed }) => ({ position: "absolute", right: 0, top: 0, width: 44, height: 44,
+        alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: pressed || helpOpen ? colors.surface2 : undefined })}>
+      <Icon name="Info" size={14} color={helpOpen ? colors.accent : colors.foregroundMuted} />
     </Pressable>}
     </View>
   </View>;
@@ -179,7 +233,7 @@ function SelectOptions({ menu, placement, theme, close }: { menu: OpenSelect; pl
     <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled bounces={false} style={{ minHeight: 0 }} onScrollBeginDrag={tooltip.dismiss}>
       {menu.options.map((option, index) => <Pressable key={option.value} ref={node => { if (node) rows.current.set(option.value, node); else rows.current.delete(option.value); }}
         collapsable={false} accessibilityRole="button" accessibilityLabel={option.label}
-        accessibilityHint={option.description} accessibilityState={{ selected: option.value === menu.value }}
+        accessibilityHint={option.description} accessibilityState={menu.value === undefined ? undefined : { selected: option.value === menu.value }}
         {...(Platform.OS === "web" ? {
           onKeyDown: (event: KeyboardEvent) => {
             if (!menu.options.length) return;
@@ -209,14 +263,18 @@ function SelectOptions({ menu, placement, theme, close }: { menu: OpenSelect; pl
           <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 18 }}>{option.label}</Text>
           {option.subtitle && <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>{option.subtitle}</Text>}
         </View>
-        {option.value === menu.value && <Text style={{ color: colors.accent }}>✓</Text>}
+        {option.value === menu.value && <Text style={{ color: colors.accent, fontSize: 13 }}>✓</Text>}
       </Pressable>)}
     </ScrollView>
   </View>;
 }
 
-export function RuleEditorScroll({ theme, compact = false, testID, children }: { theme: Theme; compact?: boolean; testID?: string; children: ReactNode }) {
+export function RuleEditorScroll({ theme, compact = false, testID, header, footer, errorDetails, pendingInputs, children }: {
+  theme: Theme; compact?: boolean; testID?: string; header?: ReactNode; footer?: ReactNode;
+  errorDetails?: string; pendingInputs?: PendingRuleInputs; children: ReactNode;
+}) {
   const viewport = useRef<View>(null);
+  const scroll = useRef<ScrollView>(null);
   const tooltip = useSelectTooltip(viewport, theme);
   const { locale } = useI18n();
   // Hint text is captured on hover or focus. A language change may leave layout unchanged.
@@ -242,7 +300,7 @@ export function RuleEditorScroll({ theme, compact = false, testID, children }: {
     return onEscape(() => {
       close(anchor);
       (anchor as unknown as { focus?: () => void } | null)?.focus?.();
-    });
+    }, "overlay");
   }, [menuOpenWithoutTooltip, openSelect, close]);
 
   useLayoutEffect(() => {
@@ -281,16 +339,97 @@ export function RuleEditorScroll({ theme, compact = false, testID, children }: {
   }, [openSelect]);
 
   const updateMenuPosition = () => { tooltip.dismiss(); measureMenu.current?.(); };
-  return <MenuContext.Provider value={{ active: openSelect?.anchor, toggle, close, tooltip }}>
+  const lastScrollOffset = useRef({ x: 0, y: 0 });
+  const syncScrollOffset = useCallback(() => {
+    if (Platform.OS !== "web") return;
+    const node = (scroll.current as unknown as { getScrollableNode?: () => { scrollLeft?: number; scrollTop?: number } | null } | null)?.getScrollableNode?.();
+    if (node) lastScrollOffset.current = { x: node.scrollLeft ?? 0, y: node.scrollTop ?? 0 };
+  }, []);
+  const menuTooltip = {
+    ...tooltip,
+    show: (...args: Parameters<typeof tooltip.show>) => {
+      syncScrollOffset();
+      tooltip.show(...args);
+    },
+  };
+  const handleScroll = (event: { nativeEvent?: { contentOffset?: { x: number; y: number } } }) => {
+    const offset = event.nativeEvent?.contentOffset;
+    if (offset) {
+      if (offset.x === lastScrollOffset.current.x && offset.y === lastScrollOffset.current.y) return;
+      lastScrollOffset.current = { x: offset.x, y: offset.y };
+    }
+    updateMenuPosition();
+  };
+  const showErrorDetails = useCallback(() => {
+    close();
+    scroll.current?.scrollTo({ y: 0, animated: false });
+  }, [close]);
+  const previousError = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (errorDetails && errorDetails !== previousError.current) showErrorDetails();
+    previousError.current = errorDetails;
+  }, [errorDetails, showErrorDetails]);
+  const revealErrorDetails = errorDetails ? showErrorDetails : undefined;
+  return <MenuContext.Provider value={{ active: openSelect?.anchor, toggle, close, tooltip: menuTooltip, revealErrorDetails }}>
+    <PendingRuleInputContext.Provider value={pendingInputs ?? null}>
     <View ref={viewport} collapsable={false} testID={testID} onLayout={updateMenuPosition} style={{ flex: 1, minHeight: 0, position: "relative" }}>
-      <ScrollView testID="rule-editor-scroll" style={{ flex: 1 }} contentContainerStyle={{ padding: compact ? 16 : 24 }}
-        keyboardShouldPersistTaps="handled" scrollEventThrottle={16} onContentSizeChange={updateMenuPosition} onScroll={updateMenuPosition}>
+      {header && (
+        <View
+          testID="rule-editor-header"
+          onStartShouldSetResponder={() => !!openSelect}
+          onResponderRelease={() => close()}
+          style={{
+            flexShrink: 0,
+            paddingHorizontal: compact ? 16 : 24,
+            paddingVertical: compact ? 10 : 12,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+            gap: 8,
+          }}
+        >
+          {header}
+        </View>
+      )}
+      <ScrollView ref={scroll} testID="rule-editor-scroll" style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: compact ? 16 : 24 }}
+        keyboardShouldPersistTaps="handled" scrollEventThrottle={16} onContentSizeChange={updateMenuPosition} onScroll={handleScroll}>
         <View style={{ gap: 16 }} onStartShouldSetResponder={() => !!openSelect} onResponderRelease={() => close()}>
+          {!!errorDetails && (
+            <View testID="rule-editor-error-details" style={{
+              minWidth: 0, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: withAlpha(theme.colors.statusDanger, 0.4),
+              backgroundColor: theme.colors.surface0,
+            }}>
+              <Text selectable style={{
+                color: calibrateReadableColor(theme.colors.statusDanger, theme.colors.surface0), fontSize: 12, lineHeight: 18,
+                ...(Platform.OS === "web" ? { overflowWrap: "anywhere" } : undefined),
+              }}>{errorDetails}</Text>
+            </View>
+          )}
           {children}
         </View>
       </ScrollView>
+      {footer && (
+        <View
+          testID="rule-editor-footer"
+          onStartShouldSetResponder={() => !!openSelect}
+          onResponderRelease={() => close()}
+          style={{
+            flexShrink: 0,
+            paddingHorizontal: compact ? 16 : 24,
+            paddingTop: 12,
+            paddingBottom: compact ? 14 : 18,
+            borderTopWidth: 1,
+            borderTopColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+            gap: 10,
+          }}
+        >
+          {footer}
+        </View>
+      )}
       {openSelect && placement && <SelectOptions menu={openSelect} placement={placement} theme={theme} close={close} />}
       {tooltip.overlay}
     </View>
+    </PendingRuleInputContext.Provider>
   </MenuContext.Provider>;
 }

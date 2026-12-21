@@ -74,6 +74,7 @@ async page => {
     await help.waitFor({ state: "hidden" });
     passed("信息图标悬停与聚焦显示旁侧说明，Escape 和移焦关闭");
     await button(create, "取消").click();
+    await create.waitFor({ state: "hidden" });
 
     await page.getByRole("radio", { name: /^动作与目标 / }).click();
     await button(page, "新建动作").click();
@@ -83,13 +84,15 @@ async page => {
     await types.waitFor();
     assert(await types.getByRole("button").count() === 11, "动作类型数量改变");
     await button(types, "添加会话信息工具").hover();
-    await action.getByTestId("rule-select-hint").getByText(/固定的会话信息工具/).waitFor();
+    await action.getByTestId("rule-select-hint").getByText(/插件内置工具/).waitFor();
     await button(types, "发送通知").click();
     await button(action, /^通知目标:/).click();
     await button(action.getByTestId("rule-select-options"), "Team-Webhook_EN").hover();
     await action.getByTestId("rule-select-hint").getByText(/已登记的 Webhook 通知目标/).waitFor();
     await button(action.getByTestId("rule-select-options"), "Team-Webhook_EN").click();
     await button(action, "取消").click();
+    await button(action, "放弃更改").click();
+    await action.waitFor({ state: "hidden" });
     passed("扩展动作说明与目标说明齐全，目标原名保持不变");
 
     await page.getByRole("radio", { name: /^规则 / }).click();
@@ -127,11 +130,12 @@ async page => {
     passed("保存仍为原始枚举数组和 boolean false，用户动作名称及引用保持不变");
 
     await button(page, "预览匹配").click();
-    const previewDialog = page.getByRole("dialog", { name: "草稿预览匹配" });
+    const previewDialog = page.getByRole("dialog", { name: "预览规则匹配" });
     await pick(page, "预览时机", "请求待处理时");
     await pick(page, "请求种类", "提问");
     await previewDialog.getByText("localized-request", { exact: true }).waitFor();
     await previewDialog.getByText("条件未命中", { exact: true }).waitFor();
+    await button(previewDialog, /^展开更多事件字段/).click();
     await pick(page, "请求提供选项.*", "无选项");
     await previewDialog.getByText("首条命中", { exact: true }).waitFor();
     passed("预览与条件标签一致，未提供和无选项（false）的匹配结果保持区别");

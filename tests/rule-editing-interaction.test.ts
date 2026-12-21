@@ -23,10 +23,42 @@ import { validateRuleSettings } from "../client/shortcut-settings";
 import {
   applyEditedHookRuleToDraft,
   createHookRuleEditSession,
+  hasNewRuleDraftChanges,
   inspectHookRuleEditConflict,
+  type NewEventDraft,
   resolveHookEditTargetIndex,
 } from "../client/rule-edit-session";
 import { MAX_RECOVERY_RULES } from "../shared/rules";
+import { clearPendingFields, pendingFieldId, removePendingCondition, type PendingRuleInputs } from "../client/modal-dirty-guard";
+
+test("pending field drafts follow surviving condition slots and clearing a step leaves other scopes intact", () => {
+  const failed = (group: number, row: number) => pendingFieldId(["condition", "failed", group, row]);
+  const started = pendingFieldId(["condition", "started", 0, 0]);
+  const a = pendingFieldId(["step", "failed", "s1", "text"]);
+  const b = pendingFieldId(["step", "failed", "s10", "text"]);
+  let fields = new Map([[failed(0, 0), "removed"], [failed(0, 1), "first survivor"],
+    [failed(1, 0), "second group"], [started, "other timing"], [a, "other step"], [b, "keep step"]]);
+  const pending: PendingRuleInputs = {
+    get values() { return fields; },
+    set(id, value) { if (value === undefined) fields.delete(id); else fields.set(id, value); },
+    remap(mapKey) {
+      fields = new Map([...fields].flatMap(([key, value]) => {
+        const next = mapKey(key);
+        return next === null ? [] : [[next, value] as const];
+      }));
+    },
+  };
+  removePendingCondition(pending, "failed", 0, 0, false);
+  assert.equal(fields.get(failed(0, 0)), "first survivor");
+  assert.ok(!fields.has(failed(0, 1)));
+  removePendingCondition(pending, "failed", 0, 0, true);
+  assert.equal(fields.get(failed(0, 0)), "second group");
+  assert.ok(!fields.has(failed(1, 0)));
+  clearPendingFields(pending, ["step", "failed", "s1"]);
+  assert.equal(fields.get(started), "other timing");
+  assert.equal(fields.get(b), "keep step");
+  assert.ok(!fields.has(a));
+});
 
 function makeRule(overrides: Partial<HookRule> & { id: string }): HookRule {
   return {
@@ -37,6 +69,35 @@ function makeRule(overrides: Partial<HookRule> & { id: string }): HookRule {
     ...overrides,
   };
 }
+
+test("new rule dirty check keeps inactive timing edits without treating timing visits as edits", () => {
+  const failure = settingsSchema.parse({}).rules[0];
+  const a = makeRule({ id: failure.id, event: "completed" });
+  const b = makeRule({ id: failure.id, event: "started" });
+  const cached = new Map<HookRule["event"], NewEventDraft>([
+    ["completed", { rule: a, initial: a, blocked: [] }],
+    ["started", { rule: b, initial: b, blocked: [] }],
+  ]);
+  const dirty = (activeHook: HookRule | null, extra: Partial<Parameters<typeof hasNewRuleDraftChanges>[0]> = {}) =>
+    hasNewRuleDraftChanges({
+      failureRule: failure, initialFailure: failure, activeHook, eventDrafts: cached,
+      hasPreset: false, hasBlockedItems: false, ...extra,
+    });
+
+  assert.equal(dirty(a), false);
+  assert.equal(dirty(b), false);
+  assert.equal(dirty(null), false);
+  const editedB = { ...b, displayName: "Edited on B" };
+  assert.equal(dirty(editedB), true);
+  cached.set("started", { rule: editedB, initial: b, blocked: [] });
+  assert.equal(dirty(a), true);
+  assert.equal(dirty(b), false, "the live form can revert its stale cached value");
+  cached.set("started", { rule: b, initial: b, blocked: [] });
+  assert.equal(dirty(a), false);
+  assert.equal(dirty(a, { failureRule: { ...failure, description: "Edited in failure form" } }), true);
+  assert.equal(dirty(a, { hasPreset: true }), true);
+  assert.equal(dirty(a, { hasBlockedItems: true }), true);
+});
 
 test("filterHookRulesForEditor keeps the actively edited rule visible even when its event, id, or enabled state stops matching filters", () => {
   const rules: HookRule[] = [

@@ -46,7 +46,9 @@ async page => {
         await page.getByRole('alert').waitFor();
         await switchLanguage('zh-CN');
         await button('保存动作').waitFor();
-        check(await page.getByRole('alert').textContent() === raw, 'raw library error changed');
+        const footer = page.getByTestId('rule-editor-footer');
+        check(await footer.getByRole('alert').textContent() === raw.split('\n')[0], 'summary lost first untranslated error line');
+        check(await page.getByTestId('rule-editor-error-details').textContent() === raw, 'raw library error changed');
       }
     });
     await observe('Webhook：插件成功诊断在中英双向切换时更新', async () => {
@@ -74,13 +76,19 @@ async page => {
     });
     await observe('事件表单：默认时机标签与说明跟随语言，草稿保留原文', async () => {
       await page.evaluate(() => window.host.open('event-form', 'en', ''));
+      await page.getByRole('textbox', {name: 'Rule name', exact: true}).waitFor();
+      await button('Rule ID and notes').click();
       await page.getByRole('textbox', {name: 'Rule ID', exact: true}).waitFor();
+      await page.getByRole('checkbox', {name: 'All providers (*)', exact: true}).waitFor();
+      await page.getByRole('textbox', {name: 'Custom session provider', exact: true}).waitFor();
       check(await page.getByRole('button', {name: /^Trigger event:/}).count() === 1, 'default timing label untranslated');
       check(!(await page.locator('body').innerText()).includes('实时轮次成功结束。'), 'timing description untranslated');
       await button('Edit parameters').click();
       check(await page.getByRole('textbox', {name: 'Note text', exact: true}).inputValue() === '取消', 'initial raw note');
       await switchLanguage('zh-CN');
       await page.getByRole('textbox', {name: '规则标识', exact: true}).waitFor();
+      await page.getByRole('checkbox', {name: '全部引擎 (*)', exact: true}).waitFor();
+      await page.getByRole('textbox', {name: '自定义会话引擎', exact: true}).waitFor();
       check((await page.locator('body').innerText()).includes('实时轮次成功结束。'), 'Chinese timing description missing');
       await switchLanguage('en');
       await page.getByRole('textbox', {name: 'Rule ID', exact: true}).waitFor();
@@ -89,12 +97,12 @@ async page => {
     await observe('事件表单：本地条件与整体校验中英双向更新', async () => {
       for (const locale of ['en', 'zh-CN']) {
         await page.evaluate(locale => window.host.open('event-form', locale, ''), locale);
-        await page.getByRole('textbox', {name: locale === 'en' ? 'Rule ID' : '规则标识', exact: true}).waitFor();
+        await page.getByRole('textbox', {name: locale === 'en' ? 'Rule name' : '规则名称', exact: true}).waitFor();
         const text = await page.locator('body').innerText();
         check(text.includes(locale === 'en' ? 'Invalid regular expression' : '正则表达式无效'), 'condition validation untranslated');
         check(text.includes(locale === 'en' ? 'Enter a session provider scope (* means all providers).' : '请填写会话引擎范围（填写 * 表示全部）。'), 'form validation untranslated');
         await switchLanguage(locale === 'en' ? 'zh-CN' : 'en');
-        await page.getByRole('textbox', {name: locale === 'en' ? '规则标识' : 'Rule ID', exact: true}).waitFor();
+        await page.getByRole('textbox', {name: locale === 'en' ? '规则名称' : 'Rule name', exact: true}).waitFor();
         check((await page.locator('body').innerText()).includes(locale === 'en' ? '正则表达式无效' : 'Invalid regular expression'), 'condition did not update');
       }
     });

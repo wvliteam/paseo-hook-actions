@@ -112,3 +112,14 @@ test("rule labels survive import and search without invalidating live executions
   assert.notEqual(ruleVersion(named, []), ruleVersion({ ...named, actionListId: chain.id }, [chain]));
   assert.equal(ruleVersion(hook, [chain]), ruleVersion({ ...hook, description: "updated" }, [chain]));
 });
+
+test("adding or deleting the first rule does not count surviving rules as moved", () => {
+  const added = { ...failure, id: "new-first" };
+  const expanded = { ...base, rules: [added, ...base.rules] };
+  assert.deepEqual(draftChanges(base, expanded), [
+    { group: "rules", id: added.id, kind: "added" },
+  ]);
+  assert.deepEqual(draftChanges(expanded, base), [
+    { group: "rules", id: added.id, kind: "removed" },
+  ]);
+});

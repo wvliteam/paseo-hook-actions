@@ -15,13 +15,13 @@ export function RulePresetPicker({ selectedId, theme, compact, disabled = false,
   onApply(preset: RulePreset): void;
 }) {
   const { tx, locale } = useI18n();
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(true);
   const closeMenu = useCloseRuleMenu();
   const colors = theme.colors;
   const activePreset = rulePresets.find(preset => preset.id === selectedId);
 
   return (
-    <View style={{ gap: 10, padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
+    <View style={{ gap: 10, padding: 12, borderRadius: 12, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={tx("从场景预设填充")}
@@ -32,22 +32,31 @@ export function RulePresetPicker({ selectedId, theme, compact, disabled = false,
       >
         <View style={{ flex: 1, gap: 2 }}>
           <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{tx("从场景预设快速填充")}</Text>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-            {activePreset ? tx("已套用：{{p0}}（可继续修改下方任意字段）", { p0: tx(activePreset.title) }) : tx("点击常见场景一键填充触发时机、条件与动作，再按需微调。")}
-          </Text>
+          {activePreset && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+            {tx("已套用：{{p0}}（可继续修改下方任意字段）", { p0: tx(activePreset.title) })}
+          </Text>}
         </View>
         <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={15} color={colors.foregroundMuted} />
       </Pressable>
 
+      {activePreset && (
+        <View style={{ gap: 4 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{tx(activePreset.summary)}</Text>
+          {activePreset.hint && <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{tx(activePreset.hint)}</Text>}
+        </View>
+      )}
+
       {expanded && (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
           {rulePresets.map(preset => {
             const selected = preset.id === selectedId;
+            const hint = tx(preset.eventLabel) + ". " + [tx(preset.summary), preset.hint && tx(preset.hint)].filter(Boolean).join(" ");
             return (
               <Pressable
                 key={preset.id}
                 accessibilityRole="button"
                 accessibilityLabel={tx("套用预设 ") + tx(preset.title)}
+                accessibilityHint={hint}
                 accessibilityState={{ selected, disabled }}
                 aria-selected={selected}
                 disabled={disabled}
@@ -56,11 +65,12 @@ export function RulePresetPicker({ selectedId, theme, compact, disabled = false,
                   const hovered = isHovered(state);
                   return {
                     flexGrow: 1,
-                    flexBasis: compact ? "100%" : "47%",
-                    minWidth: compact ? 0 : 220,
-                    paddingHorizontal: 11,
-                    paddingVertical: 10,
-                    gap: 5,
+                    flexBasis: compact ? "46%" : "31%",
+                    minWidth: 0,
+                    minHeight: 44,
+                    justifyContent: "center",
+                    paddingHorizontal: 9,
+                    paddingVertical: 8,
                     borderRadius: 8,
                     borderWidth: 1,
                     borderColor: selected ? colors.accent : hovered && !disabled ? withAlpha(colors.foregroundMuted, 0.45) : colors.border,
@@ -69,24 +79,9 @@ export function RulePresetPicker({ selectedId, theme, compact, disabled = false,
                   };
                 }}
               >
-                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                  <Text numberOfLines={1} style={{ flex: 1, color: selected ? colors.accent : colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
-                    {tx(preset.title)}
-                  </Text>
-                  <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5, borderWidth: 1, borderColor: selected ? withAlpha(colors.accent, 0.35) : colors.border, backgroundColor: colors.surface1 }}>
-                    <Text style={{ color: selected ? colors.accent : colors.foregroundMuted, fontSize: 10.5, fontWeight: "500" }}>
-                      {tx(preset.eventLabel)}
-                    </Text>
-                  </View>
-                </View>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
-                  {tx(preset.summary)}
+                <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 17, fontWeight: "600" }}>
+                  {tx(preset.title)}
                 </Text>
-                {!!preset.hint && (
-                  <Text style={{ color: selected ? colors.accent : colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-                    {tx(preset.hint)}
-                  </Text>
-                )}
               </Pressable>
             );
           })}

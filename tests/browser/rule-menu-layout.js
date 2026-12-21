@@ -4,6 +4,7 @@ async page => {
   const preview = page.url();
   const results = [];
   page.setDefaultTimeout(4500);
+  await page.getByRole("button", { name: "重置演示", exact: true }).click();
   for (const width of [990, 375]) {
     await page.setViewportSize({ width, height: 800 });
     for (const kind of ["existing", "AND", "OR"]) {
@@ -56,20 +57,43 @@ async page => {
     const scroller = editor.getByTestId("rule-editor-scroll");
     const timing = editor.getByRole("button", { name: /^触发时机:/ });
     const enable = editor.getByRole("checkbox", { name: "启用规则" });
+    await editor.getByRole("button", { name: "从场景预设填充", exact: true }).click();
     const formLayout = async valueLabel => {
-      const box = locator => locator.boundingBox();
       const select = label => editor.getByRole("button", { name: new RegExp("^" + label + ":") }).first();
-      const [hook, toggle, id, field, operator, value, remove, scope, action, cancel, confirm] = await Promise.all([
-        timing, enable, editor.getByRole("textbox", { name: "规则标识" }), select("字段"), select("比较方式"),
-        editor.getByRole("textbox", { name: valueLabel, exact: true }), editor.getByRole("button", { name: "删除条件" }),
-        editor.getByRole("button", { name: "工作区范围" }), select("执行动作"),
-        editor.getByRole("button", { name: "取消", exact: true }), editor.getByRole("button", { name: "添加到草稿", exact: true }),
-      ].map(box));
-      if (!(hook.y < toggle.y && toggle.y < id.y && id.y < field.y && field.y < scope.y && scope.y < action.y &&
-        action.y < confirm.y && Math.abs(cancel.y - confirm.y) <= 1 && cancel.x < confirm.x)) throw new Error("规则编辑区段或底部按钮顺序不一致");
-      if (Math.abs(field.y - operator.y) > 1 || remove.x <= operator.x ||
-        (width === 375 ? value.y < field.y + field.height : Math.abs(field.y - value.y) > 3)) throw new Error("条件行没有按可用宽度排列");
-      return [toggle.y - hook.y, id.y - toggle.y, field.x, field.width, operator.x, value.width, value.y - field.y, remove.x, confirm.width];
+      const hook = await timing.boundingBox();
+      const toggle = await enable.boundingBox();
+      const name = await editor.getByRole("textbox", { name: "规则名称", exact: true }).boundingBox();
+      const details = await editor.getByRole("button", { name: "规则标识与备注", exact: true }).boundingBox();
+      const field = await select("字段").boundingBox();
+      const operator = await select("比较方式").boundingBox();
+      const value = await editor.getByRole("textbox", { name: valueLabel, exact: true }).boundingBox();
+      const remove = await editor.getByRole("button", { name: "删除条件" }).boundingBox();
+      const scope = await editor.getByRole("button", { name: "工作区范围" }).boundingBox();
+      const action = await select("执行动作").boundingBox();
+      const cancel = await editor.getByRole("button", { name: "取消", exact: true }).boundingBox();
+      const confirm = await editor.getByRole("button", { name: "添加到草稿", exact: true }).boundingBox();
+      if (!(hook.y < toggle.y && toggle.y < name.y && name.y < details.y)) throw new Error("规则基本信息区段顺序不一致");
+      if (!(details.y < field.y && field.y < scope.y && scope.y < action.y)) throw new Error("规则匹配条件、工作区与执行步骤顺序不一致");
+      if (confirm.y <= hook.y || Math.abs(cancel.y - confirm.y) > 1 || cancel.x >= confirm.x) throw new Error("底部按钮顺序不一致");
+      const centerY = box => box.y + box.height / 2;
+      const valueAligned = width === 375
+        ? value.y >= field.y + field.height
+        : Math.abs(centerY(field) - centerY(value)) <= 1;
+      if (Math.abs(centerY(field) - centerY(operator)) > 1 ||
+        Math.abs(centerY(field) - centerY(remove)) > 1 ||
+        remove.x <= operator.x || !valueAligned) {
+        throw new Error("条件行没有按可用宽度排列");
+      }
+      return {
+        nameOffset: name.y - toggle.y,
+        detailsOffset: details.y - name.y,
+        fieldX: field.x,
+        fieldWidth: field.width,
+        operatorX: operator.x,
+        valueWidth: value.width,
+        removeX: remove.x,
+        confirmWidth: confirm.width,
+      };
     };
     const recoveryLayout = await formLayout("值");
     const beforeTiming = await enable.boundingBox();
@@ -87,8 +111,10 @@ async page => {
     await menu.getByRole("button", { name: "新会话启动前", exact: true }).click();
     await editor.getByRole("button", { name: "添加匹配条件" }).click();
     const eventLayout = await formLayout("条件值");
-    // Hook descriptions may wrap to different heights; shared controls keep their geometry.
-    if (eventLayout.some((n, i) => i > 0 && Math.abs(n - recoveryLayout[i]) > 1)) throw new Error("切换 Hook 后共用控件的间距、宽度或对齐发生改变");
+    // Field labels can wrap to different heights. formLayout checks row alignment; compare shared widths and positions independently.
+    for (const [property, value] of Object.entries(eventLayout)) {
+      if (Math.abs(value - recoveryLayout[property]) > 1) throw new Error("切换 Hook 后共用控件的间距、宽度或对齐发生改变: " + property);
+    }
     if (await enable.getAttribute("aria-checked") !== "false") throw new Error("新建事件规则应默认停用");
     await enable.click();
     await editor.getByRole("button", { name: "删除条件" }).click();
@@ -107,8 +133,16 @@ async page => {
     if (await editor.getByRole("textbox", { name: "命令", exact: true }).count()) throw new Error("规则仍暴露命令参数编辑");
     results.push({ name: width + "px · 底部菜单向上展开并选择预配置命令", status: "passed" });
 
-    await editor.getByRole("button", { name: "＋ 添加动作" }).click();
+    const appendAction = editor.getByRole("button", { name: "＋ 添加动作", exact: true });
+    await appendAction.press("ArrowDown");
+    await menu.waitFor();
+    await page.waitForFunction(() => {
+      const options = document.querySelector('[data-testid="rule-select-options"]');
+      return options?.contains(document.activeElement);
+    });
+    if (await menu.locator('[aria-selected="true"]').count()) throw new Error("追加动作菜单不应有已选项");
     await menu.getByRole("button", { name: "内置 · 发送接续提示", exact: true }).click();
+    await menu.waitFor({ state: "hidden" });
     const field = editor.getByRole("button", { name: /^字段:/ }).first();
     const operator = editor.getByRole("button", { name: /^比较方式:/ }).first();
     await field.evaluate(el => el.scrollIntoView({ block: "center" }));
@@ -130,6 +164,65 @@ async page => {
     await scroller.evaluate(el => { el.scrollTop = el.scrollHeight; });
     await menu.waitFor({ state: "hidden" });
     results.push({ name: width + "px · 菜单切换、点击外部和表单滚动", status: "passed" });
+  }
+  const layoutCases = [
+    { windowWidth: 990, modalWidth: 520, locale: "zh-CN" },
+    { windowWidth: 375, locale: "zh-CN" },
+    { windowWidth: 320, locale: "en" },
+  ];
+  for (const { windowWidth, modalWidth, locale } of layoutCases) {
+    await page.setViewportSize({ width: windowWidth, height: 800 });
+    const url = new URL(preview);
+    url.searchParams.set("lang", locale);
+    await page.goto(url.href);
+    const english = locale === "en";
+    const labels = english
+      ? { view: "Inspect rule codex-turn-limit", title: "Edit rule", field: "Field", provider: "Session provider", error: "Error code", value: "Value" }
+      : { view: "查看规则 codex-turn-limit", title: "编辑规则", field: "字段", provider: "会话引擎", error: "错误码", value: "值" };
+    await page.getByRole("button", { name: labels.view, exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: labels.title, exact: true });
+    if (modalWidth) await dialog.evaluate((el, measuredWidth) => { el.style.width = measuredWidth + "px"; }, modalWidth);
+    for (const label of [labels.provider, labels.error]) {
+      const button = dialog.getByRole("button", { name: labels.field + ": " + label, exact: true });
+      const value = button.getByTestId("rule-select-selected-value");
+      await value.scrollIntoViewIfNeeded();
+      const readable = await value.evaluate((el, expectedLabel) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const box = el.getBoundingClientRect();
+        const trigger = el.closest('[role="button"]');
+        const boundary = trigger.getBoundingClientRect();
+        const glyphs = [...range.getClientRects()];
+        return el.textContent === expectedLabel && trigger.getAttribute("aria-expanded") === "false" && glyphs.length > 0 &&
+          glyphs.every(rect => rect.left >= Math.max(box.left, boundary.left) - 1
+            && rect.right <= Math.min(box.right, boundary.right, window.innerWidth) + 1
+            && rect.top >= Math.max(box.top, boundary.top) - 1
+            && rect.bottom <= Math.min(box.bottom, boundary.bottom) + 1);
+      }, label);
+      if (!readable) throw new Error(windowWidth + "px " + locale + " · 关闭的字段选择器必须完整显示 " + label);
+    }
+    const errorRow = dialog.getByTestId("rule-condition-controls").filter({
+      has: page.getByRole("button", { name: labels.field + ": " + labels.error, exact: true }),
+    });
+    const operand = errorRow.getByRole("textbox", { name: labels.value, exact: true });
+    const code = "session_turn_limit_exceeded";
+    const [fieldBox, inputBox, rowBox] = await Promise.all([
+      errorRow.getByRole("button", { name: labels.field + ": " + labels.error, exact: true }).boundingBox(),
+      operand.boundingBox(), errorRow.boundingBox(),
+    ]);
+    if (!fieldBox || !inputBox || !rowBox || inputBox.y + 1 < fieldBox.y + fieldBox.height || inputBox.width < rowBox.width - 2) {
+      throw new Error(windowWidth + "px " + locale + " · 受限弹窗中条件值应换到完整宽度的一行");
+    }
+    await operand.click();
+    await operand.press("ControlOrMeta+a");
+    const selected = await operand.evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd));
+    if (selected !== code) throw new Error(windowWidth + "px " + locale + " · 必须能选中完整的错误码");
+    await operand.press("ArrowRight");
+    await operand.press("Backspace");
+    if (await operand.inputValue() !== code.slice(0, -1)) throw new Error("错误码末尾应可在输入框内逐字编辑");
+    await operand.press("d");
+    if (await operand.inputValue() !== code) throw new Error("错误码编辑不得修改有效值语义");
+    results.push({ name: (modalWidth ? windowWidth + "px 宿主 / " + modalWidth + "px 弹窗" : windowWidth + "px") + " · " + locale + " 条件标签可读且完整错误码可选可编辑", status: "passed" });
   }
   return results;
 }

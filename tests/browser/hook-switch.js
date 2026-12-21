@@ -49,6 +49,8 @@ async page => {
       assert(await button("更新草稿", dialog).isEnabled(), "切回原 Hook 未恢复共享链与条件");
       await choose(dialog, "触发时机", "轮次开始时");
       await button("取消", dialog).click();
+      await button("放弃更改", dialog).click();
+      await dialog.waitFor({ state: "hidden" });
       dialog = await edit();
       await dialog.getByText(/原始理由/).waitFor();
       await choose(dialog, "触发时机", "轮次开始时");
@@ -65,8 +67,8 @@ async page => {
           stored.hookRules[0].actions[0].stepId === "reply" && stored.actionLists[0].actions[0].reason === "原始理由", "修正结果或原共享链保存错误");
       } else {
         await button("重置演示").click();
-        await button("保存规则").click();
-        await page.getByRole("alert").filter({ hasText: /预览数据已更新/ }).waitFor();
+        await button("核对差异并覆盖…").waitFor();
+        assert(await button("保存规则").isDisabled(), "外部更新后保存按钮未保留冲突禁用保护");
         dialog = await edit();
         await button("执行动作: " + nextAction, dialog).waitFor();
         await button("取消", dialog).click();
@@ -76,6 +78,42 @@ async page => {
     await seed();
     await button("新增规则").click();
     const create = page.getByRole("dialog", { name: "新增规则" });
+    const enabled = create.getByRole("checkbox", { name: "启用规则", exact: true });
+    assert(!await enabled.isChecked(), "空白失败规则应默认停用");
+    await choose(create, "触发时机", "轮次成功后");
+    assert(!await enabled.isChecked(), "空白事件规则应默认停用");
+    await choose(create, "触发时机", "轮次失败后");
+    assert(!await enabled.isChecked(), "未修改的草稿切回失败时机后仍应停用");
+    await create.getByRole("textbox", { name: "值", exact: true }).last().fill("custom-error");
+    await button("添加到草稿", create).click();
+    await button("保存规则").click();
+    await button("编辑规则列表").waitFor();
+    const savedRule = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).rules.find(rule => rule.id === "failure-recovery"), storage);
+    assert(savedRule && !savedRule.enabled, "空白失败规则应以停用状态持久化");
+
+    await button("新增规则").click();
+    await enabled.click();
+    await choose(create, "触发时机", "轮次成功后");
+    assert(await enabled.isChecked(), "首次切换时机应保留用户显式启用状态");
+    await choose(create, "触发时机", "轮次开始时");
+    assert(await enabled.isChecked(), "首次进入另一事件时机应保留显式启用状态");
+    await enabled.click();
+    await choose(create, "触发时机", "轮次成功后");
+    assert(await enabled.isChecked(), "切回成功时机应恢复该时机自己的启用状态");
+    await choose(create, "触发时机", "轮次开始时");
+    assert(!await enabled.isChecked(), "切回开始时机应恢复该时机自己的停用状态");
+    await button("套用预设 Codex 轮次上限压缩续跑", create).click();
+    assert(await enabled.isChecked(), "启用状态的场景预设仍应采用其预设值");
+    await button("从场景预设填充", create).click();
+    await button("套用预设 临时网络或限流错误续跑", create).click();
+    assert(!await enabled.isChecked(), "停用状态的场景预设仍应采用其预设值");
+    await button("取消", create).click();
+    await button("放弃更改", create).click();
+    await create.waitFor({ state: "hidden" });
+    results.push({ name: "空白规则默认停用、时机切换保留显式启停且场景预设采用原配置", status: "passed" });
+
+    await seed();
+    await button("新增规则").click();
     await choose(create, "比较方式", "正则匹配");
     await create.getByRole("textbox", { name: "值" }).fill("custom-pattern");
     await choose(create, "触发时机", "轮次开始时");
@@ -113,6 +151,8 @@ async page => {
     assert(!await button("＋ 添加动作", create).count(), "权限应答仍可追加步骤");
     assert(await button("下移", create).first().isDisabled(), "使用排序使权限应答移到链中间");
     await button("取消", create).click();
+    await button("放弃更改", create).click();
+    await create.waitFor({ state: "hidden" });
     results.push({ name: "失效多步骤可逐项修正，消息完成条件和权限应答遵守末步约束", status: "passed" });
     return results;
   } finally {

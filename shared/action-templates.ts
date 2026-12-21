@@ -11,6 +11,7 @@ import {
   type HookAction, type HookConfig, type Target,
 } from "./hook-actions";
 import { targetConnectionIssue } from "./targets";
+import { cloneJsonConfig } from "./clone-json-config";
 
 type ExecutableConfig = Pick<HookConfig, "rules" | "hookRules" | "actionLists"> & { enabled: boolean };
 
@@ -89,7 +90,7 @@ export function shortcutIssue(entry: ActionTemplate, targets: readonly Target[])
 }
 
 export function bindShortcut(entry: ActionTemplate, stepId?: string): HookAction {
-  const { stepId: _oldStep, ...action } = structuredClone(entry.action);
+  const { stepId: _oldStep, ...action } = cloneJsonConfig(entry.action);
   const binding = { shortcutId: shortcutIdFor(entry), ...(stepId !== undefined && { stepId }) };
   if (action.type === "compact") return { type: "command", command: "compact", ...binding };
   return { ...action, ...binding };

@@ -82,7 +82,7 @@ input[aria-invalid="true"]:focus-visible, textarea[aria-invalid="true"]:focus-vi
   background: var(--statusSuccess);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--statusSuccess) 18%, transparent);
 }
-.preview-actions { display: flex; gap: 8px; align-items: center; }
+.preview-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .preview-actions button {
   appearance: none;
   padding: 0 11px;
@@ -167,6 +167,7 @@ h1 {
 
 .section-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -278,6 +279,7 @@ h2 {
   overflow: hidden;
 }
 .rule-select-dialog:has([data-testid="compact-modal-viewport"]) { width: min(520px, 100%); }
+.rule-select-dialog:has([data-testid="wide-modal-viewport"]) { width: min(920px, 94vw); }
 .rule-select-dialog:has(> .rule-modal-viewport) > header { flex: none; }
 .rule-modal-viewport { display: flex; flex: 0 1 auto; flex-direction: column; min-height: 0; }
 .rule-modal-viewport > div, .rule-modal-viewport [data-testid="rule-editor-scroll"] { flex-basis: auto !important; }

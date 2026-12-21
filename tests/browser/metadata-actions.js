@@ -1,5 +1,6 @@
 // Run against the H5 settings preview with playwright-cli run-code.
 async page => {
+  page.setDefaultTimeout(8000);
   const btn = (scope, name) => scope.getByRole("button", { name, exact: typeof name === "string" });
   const box = (scope, name) => scope.getByRole("textbox", { name, exact: true });
   const pick = async (scope, label, option, n = 0) => {
@@ -18,6 +19,7 @@ async page => {
       { id: "summary", name: "接收摘要提示", action: { type: "prompt", prompt: "Summarize.", completion: "accepted" } },
     ] })), libraryKey);
     await page.reload();
+    await page.getByRole("radio", { name: /^动作与目标 / }).click();
     await btn(page, "新建动作").click();
     const action = page.getByRole("dialog", { name: "新建动作" });
     await box(action, "动作名称").fill("记录权限结果");
@@ -27,6 +29,8 @@ async page => {
     await pick(action, "选择字段", "处理结果");
     await box(action, "新元数据键名").fill("details");
     await btn(action, "添加元数据键").click();
+    await box(action, "文本值").fill("plain-text-without-quotes");
+    await action.getByRole("radiogroup", { name: "值类型" }).getByRole("radio", { name: "JSON", exact: true }).click();
     await box(action, "JSON 值").fill("{");
     await action.getByText("请输入有效的 JSON 值。").waitFor();
     const saveAction = btn(action, "保存动作");
@@ -43,6 +47,7 @@ async page => {
     const patch = metadata.action.patch, prefix = "paseo-turn-limit-recovery.custom.";
     if (patch[prefix + "status"].fieldId !== "resolution" || patch[prefix + "details"].value.count !== 0 ||
         patch[prefix + "details"].value.active !== false || patch[prefix + "obsolete"].value !== null) throw new Error("动作管理中的元数据参数改变");
+    await page.getByRole("radio", { name: /^规则 / }).click();
     await btn(page, "新增规则").click();
     const rule = page.getByRole("dialog", { name: "新增规则" });
     const step = async (index, name) => {
@@ -54,6 +59,7 @@ async page => {
       }
     };
     await pick(rule, "触发时机", "请求处理后");
+    await btn(rule, "规则标识与备注").click();
     await box(rule, "规则标识").fill("remember-result");
     await step(0, "记录权限结果");
     if (await btn(rule, "添加元数据键").count() || await box(rule, "JSON 值").count()) throw new Error("规则能够覆盖元数据参数");
@@ -70,6 +76,7 @@ async page => {
     await page.setViewportSize({ width: 375, height: 830 });
     await btn(page, "新增规则").click();
     await pick(rule, "触发时机", "轮次成功后");
+    await btn(rule, "规则标识与备注").click();
     await box(rule, "规则标识").fill("chain-preview");
     await btn(rule, "工作区范围").click();
     await rule.getByRole("checkbox", { name: "预览工作区" }).click();

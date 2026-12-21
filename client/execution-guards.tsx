@@ -18,7 +18,13 @@ const advancedGuardLabels: Record<keyof AdvancedGuardDraft, string> = {
 };
 
 /** Owns standalone execution forms while their hook state survives temporary loading/error screens. */
-export function useExecutionGuardSettings(settings: SettingsState<typeof settingsSchema>, isEditing: boolean, theme: PluginSurfaceProps["theme"], layout: PluginSurfaceProps["layout"]) {
+export function useExecutionGuardSettings(
+  settings: SettingsState<typeof settingsSchema>,
+  isEditing: boolean,
+  theme: PluginSurfaceProps["theme"],
+  layout: PluginSurfaceProps["layout"],
+  pauseWhileEditing: () => Promise<boolean>,
+) {
   const { tx, builtin } = useI18n();
   const toast = useToast();
   const [timeoutOpen, setTimeoutOpen] = useState(false);
@@ -38,7 +44,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
   );
   const [advancedError, setAdvancedError] = useState("");
   const [ownsSaveStatus, setOwnsSaveStatus] = useState(false);
-  const [saveFailure, setSaveFailure] = useState<{ origin: "toggle" | "timeout" | "advanced"; thrown?: string } | null>(null);
+  const [saveFailure, setSaveFailure] = useState<{ origin: "toggle" | "timeout" | "advanced"; requestedEnabled?: boolean; thrown?: string } | null>(null);
   const inFlight = useRef(false);
   const [containerWidth, setContainerWidth] = useState(0);
   const compactFields = layout.compact || (containerWidth > 0 && containerWidth < 560);
@@ -79,7 +85,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
 
   const primaryFill = primaryButtonFill(theme);
   const buttonStyle = (primary = false) => ({
-    minHeight: 38, justifyContent: "center" as const, paddingHorizontal: 14, borderRadius: 8,
+    minHeight: 40, justifyContent: "center" as const, paddingHorizontal: 14, borderRadius: 8,
     backgroundColor: primary ? primaryFill : theme.colors.surface0,
     borderWidth: primary ? 0 : 1, borderColor: theme.colors.border,
     opacity: settings.saving ? 0.5 : 1,
@@ -88,24 +94,35 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
   if (settings.status !== "ready") return null;
 
   const save = async (origin: "toggle" | "timeout" | "advanced", patch: Partial<typeof settings.values>) => {
-    if (settings.saving || isEditing || inFlight.current) return false;
+    const draftPause = isEditing && origin === "toggle" && settings.values.enabled && patch.enabled === false;
+    if (settings.saving || (isEditing && !draftPause) || inFlight.current) return false;
     inFlight.current = true;
     setOwnsSaveStatus(true);
     setSaveFailure(null);
     try {
-      const ok = await settings.save({ ...settings.values, ...patch }, settings.revision);
-      if (!ok) setSaveFailure({ origin });
+      const ok = draftPause
+        ? await pauseWhileEditing()
+        : await settings.save({ ...settings.values, ...patch }, settings.revision);
+      if (!ok) setSaveFailure({ origin, requestedEnabled: patch.enabled });
       return ok;
     } catch (error) {
-      setSaveFailure({ origin, thrown: error instanceof Error ? error.message : undefined });
+      setSaveFailure({ origin, requestedEnabled: patch.enabled, thrown: error instanceof Error ? error.message : undefined });
       return false;
     } finally { inFlight.current = false; }
   };
   const saveFailureBanner = (origin: "toggle" | "timeout" | "advanced") => {
     if (saveFailure?.origin !== origin) return null;
+    if (origin === "toggle") {
+      // A failed write response does not prove whether the host committed the change.
+      return <AlertBanner tone="danger" theme={theme}>
+        {tx(saveFailure.requestedEnabled === false
+          ? "未能确认自动规则已暂停。请核对开关状态后重试。"
+          : "未能确认自动规则已启用。请核对开关状态后重试。")}
+      </AlertBanner>;
+    }
     const detail = saveFailure.thrown ?? settings.saveError;
     return <AlertBanner tone="danger" theme={theme}>
-      {tx(origin === "toggle" ? "自动规则开关保存失败" : "执行设置保存失败")}{detail ? " · " + detail : ""}
+      {tx("执行设置保存失败")}{detail ? " · " + detail : ""}
     </AlertBanner>;
   };
 
@@ -176,7 +193,9 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
   };
 
   const globalHint = isEditing
-    ? tx("编辑规则时暂不可修改总开关")
+    ? settings.values.enabled
+      ? tx("可立即暂停；未保存的规则草稿会保留。")
+      : tx("编辑规则时不可重新启用；请先保存或退出编辑。")
     : settings.values.enabled
       ? tx("更改立即生效")
       : tx("自动规则已暂停");
@@ -195,7 +214,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
         <SettingsSwitch
           label={tx("启用自动规则")}
           value={settings.values.enabled}
-          disabled={settings.saving || isEditing}
+          disabled={settings.saving || (isEditing && !settings.values.enabled)}
           onValueChange={enabled => void save("toggle", { enabled })}
           hint={globalHint}
         />
@@ -232,7 +251,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
             onPress={() => setTimeoutOpen(v => !v)}
             style={expanderHeaderStyle}
           >
-            <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}>{tx("压缩等待时长")}</Text>
+            <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>{tx("压缩等待时长")}</Text>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>
                 {remoteCompactTimeout} {tx("秒")}
@@ -259,9 +278,9 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
                 style={s => {
                   const disabled = settings.saving || isEditing || !compactTimeoutDirty || !!compactTimeoutError;
                   const hovered = isHovered(s);
-                  return [buttonStyle(true), { minHeight: 42, opacity: disabled ? 0.45 : s.pressed ? 0.85 : hovered ? 0.92 : 1 }];
+                  return [buttonStyle(true), { minHeight: 40, opacity: disabled ? 0.45 : s.pressed ? 0.85 : hovered ? 0.92 : 1 }];
                 }}>
-                <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>{tx("保存等待时长")}</Text>
+                <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>{tx("保存等待时长")}</Text>
               </Pressable>
             </View>
             {saveFailureBanner("timeout")}
@@ -279,7 +298,7 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
             onPress={() => setAdvancedOpen(v => !v)}
             style={expanderHeaderStyle}
           >
-            <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}>{tx("高级执行保护")}</Text>
+            <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>{tx("高级执行保护")}</Text>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("限频与并发")}</Text>
               <Icon name={advancedOpen ? "ChevronUp" : "ChevronDown"} size={15} color={theme.colors.foregroundMuted} />
@@ -330,9 +349,9 @@ export function useExecutionGuardSettings(settings: SettingsState<typeof setting
                 style={s => {
                   const disabled = settings.saving || isEditing || !advancedDirty || !!advancedValidationError;
                   const hovered = isHovered(s);
-                  return [buttonStyle(true), { minHeight: 42, opacity: disabled ? 0.45 : s.pressed ? 0.85 : hovered ? 0.92 : 1 }];
+                  return [buttonStyle(true), { minHeight: 40, opacity: disabled ? 0.45 : s.pressed ? 0.85 : hovered ? 0.92 : 1 }];
                 }}>
-                <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>{tx("保存保护参数")}</Text>
+                <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>{tx("保存保护参数")}</Text>
               </Pressable>
             </View>
             {saveFailureBanner("advanced")}

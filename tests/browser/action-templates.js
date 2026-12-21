@@ -51,6 +51,22 @@ async page => {
     if (!await create.isVisible() || (await read(libraryKey)).templates.some(t => t.name === "未填写参数")) throw new Error("缺参数的动作被保存");
     await box(create, "动作名称").fill(name);
     await box(create, "提示内容").fill("核查当前失败原因");
+    const promptSource = create.getByRole("radiogroup", { name: "提示内容：值来源" });
+    await promptSource.getByRole("radio", { name: "文本模板", exact: true }).click();
+    const appendField = button(create, "追加字段");
+    for (let index = 0; index < 2; index++) {
+      await appendField.click();
+      const fieldMenu = create.getByTestId("rule-select-options");
+      await fieldMenu.waitFor();
+      if (await fieldMenu.locator('[aria-selected="true"]').count()) throw new Error("追加字段菜单不应有已选项");
+      await button(fieldMenu, "会话引擎").click();
+      await fieldMenu.waitFor({ state: "hidden" });
+    }
+    if (await box(create, "提示内容").inputValue() !== "核查当前失败原因{{provider}}{{provider}}") {
+      throw new Error("连续追加字段未保留文本或字段");
+    }
+    await promptSource.getByRole("radio", { name: "固定值", exact: true }).click();
+    await box(create, "提示内容").fill("核查当前失败原因");
     await saveAction(create);
     await page.reload();
     await openTab(/^动作与目标 /);
@@ -67,6 +83,7 @@ async page => {
     await openTab(/^规则 /);
     await button(page, "新增规则").click();
     const add = dialog("新增规则");
+    await button(add, "规则标识与备注").click();
     await box(add, "规则标识").fill(id);
     await box(add, "值").fill("network");
     await bind(add, name);
@@ -85,6 +102,8 @@ async page => {
     const protectedAction = (await read(libraryKey)).templates.find(t => t.id === initial.id);
     if (protectedAction?.action.type !== "prompt") throw new Error("不兼容的编辑改坏了已绑定规则");
     await button(edit, "取消").click();
+    await button(edit, "放弃更改").click();
+    await edit.waitFor({ state: "hidden" });
     await button(row, "编辑动作 " + name).click();
     await box(edit, "动作名称").fill(renamed);
     await box(edit, "提示内容").fill("核查网络后重试");
@@ -146,7 +165,39 @@ async page => {
     await openTab(/^动作与目标 /);
     const repaired = (await read(libraryKey)).templates.find(t => t.name === "旧通知");
     if (repaired?.action.target !== "team" || await table.getByText(/待补全/).count()) throw new Error("旧动作未完成修复");
+    await page.evaluate(key => {
+      localStorage.setItem(key, JSON.stringify({ templates: [{
+        id: "field-draft", name: "字段草稿", action: { type: "prompt", prompt: "", params: { prompt: { kind: "field", fieldId: "provider" } } },
+      }] }));
+    }, libraryKey);
+    await page.reload();
+    await openTab(/^动作与目标 /);
+    await button(table, "编辑动作 字段草稿").click();
+    await pick(edit, "选择字段", "自定义元数据字段…");
+    const custom = box(edit, "自定义元数据键");
+    await custom.fill("customField");
+    if (!await button(edit, "保存动作").isDisabled()) throw new Error("动作未采用的自定义字段应阻止保存");
+    await edit.getByTestId("rule-editor-footer").getByText(/请先点击“使用此字段”/).waitFor();
+    await page.keyboard.press("Escape");
+    await edit.getByTestId("modal-discard-confirm").waitFor();
+    await button(edit, "继续编辑").click();
+    if (await custom.inputValue() !== "customField") throw new Error("命名动作未采用的字段名被丢弃");
+    await pick(edit, "选择字段", "会话引擎");
+    if (await button(edit, "保存动作").isDisabled()) throw new Error("重新选择原字段后应恢复保存");
+    await button(edit, "取消").click();
+    await edit.waitFor({ state: "hidden" });
+    await button(table, "编辑动作 字段草稿").click();
+    await pick(edit, "选择字段", "自定义元数据字段…");
+    if (await custom.inputValue() !== "") throw new Error("撤回自定义字段后，同一命名动作重开应无旧输入");
+    await custom.fill("adoptedField");
+    await button(edit, "使用此字段").click();
+    await button(edit, /^选择字段:.*adoptedField/).waitFor();
+    if (await button(edit, "保存动作").isDisabled()) throw new Error("应用自定义字段后应恢复保存");
+    await pick(edit, "选择字段", "会话引擎");
+    await button(edit, "取消").click();
+    await edit.waitFor({ state: "hidden" });
     return [
+      { name: "命名动作未采用的自定义字段拦截退出，继续编辑后保留，撤回时恢复干净", status: "passed" },
       { name: "动作管理校验固定参数，保存后生成稳定标识", status: "passed" },
       { name: "规则按标识绑定，改名和参数更新后继续生效，规则内无法覆盖参数", status: "passed" },
       { name: "已引用动作阻止删除，删除引用规则后允许删除", status: "passed" },

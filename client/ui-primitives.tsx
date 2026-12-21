@@ -1,5 +1,6 @@
 import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";
 import { Platform, Pressable, Text, View, type ViewStyle } from "react-native";
 import { useCloseRuleMenu } from "./rule-select";
@@ -28,6 +29,29 @@ export {
 };
 
 type Theme = PluginSurfaceProps["theme"];
+
+/** Shared 4-step typography, concentric radii, and control-height tokens. */
+export const UI_FONT = {
+  caption: 11,
+  helper: 12,
+  body: 13,
+  title: 14,
+} as const;
+
+export const UI_RADIUS = {
+  xs: 4,
+  sm: 6,
+  md: 8,
+  lg: 12,
+  pill: 999,
+} as const;
+
+export const UI_HEIGHT = {
+  compact: 36,
+  control: 40,
+  touch: 44,
+} as const;
+
 export type ChoiceOption<Value extends string = string> = {
   value: Value;
   label: string;
@@ -38,7 +62,7 @@ export function isHovered(state: unknown): boolean {
   return !!state && typeof state === "object" && "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
 }
 
-export function UiButton({ label, onPress, theme, disabled = false, minHeight = 36, selected }: {
+export function UiButton({ label, onPress, theme, disabled = false, minHeight = UI_HEIGHT.compact, selected }: {
   label: string; onPress(): void; theme: Theme; disabled?: boolean; minHeight?: number; selected?: boolean;
 }) {
   const closeMenu = useCloseRuleMenu();
@@ -52,15 +76,104 @@ export function UiButton({ label, onPress, theme, disabled = false, minHeight = 
         minHeight,
         justifyContent: "center",
         paddingHorizontal: 12,
-        borderRadius: 8,
+        borderRadius: UI_RADIUS.md,
         borderWidth: 1,
         borderColor: hovered && !disabled ? withAlpha(colors.foregroundMuted, 0.45) : colors.border,
         backgroundColor: state.pressed ? colors.surface2 : hovered ? colors.surface1 : colors.surface0,
         opacity: disabled ? 0.45 : 1,
       };
     }}>
-    <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "500" }}>{label}</Text>
+    <Text style={{ color: colors.foreground, fontSize: UI_FONT.body, fontWeight: "500" }}>{label}</Text>
   </Pressable>;
+}
+
+export function checkboxWebProps(disabled: boolean, onToggle: () => void): Record<string, unknown> {
+  if (Platform.OS !== "web") return {};
+  return {
+    onKeyDown: (event: KeyboardEvent) => {
+      if (disabled) return;
+      if (event.key !== " " && event.key !== "Spacebar") return;
+      event.preventDefault();
+      onToggle();
+    },
+  };
+}
+
+export function Checkbox({
+  label,
+  accessibilityLabel = label,
+  description,
+  checked,
+  disabled = false,
+  compact = false,
+  theme,
+  onChange,
+}: {
+  label: string;
+  accessibilityLabel?: string;
+  description?: string;
+  checked: boolean;
+  disabled?: boolean;
+  compact?: boolean;
+  theme: Theme;
+  onChange(checked: boolean): void;
+}) {
+  const closeMenu = useCloseRuleMenu();
+  const colors = theme.colors;
+  const toggle = () => {
+    closeMenu();
+    onChange(!checked);
+  };
+  return (
+    <Pressable
+      {...checkboxWebProps(disabled, toggle)}
+      accessibilityRole="checkbox"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityHint={description}
+      accessibilityState={{ checked, disabled }}
+      aria-checked={checked}
+      disabled={disabled}
+      onPress={toggle}
+      style={state => {
+        const hovered = isHovered(state);
+        const backgroundColor = checked ? withAlpha(colors.accent, 0.06) : colors.surface0;
+        return {
+          minHeight: compact ? UI_HEIGHT.compact : UI_HEIGHT.touch,
+          flexDirection: "row",
+          alignItems: "center",
+          alignSelf: compact ? "flex-start" : "stretch",
+          gap: compact ? 7 : 10,
+          paddingHorizontal: compact ? 8 : 12,
+          paddingVertical: compact ? 4 : 10,
+          borderRadius: UI_RADIUS.md,
+          borderWidth: 1,
+          borderColor: checked ? withAlpha(colors.accent, 0.35) : colors.border,
+          backgroundColor: state.pressed ? colors.surface2 : hovered ? colors.surface1 : backgroundColor,
+          opacity: disabled ? 0.5 : 1,
+        };
+      }}
+    >
+      <View style={{
+        width: 18,
+        height: 18,
+        borderRadius: UI_RADIUS.xs,
+        borderWidth: 1.5,
+        borderColor: checked ? colors.accent : colors.foregroundMuted,
+        backgroundColor: checked ? colors.accent : "transparent",
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+      }}>
+        {checked && <Icon name="Check" size={13} color={colors.accentForeground} />}
+      </View>
+      <View style={{ minWidth: 0, flexShrink: 1, gap: 2 }}>
+        <Text style={{ color: colors.foreground, fontSize: compact ? 12 : 13, fontWeight: compact ? "500" : "600" }}>
+          {label}
+        </Text>
+        {description && <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{description}</Text>}
+      </View>
+    </Pressable>
+  );
 }
 
 export function CountPill({ children, theme }: { children: ReactNode; theme: Theme }) {
@@ -68,6 +181,8 @@ export function CountPill({ children, theme }: { children: ReactNode; theme: The
   return (
     <View
       style={{
+        maxWidth: "100%",
+        flexShrink: 1,
         paddingHorizontal: 8,
         paddingVertical: 2,
         borderRadius: 999,
@@ -106,6 +221,8 @@ export function StatusPill({
         flexDirection: "row",
         alignItems: "center",
         alignSelf: "flex-start",
+        maxWidth: "100%",
+        flexShrink: 1,
         gap: 5,
         paddingHorizontal: 8,
         paddingVertical: 2,
@@ -113,8 +230,8 @@ export function StatusPill({
         backgroundColor: surfaceBg,
       }}
     >
-      <View style={{ width: 5, height: 5, borderRadius: 3, backgroundColor: readableColor }} />
-      <Text style={{ color: readableColor, fontSize: 11.5, fontWeight: "600", lineHeight: 18 }}>
+      <View style={{ width: 5, height: 5, flexShrink: 0, borderRadius: 3, backgroundColor: readableColor }} />
+      <Text style={{ color: readableColor, fontSize: UI_FONT.caption, fontWeight: "600", lineHeight: 16, minWidth: 0, flexShrink: 1 }}>
         {label}
       </Text>
     </View>
@@ -172,6 +289,7 @@ export function SegmentedControl<Value extends string>({
   label,
   value,
   options,
+  variant = "filter",
   disabled = false,
   fullWidth = false,
   theme,
@@ -180,6 +298,7 @@ export function SegmentedControl<Value extends string>({
   label: string;
   value: Value;
   options: readonly ChoiceOption<Value>[];
+  variant?: "filter" | "navigation";
   disabled?: boolean;
   fullWidth?: boolean;
   theme: Theme;
@@ -188,24 +307,28 @@ export function SegmentedControl<Value extends string>({
   const closeMenu = useCloseRuleMenu();
   const radioOptionProps = useRadioOptionProps({ value, options, disabled, orientation: "horizontal", closeMenu, onValueChange });
   const colors = theme.colors;
+  const navigation = variant === "navigation";
+  const compactNavigation = navigation && fullWidth;
+  const selectedText = navigation ? accentTextColor(theme) : colors.foreground;
   return (
     <View
       accessibilityRole="radiogroup"
       accessibilityLabel={label}
       style={{
         flexDirection: "row",
-        flexWrap: fullWidth ? "nowrap" : "wrap",
+        flexWrap: compactNavigation ? "nowrap" : "wrap",
         alignItems: "stretch",
-        alignSelf: fullWidth ? "stretch" : "flex-start",
+        alignSelf: navigation || fullWidth ? "stretch" : "flex-start",
         width: fullWidth ? "100%" : undefined,
         maxWidth: "100%",
-        minHeight: fullWidth ? 42 : 40,
-        padding: 3,
-        gap: 3,
-        borderWidth: 1,
+        minHeight: fullWidth ? UI_HEIGHT.touch : UI_HEIGHT.control,
+        padding: navigation ? 0 : 3,
+        gap: compactNavigation ? 0 : 3,
+        borderWidth: navigation ? 0 : 1,
+        borderBottomWidth: 1,
         borderColor: colors.border,
-        borderRadius: 9,
-        backgroundColor: colors.surface1,
+        borderRadius: navigation ? 0 : UI_RADIUS.md,
+        backgroundColor: navigation ? "transparent" : colors.surface1,
         opacity: disabled ? 0.5 : 1,
       }}
     >
@@ -217,6 +340,7 @@ export function SegmentedControl<Value extends string>({
             {...radioOptionProps(index)}
             accessibilityRole="radio"
             accessibilityLabel={option.label}
+            accessibilityHint={option.description}
             accessibilityState={{ checked: selected, disabled }}
             aria-checked={selected}
             disabled={disabled}
@@ -226,29 +350,51 @@ export function SegmentedControl<Value extends string>({
             }}
             style={state => {
               const hovered = isHovered(state);
-              return {
-                flex: fullWidth ? 1 : undefined,
-                minWidth: fullWidth ? 0 : undefined,
-                minHeight: fullWidth ? 36 : 32,
-                justifyContent: "center",
-                alignItems: "center",
-                paddingHorizontal: fullWidth ? 6 : 11,
-                borderRadius: 6,
-                backgroundColor: selected ? colors.surface0 : state.pressed ? colors.surface2 : hovered ? withAlpha(colors.foreground, 0.04) : "transparent",
+              let surface = "transparent";
+              if (state.pressed) surface = colors.surface2;
+              else if (hovered) surface = withAlpha(colors.foreground, 0.04);
+              const indicator = navigation ? {
+                minHeight: UI_HEIGHT.touch,
+                borderBottomWidth: 2,
+                borderBottomColor: selected ? selectedText : "transparent",
+                backgroundColor: surface,
+              } : {
+                minHeight: UI_HEIGHT.compact,
+                borderRadius: UI_RADIUS.sm,
                 borderWidth: 1,
                 borderColor: selected ? colors.border : "transparent",
-                ...(selected && Platform.OS === "web"
+                backgroundColor: selected ? colors.surface0 : surface,
+              };
+              return {
+                ...indicator,
+                ...(compactNavigation
+                  ? { flexGrow: 1, flexShrink: 1, flexBasis: "auto", minWidth: 0 }
+                  : {
+                    flexGrow: fullWidth ? 1 : undefined,
+                    flexShrink: 0,
+                    flexBasis: fullWidth ? "auto" : undefined,
+                  }),
+                maxWidth: "100%",
+                justifyContent: "center",
+                alignItems: "center",
+                paddingHorizontal: compactNavigation ? 6 : fullWidth ? 10 : 11,
+                paddingVertical: fullWidth ? 6 : undefined,
+                ...(!navigation && selected && Platform.OS === "web"
                   ? ({ boxShadow: `0 1px 2px ${withAlpha(colors.foreground, 0.08)}` } as ViewStyle)
                   : undefined),
               };
             }}
           >
             <Text
-              numberOfLines={1}
+              numberOfLines={fullWidth ? undefined : 1}
               style={{
-                color: selected ? colors.foreground : colors.foregroundMuted,
-                fontSize: 12,
+                maxWidth: "100%",
+                flexShrink: 1,
+                color: selected ? selectedText : colors.foregroundMuted,
+                fontSize: compactNavigation ? UI_FONT.helper : navigation ? UI_FONT.title : UI_FONT.helper,
+                lineHeight: compactNavigation ? 16 : undefined,
                 fontWeight: selected ? "600" : "500",
+                textAlign: fullWidth ? "center" : undefined,
                 fontVariant: ["tabular-nums"],
               }}
             >
@@ -391,7 +537,7 @@ export function AlertBanner({
         gap: 10,
         paddingHorizontal: 12,
         paddingVertical: 10,
-        borderRadius: 9,
+        borderRadius: UI_RADIUS.md,
         borderWidth: 1,
         borderColor: withAlpha(rawAccent, 0.32),
         backgroundColor: bg,

@@ -136,6 +136,7 @@ async page => {
       await dialog.waitFor();
       await dialog.getByRole("button", { name: "登记目标" }).click();
       await page.waitForTimeout(100);
+      await dialog.getByRole("button", { name: "请求头：JSON 源码", exact: true }).click();
       const jsonFont = await dialog.getByLabel("请求头（JSON）").evaluate(el => getComputedStyle(el).fontFamily);
       await page.screenshot({ path: `${outDir}/review-2026-11-29-target-modal.png` });
       await dialog.getByRole("button", { name: "移除目标" }).last().click();
@@ -167,8 +168,10 @@ async page => {
       await page.waitForTimeout(80);
       await dialog.getByRole("button", { name: "添加元数据键" }).click();
       await page.waitForTimeout(80);
+      await dialog.getByRole("radiogroup", { name: "值类型" }).getByRole("radio", { name: "JSON", exact: true }).click();
       const metadataJsonFontFamily = await dialog.getByLabel("JSON 值").evaluate(el => getComputedStyle(el).fontFamily);
       await page.keyboard.press("Escape");
+      await dialog.getByRole("button", { name: "放弃更改", exact: true }).click();
       await dialog.waitFor({ state: "hidden" });
 
       const delBtn = page.locator('[aria-label^="删除动作 "]').first();

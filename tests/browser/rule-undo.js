@@ -8,6 +8,7 @@ async page => {
   const results = [];
   const addRule = async id => {
     await button("新增规则").click();
+    await dialog.getByRole("button", { name: "规则标识与备注", exact: true }).click();
     await dialog.getByRole("textbox", { name: "规则标识" }).fill(id);
     await dialog.getByRole("textbox", { name: "值" }).fill("test");
     await button("添加到草稿").click();
@@ -33,7 +34,13 @@ async page => {
     await button("删除规则 replacement").click();
     await button("保留此次删除，查看上一条").click();
     await undo.click();
-    const restored = await saveAndRead();
+    await page.getByTestId("rule-row-entry-0").waitFor();
+    const firstRowText = await page.locator('[data-testid^="rule-row-"]').first().innerText();
+    if (!firstRowText.includes("entry-0")) throw new Error("腾出位置后未恢复原规则及其优先级");
+    if (!await button("保存规则").isDisabled()) throw new Error("恢复到原规则列表后不应仍有未保存更改");
+    await button("退出编辑").click();
+    await button("编辑规则列表").waitFor();
+    const restored = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).rules, storageKey);
     if (restored.length !== 20 || restored.some((rule, i) => rule.id !== "entry-" + i)) {
       throw new Error("腾出位置后未恢复原规则及其优先级");
     }
@@ -45,6 +52,7 @@ async page => {
     await addRule("transient-error-prompt");
     if (!await undo.isDisabled()) throw new Error("同名规则仍可重复插入");
     await button("编辑规则 transient-error-prompt").click();
+    await dialog.getByRole("button", { name: "规则标识与备注", exact: true }).click();
     await dialog.getByRole("textbox", { name: "规则标识" }).fill("renamed");
     await button("更新草稿").click();
     await undo.click();

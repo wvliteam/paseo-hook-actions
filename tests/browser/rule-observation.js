@@ -64,10 +64,11 @@ async page => {
     await page.evaluate(() => {
       window.observationRequests = [];
       const now = Date.now();
+      window.observationExpiresAt = now + 60_000;
       window.__paseoPreviewRpc = async (name, argv) => {
         window.observationRequests.push({ name, ...argv });
         if (name !== "hooks.observe-rules") throw Error("Unexpected RPC: " + name);
-        return { state: "active", windowId: "synthetic-observation", startedAt: now, expiresAt: now + 60_000,
+        return { state: "active", windowId: "synthetic-observation", startedAt: now, expiresAt: window.observationExpiresAt,
           entries: [], samples: [{ id: 20, correlation: 42, at: now, event: "completed", decision: "received",
             sample: { event: "completed", provider: "codex", workspaceId: "preview-workspace", hasTurn: false } }] };
       };
@@ -77,6 +78,13 @@ async page => {
     await button("批量停用").click();
     await button("预览匹配").click();
     const dialog = page.getByRole("dialog");
+    const modeGroup = dialog.getByRole("radiogroup", { name: "预览模式" });
+    const observedMode = modeGroup.getByRole("radio", { name: "真实会话观察样本", exact: true });
+    const manualMode = modeGroup.getByRole("radio", { name: "手动构造样例", exact: true });
+    check(await dialog.getByText("用真实观察样本比较").count() === 0 &&
+      await page.evaluate(() => window.observationRequests.length === 0),
+      "Manual preview must not read observation before entering observed mode");
+    await observedMode.click();
     await dialog.getByText("用真实观察样本比较").waitFor();
     await dialog.getByRole("button", { name: /^当前宿主会话[:：]/ }).click();
     await page.getByTestId("rule-select-options").getByRole("button", { name: /Preview session/ }).click();
@@ -97,6 +105,39 @@ async page => {
       window.observationRequests.every(r => r.operation === "read" && r.agentId === "preview-session")),
       "Comparison should only read the explicitly selected session");
     check(!(await dialog.innerText()).includes("do not display the action text"), "Observed comparison must not render action parameter values");
+    await manualMode.click();
+    check(!await dialog.getByText("用真实观察样本比较").isVisible(), "Observed comparison should be hidden in manual mode");
+    const requestsBeforeManual = await page.evaluate(() => window.observationRequests.length);
+    // Wait beyond the five-second observation poll interval while manual mode is visible.
+    await page.waitForTimeout(5_250);
+    check(await page.evaluate(() => window.observationRequests.length) === requestsBeforeManual,
+      "Observation must not poll in manual mode");
+    await observedMode.click();
+    await dialog.getByText(/首条匹配（不保证能执行）: saved-note/).waitFor();
+    check(await dialog.getByRole("button", { name: /^当前宿主会话[:：].*Preview session/ }).isVisible() &&
+      await dialog.getByText(/首条匹配（不保证能执行）: draft-fallback/).isVisible(),
+      "Switching back should retain the selected session and unexpired sample");
+    await page.waitForFunction(before => window.observationRequests.length > before, requestsBeforeManual);
+
+    // Select an observation with a short remaining lease, then let it expire while hidden.
+    await page.evaluate(() => { window.observationExpiresAt = Date.now() + 4_000; });
+    await dialog.getByRole("button", { name: "读取观察样本" }).click();
+    await dialog.getByRole("button", { name: /^观察样本（仅本会话）[:：]/ }).click();
+    await page.getByTestId("rule-select-options").getByRole("button", { name: /轮次成功/ }).click();
+    await manualMode.click();
+    await page.waitForFunction(() => Date.now() >= window.observationExpiresAt);
+    await observedMode.click();
+    await dialog.getByText(/没有可用样本。/).waitFor();
+    check(await dialog.getByRole("button", { name: /^当前宿主会话[:：].*Preview session/ }).isVisible() &&
+      await dialog.getByRole("button", { name: /^观察样本（仅本会话）[:：]/ }).count() === 0 &&
+      await dialog.getByText(/首条匹配（不保证能执行）:/).count() === 0,
+      "Expired observation samples must not survive switching modes");
+    await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await button("预览匹配").click();
+    await observedMode.click();
+    check(await dialog.getByRole("button", { name: /^当前宿主会话[:：].*选择会话/ }).isVisible(),
+      "Closing and reopening preview should clear the previously selected observation session");
     results.push({ name: "按当前宿主选会话，真实样本只读同时比较已保存和草稿", status: "passed" });
     return results;
   } finally {

@@ -34,6 +34,7 @@ async page => {
     };
     await page.setViewportSize({ width: 1024, height: 850 });
     await add();
+    await button(dialog, "规则标识与备注").click();
     await box(dialog, "规则标识").fill("startup-combo");
     await choose(dialog, "触发时机", "新会话启动前");
     await button(dialog, "工作区范围").click();
@@ -50,6 +51,7 @@ async page => {
     await dialog.waitFor({state:"hidden"});
     await page.setViewportSize({ width: 390, height: 800 });
     await add();
+    await button(dialog, "规则标识与备注").click();
     await box(dialog, "规则标识").fill("error-alerts");
     await box(dialog, "值").fill("network");
     await step(0, "记录失败");
@@ -58,6 +60,7 @@ async page => {
     await button(dialog, "添加到草稿").click();
     await dialog.waitFor({state:"hidden"});
     await add();
+    await button(dialog, "规则标识与备注").click();
     await box(dialog, "规则标识").fill("uncertain-note");
     await choose(dialog, "触发时机", "恢复结果待确认");
     await step(0, "记录失败");

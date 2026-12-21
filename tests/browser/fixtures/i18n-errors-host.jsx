@@ -1,5 +1,7 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
+import { createPortal } from "react-dom";
+import { Platform } from "react-native";
 import { RecoverySettingsScreen } from "../../../client/settings";
 import { ActionTemplatePanel } from "../../../client/action-template-panel";
 import { RecoveryRow } from "../../../client/status";
@@ -29,7 +31,20 @@ export const useToast = () => ({ show() {} });
 export const copyText = text => typeof navigator !== "undefined" && navigator.clipboard?.writeText
   ? navigator.clipboard.writeText(text)
   : Promise.reject(new Error("Clipboard unavailable"));
-export const Modal = Object.assign(({ open, children }) => open ? <div role="dialog">{children}</div> : null, { Content: SettingsCard });
+export const Modal = Object.assign(({ open, title, onOpenChange, children }) => open ? createPortal(
+  <div role="dialog" aria-label={title} style={{
+    position: "fixed", inset: 16, maxWidth: 740, margin: "0 auto", zIndex: 100,
+    display: "flex", flexDirection: "column", background: "white", overflow: "hidden",
+  }}>
+    <button style={{ flexShrink: 0, alignSelf: "flex-end" }} aria-label="Close mock dialog" onClick={() => onOpenChange?.(false)}>×</button>
+    {children}
+  </div>,
+  document.body,
+) : null, { Content: ({ children, scrollable = true }) => (
+  <div style={{ minHeight: 0, flex: 1, display: "flex", flexDirection: "column", overflow: scrollable ? "auto" : "hidden" }}>
+    {host.resetModalLocale ? <UiLocaleProvider locale="zh-CN">{children}</UiLocaleProvider> : children}
+  </div>
+) });
 
 const root = createRoot(document.getElementById("root"));
 const theme = { colors: {
@@ -42,7 +57,9 @@ const ready = values => ({ status: "ready", values, revision: "1", saving: false
   async save() { return true; }, async reset() { return true; }, async reload() {} });
 
 export const host = {
-  raw: "", recovery: null, library: null, sequence: 0, scene: null, locale: "zh-CN", webhookResult: null,
+  raw: "", recovery: null, library: null, sequence: 0, scene: null, locale: "zh-CN", webhookResult: null, resetModalLocale: false,
+  // Simulate a platform branch in this page only; this is not a native renderer.
+  simulateSettingsPlatform(platform) { Platform.OS = platform; },
   setLanguage(locale) {
     this.locale = locale;
     root.render(<UiLocaleProvider key={this.sequence} locale={locale}>{this.scene}</UiLocaleProvider>);
@@ -79,7 +96,7 @@ export const host = {
       }
       scene = <ActionTemplatePanel state={this.library} theme={theme} compact={false} compactTable={false} targets={[]} onManageTargets={() => {}} />;
     } else if (kind.startsWith("webhook")) {
-      scene = <RuleEditorScroll theme={theme} compact={false}><TargetConnectionEditor target={{ kind: "webhook", id: "test", url: "https://example.invalid" }} theme={theme} change={() => {}} /></RuleEditorScroll>;
+      scene = <RuleEditorScroll theme={theme} compact={false}><TargetConnectionEditor target={{ kind: "webhook", id: "test", url: "https://example.invalid" }} theme={theme} rawFields={{}} change={() => {}} /></RuleEditorScroll>;
     } else if (kind === "event-form") {
       const rule = { id: "test", enabled: true, event: "completed", providers: [], tests: [[{ field: "provider", op: "regex", value: "[" }]], actions: [{ type: "note", text: "取消" }] };
       scene = <RuleEditorScroll theme={theme} compact={false}>

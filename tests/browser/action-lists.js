@@ -44,11 +44,11 @@ async page => {
     await button(page, "编辑规则列表").click();
     await button(page, "编辑规则 browser-failure").click();
     const editFailure = dialog("编辑规则");
-    await pick(editFailure, "执行步骤来源", "共享链浏览器 · r1");
+    await pick(editFailure, "执行步骤来源", "共享链浏览器");
     await button(editFailure, "更新草稿").click();
     await button(page, "编辑规则 browser-hook").click();
     const events = dialog("编辑事件规则");
-    await pick(events, "执行步骤来源", "共享链浏览器 · r1");
+    await pick(events, "执行步骤来源", "共享链浏览器");
     await button(events, "更新草稿").click();
     await save();
     stored = await saved();

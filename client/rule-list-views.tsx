@@ -1,9 +1,9 @@
 import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Icon, Modal } from "@getpaseo/plugin/client/ui";
+import { Modal } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
 import { eventNames, type HookEvent } from "../shared/event-catalog";
-import { accentTextColor, isHovered, SegmentedControl, StatusPill, withAlpha } from "./ui-primitives";
+import { accentTextColor, calibrateReadableColor, Checkbox, isHovered, SegmentedControl, StatusPill, withAlpha } from "./ui-primitives";
 
 const ruleStatusOptions = [
   { value: "all", label: "全部状态", shortLabel: "全部" },
@@ -52,35 +52,21 @@ export function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle 
       />
     );
   }
-  return <Pressable accessibilityRole="checkbox" accessibilityLabel={tx("启用规则 ") + rule.id}
-    accessibilityState={{ checked: rule.enabled, disabled }} aria-checked={rule.enabled} disabled={disabled}
-    onPress={onToggle}
-    style={state => {
-      const hovered = isHovered(state);
-      return {
-        minHeight: 34,
-        flexDirection: "row",
-        alignItems: "center",
-        alignSelf: "flex-start",
-        gap: 7,
-        paddingHorizontal: 8,
-        borderRadius: 7,
-        borderWidth: 1,
-        borderColor: rule.enabled ? withAlpha(theme.colors.accent, 0.35) : theme.colors.border,
-        backgroundColor: state.pressed ? theme.colors.surface2 : hovered ? theme.colors.surface1 : rule.enabled ? withAlpha(theme.colors.accent, 0.06) : theme.colors.surface0,
-        opacity: disabled ? 0.5 : 1,
-      };
-    }}>
-    <View style={{ width: 16, height: 16, borderRadius: 4, borderWidth: 1.5, borderColor: rule.enabled ? theme.colors.accent : theme.colors.foregroundMuted, backgroundColor: rule.enabled ? theme.colors.accent : "transparent", alignItems: "center", justifyContent: "center" }}>
-      {rule.enabled && <Icon name="Check" size={11} color={theme.colors.accentForeground} />}
-    </View>
-    <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>{rule.enabled ? tx("启用") : tx("停用")}</Text>
-  </Pressable>;
+  return <Checkbox
+    label={tx("启用")}
+    accessibilityLabel={tx("启用规则 ") + rule.id}
+    checked={rule.enabled}
+    disabled={disabled}
+    compact
+    theme={theme}
+    onChange={onToggle}
+  />;
 }
 
 export function ActionStepPills({ steps, theme, muted = false }: { steps: string[]; theme: PluginSurfaceProps["theme"]; muted?: boolean }) {
   const colors = theme.colors;
   const cmdTextColor = accentTextColor(theme);
+  const mutedTextColor = calibrateReadableColor(colors.foregroundMuted, colors.surface1, 4.5);
   return (
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
       {steps.map((step, i) => {
@@ -102,8 +88,8 @@ export function ActionStepPills({ steps, theme, muted = false }: { steps: string
               <Text
                 numberOfLines={1}
                 style={{
-                  color: muted ? colors.foregroundMuted : isCmd ? cmdTextColor : colors.foreground,
-                  fontSize: 11.5,
+                  color: muted ? mutedTextColor : isCmd ? cmdTextColor : colors.foreground,
+                  fontSize: 12,
                   fontWeight: "500",
                   fontFamily: isCmd ? "monospace" : undefined,
                 }}
@@ -135,7 +121,10 @@ export function RuleOrderModal({ orderingRuleId, rules, saving, theme, title, on
       <View style={{ gap: 8 }}>
         {rules.map((rule, index) => {
           const current = rule.id === orderingRuleId;
-          return <Pressable key={rule.id} accessibilityRole="button" accessibilityLabel={tx("移至优先级 {{p0}}", { p0: index + 1 })}
+          const position = rule.event
+            ? tx("移至列表位置 {{p0}}", { p0: index + 1 })
+            : tx("移至优先级 {{p0}}", { p0: index + 1 });
+          return <Pressable key={rule.id} accessibilityRole="button" accessibilityLabel={position}
             accessibilityState={{ selected: current, disabled: saving }} aria-selected={current} disabled={saving}
             onPress={() => { if (orderingRuleId) onMove(orderingRuleId, index); onClose(); }}
             style={s => {

@@ -1,3 +1,4 @@
+import { createContext, useContext } from "react";
 import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
@@ -7,16 +8,20 @@ import { templateTimings } from "../shared/action-templates";
 import { eventActions, eventNames, fieldKeys } from "../shared/event-catalog";
 import { customFieldKeysFromActions, supportsAction } from "../shared/hook-actions";
 import type { HookAction, Target } from "../shared/hook-actions";
-import { RuleInput } from "./rule-form";
+import { RuleButton, RuleInput } from "./rule-form";
 import { RuleSelect, type SelectOption } from "./rule-select";
 import { MetadataEditor } from "./metadata-editor";
 import { RadioGroup } from "./ui-primitives";
 import { ValueSourceEditor } from "./value-source";
+import type { PendingFieldScope } from "./modal-dirty-guard";
+import type { TargetRegistration } from "./target-editor-state";
 import { templateSpec, type ValueSpec, type ValueType } from "../shared/value-spec";
 import { connectionChoice, targetChoice } from "./select-copy";
 export { actionLabels } from "./select-copy";
 
 type Theme = PluginSurfaceProps["theme"];
+
+export const RegisterDraftTarget = createContext<((request: TargetRegistration) => void) | null>(null);
 
 export function Field({ label, value, onChange, theme, multi = false }: { label: string; value: string; onChange(v: string): void; theme: Theme; multi?: boolean }) {
   return <View style={{ gap: 4 }}>
@@ -33,14 +38,18 @@ export function Picker({ label, value, choices, labels, choice, theme, change }:
 }
 
 function ReadOnlyField({ label, value, theme }: { label: string; value: string; theme: Theme }) {
-  return <View style={{ minHeight: 44, justifyContent: "center", gap: 2, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
+  return <View style={{ minHeight: 44, justifyContent: "center", gap: 2, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 14 }}>{label}</Text>
     <Text style={{ color: theme.colors.foreground, fontSize: 13, lineHeight: 18 }}>{value}</Text>
   </View>;
 }
 
-export function ActionParameters({ action, theme, targets, change }: { action: HookAction; theme: Theme; targets: Target[]; change(a: HookAction): void }) {
+export function ActionParameters({ action, theme, targets, change, metadataKeyDraft, scope }: {
+  action: HookAction; theme: Theme; targets: Target[]; change(a: HookAction): void; scope: PendingFieldScope;
+  metadataKeyDraft?: { value: string; onChange(value: string): void; onAdded?(): void };
+}) {
   const { tx, locale } = useI18n();
+  const registerTarget = useContext(RegisterDraftTarget);
   const input = (label: string, value: string, edit: (s: string) => void, multi = false) =>
     <Field label={label} value={value} theme={theme} onChange={edit} multi={multi} />;
   const keys = [...new Set([
@@ -69,7 +78,7 @@ export function ActionParameters({ action, theme, targets, change }: { action: H
       const scalar = type === "number" ? s.trim() ? Number(s) : undefined : s;
       update(undefined, scalar);
     };
-    return <ValueSourceEditor label={label} value={spec} expectedType={type} fieldIds={keys} theme={theme}
+    return <ValueSourceEditor scope={[...scope, key]} label={label} value={spec} expectedType={type} fieldIds={keys} theme={theme}
       change={next => next.kind === "literal" ? update(undefined, typeof next.value === "number" ? next.value : String(next.value ?? "")) :
         update(next, key === "text" || key === "prompt" || key === "value" ? "" : undefined)}
       literalControl={<RuleInput label={label} value={String(spec.kind === "literal" ? spec.value ?? "" : raw ?? "")} theme={theme} onChange={edit} multiline={multi} />} />;
@@ -88,13 +97,23 @@ export function ActionParameters({ action, theme, targets, change }: { action: H
         { value: "accepted" as const, label: tx("宿主接收消息后结束（仅末步）"), description: tx("仅等待消息接收回执，不等待执行结果；不能追加后续步骤。") },
       ]}
       theme={theme} onValueChange={completion => change({ ...action, completion })} />}
-    {action.type === "metadata.set" && <MetadataEditor patch={action.patch} fieldIds={keys} theme={theme} change={patch => change({ ...action, patch })} />}
+    {action.type === "metadata.set" && <MetadataEditor scope={[...scope, "metadata"]} patch={action.patch} fieldIds={keys} theme={theme} keyDraft={metadataKeyDraft} change={patch => change({ ...action, patch })} />}
     {"target" in action && <>
       <RuleSelect label={action.type === "notify" ? tx("通知目标") : tx("MCP 服务")} value={action.target}
         options={targetOptions} disabled={!targetIds.length}
         displayValue={action.target && !targetIds.includes(action.target) ? action.target + tx("（已失效）") : !targetIds.length ? tx("尚无可选目标") : undefined}
         theme={theme} onSelect={target => change({ ...action, target })} />
-      {!targetIds.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+      {!targetIds.length && registerTarget && (
+        <RuleButton
+          theme={theme}
+          label={action.type === "notify" ? tx("登记目标") : tx("登记 MCP 服务")}
+          onPress={() => registerTarget({
+            kind: action.type === "notify" ? "webhook" : "mcp",
+            select: target => change({ ...action, target }),
+          })}
+        />
+      )}
+      {!targetIds.length && !registerTarget && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
         {tx("请先在「动作与目标 → 通知与 MCP」中登记")}{action.type === "notify" ? tx("通知目标") : tx("MCP 服务")}。
       </Text>}
     </>}
