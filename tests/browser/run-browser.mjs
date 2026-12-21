@@ -29,7 +29,7 @@ const suites = [
   ["ux09-editors", 3],
   ["ux10-11-polish", 2],
   ["draft-targets", 5],
-  ["settings-save-lifecycle", 11],
+  ["settings-save-lifecycle", 12],
   ["hook-switch", 5],
   ["hook-rules", 4],
   ["rule-menu-layout", 23],

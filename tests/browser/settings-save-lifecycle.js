@@ -426,6 +426,66 @@ async page => {
       }
     });
 
+    await run("H5 模拟 Android：规则内目标登记在顶层处理关闭，回填后只更新草稿", async () => {
+      await boot({ simulateNative: "android" });
+      const box = (name, root) => root.getByRole("textbox", { name, exact: true });
+      await button("新增规则").click();
+      const rule = page.getByRole("dialog", { name: "新增规则", exact: true });
+      const name = box("规则名称", rule);
+      const condition = box("值", rule);
+      await name.fill("Android fixture rule");
+      await condition.fill("fixture-error");
+      await rule.getByRole("button", { name: /^执行动作:/ }).first().click();
+      await button("自定义 · 发送 Webhook 通知", rule.getByTestId("rule-select-options")).click();
+      const message = box("通知正文", rule);
+      await message.fill("Android fixture body");
+      const register = button("登记目标", rule);
+      const target = page.getByRole("dialog", { name: "通知目标和 MCP 服务", exact: true });
+      const showTarget = async () => {
+        await register.click();
+        await target.waitFor();
+        check(await target.getByTestId("android-editor-dialog").count() === 1,
+          "Android 规则内登记必须用前置原生窗口，不能把目标表单留在下面的宿主弹窗");
+      };
+      const assertRule = async () => {
+        await rule.waitFor();
+        check(await name.inputValue() === "Android fixture rule"
+          && await condition.inputValue() === "fixture-error"
+          && await message.inputValue() === "Android fixture body"
+          && await rule.getByTestId("modal-discard-confirm").count() === 0,
+        "关闭或提交目标后，原规则的输入应保留且不能出现规则退出确认");
+      };
+      const setTarget = async id => {
+        await box("目标标识", target).fill(id);
+        await box("服务地址（HTTP/HTTPS）", target).fill("https://example.invalid/" + id);
+      };
+
+      await showTarget();
+      await page.keyboard.press("Escape"); // RN Web maps Escape to the top native modal's close request.
+      await target.waitFor({ state: "hidden" });
+      await assertRule();
+
+      await showTarget();
+      await setTarget("target-discard");
+      await page.keyboard.press("Escape");
+      await target.getByTestId("modal-discard-confirm").waitFor();
+      await button("继续编辑", target).click();
+      check(await box("目标标识", target).inputValue() === "target-discard", "继续编辑须保留目标表单输入");
+      await button("取消", target).click();
+      await target.getByTestId("modal-discard-confirm").waitFor();
+      await button("放弃更改", target).click();
+      await target.waitFor({ state: "hidden" });
+      await assertRule();
+
+      await showTarget();
+      await setTarget("target-inline");
+      await button("加入规则草稿", target).click();
+      await target.waitFor({ state: "hidden" });
+      await assertRule();
+      await button("通知目标: target-inline", rule).waitFor();
+      check((await calls()).length === 0, "目标登记与回填不得在保存规则前写入宿主");
+    });
+
     await run("H5 模拟原生平台分支：长列表就近保存显示计数和错误，重试提交同一草稿", async () => {
       await boot({ simulateNative: true });
       await button("编辑规则列表").click();

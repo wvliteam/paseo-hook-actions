@@ -1,3 +1,4 @@
+import { AndroidEditorDialog } from "./android-editor-dialog";
 import { ObservationComparison } from "./observation-panel";
 import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
@@ -21,13 +22,14 @@ import { AlertBanner, Checkbox, CountPill, isHovered, SegmentedControl, StatusPi
 
 type Theme = PluginSurfaceProps["theme"];
 
-export function TargetsModal({ state, error, disabled, saving, theme, compact, change, close, confirm }: {
+export function TargetsModal({ state, error, disabled, saving, theme, compact, nativeRuleTarget = false, change, close, confirm }: {
   state: TargetEdit | null;
   error: string;
   disabled: boolean;
   saving: boolean;
   theme: Theme;
   compact: boolean;
+  nativeRuleTarget?: boolean;
   change(update: (previous: TargetDraft) => TargetDraft): void;
   close(): void;
   confirm(): void;
@@ -44,39 +46,50 @@ export function TargetsModal({ state, error, disabled, saving, theme, compact, c
     saving,
     onDiscard: close,
   });
-  return <Modal title={tx("通知目标和 MCP 服务")} open={!!state} onOpenChange={open => { if (!open && !saving) guard.requestClose(); }}>
-    <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
-      {state && <RuleEditorScroll
+  const title = tx("通知目标和 MCP 服务");
+  const body = state && <RuleEditorScroll
+    theme={theme}
+    compact={compact}
+    errorDetails={errorDetails}
+    footer={
+      <RuleFooter
         theme={theme}
-        compact={compact}
-        errorDetails={errorDetails}
-        footer={
-          <RuleFooter
-            theme={theme}
-            bordered={false}
-            label={stage ? tx("加入规则草稿") : tx("保存目标")}
-            error={errorDetails}
-            disabled={disabled || saving || (stage && !guard.isDirty)}
-            cancelDisabled={saving}
-            onCancel={guard.requestClose}
-            onConfirm={confirm}
-            discardPrompt={{
-              visible: guard.showConfirm,
-              onKeepEditing: guard.keepEditing,
-              onDiscardChanges: guard.confirmDiscardClose,
-            }}
-          />
-        }
-      >
-        {stage && (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
-            {tx("这里只编辑新增目标。加入草稿后，点击「保存规则」才会生效。")}
-          </Text>
-        )}
-        {saving
-          ? <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{tx("正在保存…")}</Text>
-          : <TargetEditor draft={state.draft} theme={theme} change={change} singleTarget={singleTarget} />}
-      </RuleEditorScroll>}
+        bordered={false}
+        androidImeActions={nativeRuleTarget}
+        label={stage ? tx("加入规则草稿") : tx("保存目标")}
+        error={errorDetails}
+        disabled={disabled || saving || (stage && !guard.isDirty)}
+        cancelDisabled={saving}
+        onCancel={guard.requestClose}
+        onConfirm={confirm}
+        discardPrompt={{
+          visible: guard.showConfirm,
+          onKeepEditing: guard.keepEditing,
+          onDiscardChanges: guard.confirmDiscardClose,
+        }}
+      />
+    }
+  >
+    {stage && (
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
+        {tx("这里只编辑新增目标。加入草稿后，点击「保存规则」才会生效。")}
+      </Text>
+    )}
+    {saving
+      ? <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{tx("正在保存…")}</Text>
+      : <TargetEditor draft={state.draft} theme={theme} change={change} singleTarget={singleTarget} />}
+  </RuleEditorScroll>;
+
+  if (nativeRuleTarget) {
+    return <AndroidEditorDialog title={title} theme={theme} open={!!state} onClose={guard.requestClose}
+      onBack={guard.showConfirm ? guard.keepEditing : guard.requestClose}>
+      {body}
+    </AndroidEditorDialog>;
+  }
+
+  return <Modal title={title} open={!!state} onOpenChange={open => { if (!open && !saving) guard.requestClose(); }}>
+    <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
+      {body}
     </Modal.Content>
   </Modal>;
 }

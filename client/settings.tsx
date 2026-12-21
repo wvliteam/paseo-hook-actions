@@ -969,6 +969,31 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
     { value: "guards", label: tx("执行保护") },
   ];
 
+  // A rule editor already occupies an Android native window. Its target
+  // registration must open above it, not in the host's underlying sheet portal.
+  const nativeRuleTarget = Platform.OS === "android" && targetEdit?.destination.mode === "stage"
+    && !!targetEdit.destination.registration && (editingRule !== null || editingHook !== null || newRuleDraft !== null);
+  const targetsModal = (
+    <TargetsModal
+      state={targetEdit}
+      error={targetEditorError}
+      disabled={!canWriteSettings || settings.saving || library.status !== "ready"}
+      saving={savingTargetDialog}
+      theme={theme}
+      compact={layout.compact}
+      nativeRuleTarget={nativeRuleTarget}
+      change={update => {
+        if (savingTargets.current) return;
+        setTargetError("");
+        setTargetEdit(current => current && { ...current, draft: update(current.draft) });
+      }}
+      close={() => {
+        if (!savingTargets.current) setTargetEdit(null);
+      }}
+      confirm={() => void confirmTargetChanges()}
+    />
+  );
+
   return (
     <View onLayout={event => setScreenWidth(event.nativeEvent.layout.width)} style={{ gap: compactRules ? 16 : 20, minWidth: 0 }}>
       {executionGuards?.activationSection}
@@ -1259,23 +1284,7 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
         theme={theme} compact={layout.compact} saving={settings.saving} canApply={library.status === "ready"}
         change={actionLists => updateExtras({ actionLists })} close={() => setActionListsOpen(false)} />}
 
-      <TargetsModal
-        state={targetEdit}
-        error={targetEditorError}
-        disabled={!canWriteSettings || settings.saving || library.status !== "ready"}
-        saving={savingTargetDialog}
-        theme={theme}
-        compact={layout.compact}
-        change={update => {
-          if (savingTargets.current) return;
-          setTargetError("");
-          setTargetEdit(current => current && { ...current, draft: update(current.draft) });
-        }}
-        close={() => {
-          if (!savingTargets.current) setTargetEdit(null);
-        }}
-        confirm={() => void confirmTargetChanges()}
-      />
+      {!nativeRuleTarget && targetsModal}
       <DraftPreviewModal open={dryOpen} hostId={host.id} enabled={canWriteSettings ? settings.values.enabled : null} savedConfig={canWriteSettings ? settings.values : undefined} libraryReady={library.status === "ready"} config={config} templates={templates} sample={sample} draftState={{ changeCount: draftChangeCount, revisionConflict }} change={setSample} onOpenChange={setDryOpen} theme={theme} compact={compactRules} />
       <RevisionConflictModal
         state={conflictReview && conflictPlan ? {
@@ -1414,6 +1423,7 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
         }}
         onConfirm={addNewRule}
       />
+      {nativeRuleTarget && targetsModal}
       </RegisterDraftTarget.Provider>
     </View>
   );

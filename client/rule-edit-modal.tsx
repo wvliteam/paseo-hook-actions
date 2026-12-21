@@ -1,7 +1,7 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Icon, Modal } from "@getpaseo/plugin/client/ui";
+import { Modal } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
-import { KeyboardAvoidingView, Modal as NativeModal, Platform, Pressable, Text, View } from "react-native";
+import { Platform, Text } from "react-native";
 import type { ActionTemplate } from "../shared/action-templates";
 import type { RecoverySettings } from "../shared/contracts";
 import { hookEvents, type HookEvent } from "../shared/event-catalog";
@@ -9,6 +9,7 @@ import { resolveFailure, type ActionList, type HookConfig, type HookRule, type T
 import type { RulePreset } from "../shared/rule-presets";
 import { editableActions, type RecoveryRule } from "../shared/rules";
 import { ActionListBinding } from "./action-list-binding";
+import { AndroidEditorDialog } from "./android-editor-dialog";
 import { draftActions, hookDraftIssues } from "./hook-draft";
 import { ruleIdCollisionError } from "./hook-editor-state";
 import { ActionButton, EventForm, TimingPicker } from "./hook-settings";
@@ -29,7 +30,7 @@ import { pendingRuleIssue, useDirtyModalGuard } from "./modal-dirty-guard";
 import { RulePresetPicker } from "./rule-presets";
 import { RuleEditorScroll } from "./rule-select";
 import { editableShortcutSettings } from "./shortcut-settings";
-import { AlertBanner, isDarkSurface, withAlpha } from "./ui-primitives";
+import { AlertBanner } from "./ui-primitives";
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -53,31 +54,9 @@ function RuleEditorModal({ title, theme, open, onClose, onBack, children }: {
     </Modal>;
   }
 
-  // The native dialog requests closure before dismissing and its window resizes
-  // for the Android IME where the host allows it. Avoid the keyboard explicitly
-  // on edge-to-edge Android, where the dialog can keep its full window height.
-  const colors = theme.colors;
-  // This dismisses a dialog; the shared “关闭” catalog entry names a switch state (Off).
-  const closeLabel = locale === "en" ? "Close" : "关闭";
-  const scrim = withAlpha(isDarkSurface(colors.surface0) ? colors.surface0 : colors.foreground, 0.45);
-  return <NativeModal accessibilityLabel={title} visible={open} transparent animationType="fade" onRequestClose={onBack}>
-    <KeyboardAvoidingView behavior="height" style={{ flex: 1, justifyContent: "flex-end", alignItems: "center" }}>
-      <Pressable importantForAccessibility="no" onPress={onClose}
-        style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: scrim }} />
-      <View style={{ height: "92%", width: "100%", maxWidth: 660, minHeight: 0, overflow: "hidden",
-        borderTopLeftRadius: 18, borderTopRightRadius: 18, backgroundColor: colors.surface0 }}>
-        <View style={{ flexShrink: 0, minHeight: 52, paddingHorizontal: 16, flexDirection: "row", alignItems: "center",
-          gap: 8, borderBottomWidth: 1, borderBottomColor: colors.border }}>
-          <Text accessibilityRole="header" style={{ flex: 1, color: colors.foreground, fontSize: 17, fontWeight: "600" }}>{title}</Text>
-          <Pressable accessibilityRole="button" accessibilityLabel={closeLabel} onPress={onClose}
-            style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}>
-            <Icon name="X" size={18} color={colors.foregroundMuted} />
-          </Pressable>
-        </View>
-        <View style={{ flex: 1, minHeight: 0 }}>{content}</View>
-      </View>
-    </KeyboardAvoidingView>
-  </NativeModal>;
+  return <AndroidEditorDialog title={title} theme={theme} open={open} onClose={onClose} onBack={onBack}>
+    {content}
+  </AndroidEditorDialog>;
 }
 
 export function EditRuleModal({
