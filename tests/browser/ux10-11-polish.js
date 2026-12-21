@@ -130,6 +130,7 @@ async page => {
     await btn(actionDialog, "放弃更改").click();
     await actionDialog.waitFor({ state: "hidden" });
     results.push({ name: "UX-11: Tab 2 空态直达创建表单、修订号降级为徽标、表单与只读框圆角收敛为 8px", status: "passed" });
+    return results;
   } finally {
     await page.evaluate(({ ks, prev }) => {
       ks.forEach((k, i) => (prev[i] === null ? localStorage.removeItem(k) : localStorage.setItem(k, prev[i])));
