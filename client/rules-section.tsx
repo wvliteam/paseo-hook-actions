@@ -247,6 +247,7 @@ export function RulesSection({
   const hookRowOffset = showFailureGroup ? visibleRules.length : 0;
 
   const buttonStyle = (primary = false) => ({
+    minWidth: touchSize,
     minHeight: 40,
     justifyContent: "center" as const,
     paddingHorizontal: 14,
