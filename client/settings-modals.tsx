@@ -1,5 +1,6 @@
 import { AndroidEditorDialog } from "./android-editor-dialog";
 import { ObservationComparison } from "./observation-panel";
+import { RuleVersions } from "./rule-versions";
 import { useI18n } from "./i18n";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Modal, useToast } from "@getpaseo/plugin/client/ui";
@@ -14,8 +15,11 @@ import { useDirtyModalGuard } from "./modal-dirty-guard";
 import { formatConflictValidationError, type ConflictOverwriteItem, type ConflictOverwritePlan } from "./revision-conflict";
 import { targetDraftSnapshot, type TargetDraft, type TargetEdit } from "./target-editor-state";
 import { RuleFooter } from "./rule-form";
-import { exportRulesConfigJson, importChanges, parseImportedRulesConfig, type ExportableRulesBundle, type ImportMode } from "./rule-import-export";
-import { RuleEditorScroll } from "./rule-select";
+import {
+  exportDependencyIds, exportRulesConfigJson, importChanges, parseImportedRulesConfig,
+  type ExportableRulesBundle, type ImportMode,
+} from "./rule-import-export";
+import { RuleEditorScroll, RuleSelect } from "./rule-select";
 import { RULE_IMPORT_TOO_LARGE, ruleImportFits } from "./rule-import-budget";
 import { copyToClipboard, downloadRules, pickRulesFile, supportsLocalFiles } from "./rule-files";
 import { AlertBanner, Checkbox, CountPill, isHovered, SegmentedControl, StatusPill, UiButton, withAlpha } from "./ui-primitives";
@@ -203,7 +207,7 @@ export function DraftPreviewModal({
         {open && hostId && (activeMode === "observed" || observationHostId === hostId) && (
           <ObservationComparison key={hostId} hostId={hostId} savedConfig={libraryReady ? savedConfig : undefined}
             config={config} templates={templates} enabled={enabled !== false} active={activeMode === "observed"}
-            showDisabledBanner={false} theme={theme} />
+            showDisabledBanner={false} theme={theme} compact={compact} />
         )}
       </RuleEditorScroll>
     </Modal.Content>
@@ -267,8 +271,9 @@ export function RuleImportExportModal({
   const [mode, setMode] = useState<ImportMode>("merge");
   const [showError, setShowError] = useState(false);
   const [inputError, setInputError] = useState("");
-  const current = { rules, hookRules, actionLists };
+  const current = useMemo(() => ({ rules, hookRules, actionLists }), [rules, hookRules, actionLists]);
   const [autoRename, setAutoRename] = useState(false);
+  const [mappings, setMappings] = useState(new Map<string, string>());
   const readVersion = useRef(0);
   const isImportDirty = !exportSelection && (importText.trim() !== "" || !!inputError);
   const guard = useDirtyModalGuard({
@@ -282,16 +287,26 @@ export function RuleImportExportModal({
       onOpenChange(false);
     },
   });
-  const exportedJson = useMemo(() => exportRulesConfigJson(exportSelection ?? { rules, hookRules, actionLists }),
-    [exportSelection, rules, hookRules, actionLists]);
+  const exportBundle = exportSelection ?? current;
+  const exportedJson = useMemo(() => exportRulesConfigJson(exportBundle), [exportBundle]);
+  const dependencyIds = useMemo(() => exportDependencyIds(exportBundle, validation?.templates ?? []),
+    [exportBundle, validation?.templates]);
+  const loadImportText = (text: string, source: "editor" | "file" = "file") => {
+    setMappings(new Map());
+    setShowError(source === "file");
+    if (!ruleImportFits(text)) {
+      setInputError(RULE_IMPORT_TOO_LARGE);
+      return;
+    }
+    setInputError("");
+    setImportText(text);
+  };
   const fileError = () => toast.show(tx("文件操作失败，请使用复制或粘贴。"), { variant: "error" });
   const pickFile = () => {
     const version = ++readVersion.current;
     pickRulesFile(text => {
       if (version !== readVersion.current) return;
-      setInputError("");
-      setImportText(text);
-      setShowError(true);
+      loadImportText(text);
     }, message => {
       if (version !== readVersion.current) return;
       if (message) setInputError(message);
@@ -299,9 +314,9 @@ export function RuleImportExportModal({
     });
   };
 
-  const handleCopy = async () => {
-    const copied = await copyToClipboard(exportedJson);
-    toast.show(copied ? tx("已复制规则 JSON") : tx("当前环境不支持自动复制，请手动选择复制"),
+  const handleCopy = async (text: string, message: string) => {
+    const copied = await copyToClipboard(text);
+    toast.show(copied ? message : tx("当前环境不支持自动复制，请手动选择复制"),
       { variant: copied ? "success" : "info" });
   };
 
@@ -313,8 +328,9 @@ export function RuleImportExportModal({
     reservedActionListIds,
     mode,
     autoRename,
+    mappings,
     validation,
-  }) : null, [inputError, importText, rules, hookRules, actionLists, reservedRuleIds, reservedActionListIds, mode, autoRename, validation]);
+  }) : null, [inputError, importText, rules, hookRules, actionLists, reservedRuleIds, reservedActionListIds, mode, autoRename, mappings, validation]);
   const error = inputError || (showError && result && !result.ok ? result.error : "");
   const changes = result?.ok ? importChanges(current, result) : null;
   const handleImport = () => {
@@ -363,6 +379,18 @@ export function RuleImportExportModal({
     }}>
       <Modal.Content scrollable={false} contentContainerStyle={{ flex: 1, padding: 0 }}>
         <RuleEditorScroll theme={theme} compact={compact} footer={footer} errorDetails={importErrorDetails}>
+          {!exportSelection && <RuleVersions
+            theme={theme}
+            current={current}
+            exportedJson={exportedJson}
+            disabled={disabled}
+            hasImport={isImportDirty}
+            onPreview={json => {
+              readVersion.current++;
+              setMode("replace");
+              loadImportText(json);
+            }}
+          />}
           <View style={{ gap: 8 }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
               <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
@@ -371,7 +399,7 @@ export function RuleImportExportModal({
               {supportsLocalFiles && <UiButton theme={theme} label={tx("下载 JSON")} onPress={() => {
                 try { downloadRules(exportedJson); } catch { fileError(); }
               }} />}
-              <Pressable accessibilityRole="button" accessibilityLabel={tx("复制 JSON")} onPress={() => void handleCopy()}
+              <Pressable accessibilityRole="button" accessibilityLabel={tx("复制 JSON")} onPress={() => void handleCopy(exportedJson, tx("已复制规则 JSON"))}
                 style={s => ({
                   minHeight: 36, justifyContent: "center", paddingHorizontal: 10, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border,
                   backgroundColor: s.pressed ? theme.colors.surface2 : isHovered(s) ? theme.colors.surface1 : theme.colors.surface0,
@@ -382,6 +410,16 @@ export function RuleImportExportModal({
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
               {tx("独立的目标配置不会导出；分享前请检查内联提示、环境变量和已保存动作的参数快照。")}
             </Text>
+            {dependencyIds.length > 0 && <View style={{ gap: 6 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>{tx("外部依赖清单")}</Text>
+                <UiButton theme={theme} label={tx("复制依赖清单")}
+                  onPress={() => void handleCopy(dependencyIds.join("\n"), tx("已复制依赖清单"))} />
+              </View>
+              <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+                {dependencyIds.join("\n")}
+              </Text>
+            </View>}
             {exportSelection && <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 18 }}>
               {tx("建议使用合并模式导入所选规则。替换会删除文件中未包含的规则和动作链。")}
             </Text>}
@@ -403,7 +441,11 @@ export function RuleImportExportModal({
                 { value: "replace", label: tx("替换当前草稿") },
               ]}
               theme={theme}
-              onValueChange={value => { setMode(value); setShowError(false); }}
+              onValueChange={value => {
+                setMode(value);
+                setMappings(new Map());
+                setShowError(false);
+              }}
             />
             {mode === "merge" && <Checkbox
               label={tx("自动重命名冲突项，停用重命名的规则")}
@@ -419,10 +461,7 @@ export function RuleImportExportModal({
               value={importText}
               onChangeText={value => {
                 readVersion.current++;
-                setShowError(false);
-                if (!ruleImportFits(value)) { setInputError(RULE_IMPORT_TOO_LARGE); return; }
-                setInputError("");
-                setImportText(value);
+                loadImportText(value, "editor");
               }}
               multiline
               placeholder={tx("粘贴导出的规则 JSON…")}
@@ -440,6 +479,38 @@ export function RuleImportExportModal({
                 textAlignVertical: "top",
               }}
             />
+            {!!result?.dependencies?.length && <View style={{ gap: 8 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>{tx("核对本地依赖")}</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+                {tx("同标识项会使用本地配置。请核对实际用途，也可选择其他同类项。")}
+              </Text>
+              {result.dependencies.map(({ source, originalId, selectedId, candidates }) => {
+                const available = candidates.includes(originalId);
+                const original = available ? tx("沿用同标识项") : tx("缺失，请选择本地项");
+                const options = [{ value: originalId, label: original }];
+                for (const id of candidates) {
+                  if (id !== originalId) options.push({ value: id, label: id });
+                }
+                return <RuleSelect
+                  key={source}
+                  theme={theme}
+                  label={source}
+                  value={selectedId}
+                  options={options}
+                  disabled={disabled || options.length === 1}
+                  wrapSelectedValue
+                  onSelect={id => {
+                    const next = new Map(mappings);
+                    next.set(source, id);
+                    setMappings(next);
+                    setShowError(true);
+                  }}
+                />;
+              })}
+              {!!result.localReferences?.length && <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+                {tx("本地动作与共享链使用的依赖")}{"\n"}{result.localReferences.join("\n")}
+              </Text>}
+            </View>}
             {changes && <Text accessibilityLiveRegion="polite" style={{
               color: changes.removed ? theme.colors.statusDanger : theme.colors.foreground, fontSize: 13, fontWeight: "600",
             }}>

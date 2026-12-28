@@ -17,13 +17,16 @@ async page => {
     tests: [[{ field: "wait.minutes", op: "gte", value }]],
     actions: [{ type: "note", stepId: "due", text: "reminder-" + value }],
   });
+  const exactTimer = timer(10);
+  const [thresholdGroup] = exactTimer.tests;
+  thresholdGroup.push({ field: "wait.minutes", op: "equal", value: 10 });
   const values = {
     rules: [
       { ...failure("broken"), actions: [{ ...failure("broken").actions[0], shortcutId: "missing-template" }] },
       { ...failure("winner"), displayName: "Team A" }, failure("later"),
       { ...failure("no-match"), conditions: [[{ field: "error.code", op: "equal", value: "network" }]] },
     ],
-    hookRules: [timer(5), timer(10)], actionLists: [], targets: [],
+    hookRules: [timer(5), exactTimer], actionLists: [], targets: [],
   };
   try {
     await page.evaluate(({ keys, values }) => {
@@ -46,6 +49,7 @@ async page => {
     await page.getByTestId("rule-select-options").getByRole("button", { name: "轮次耗时达阈值", exact: true }).click();
     await dialog.getByRole("textbox", { name: /等待时长/ }).fill("10", { timeout: 5000 });
     const timers = await dialog.innerText();
+    check(timers.includes("只晚 1 毫秒") && timers.includes("大于等于"), "精确等待条件应提示定时偏差和推荐比较方式");
     check((await dialog.getByText("到期触发", { exact: true }).count()) === 2 &&
       timers.includes("reminder-5") && timers.includes("reminder-10") && !timers.includes("遮挡") && !timers.includes("优先级冲突"),
       "同轮次独立到期规则不应互相遮挡 " + timers.slice(-500));
@@ -53,7 +57,37 @@ async page => {
       "预览不应持久化设置");
     results.push({ name: "窄屏预览两条同时到期的提醒且不写入配置", status: "passed" });
 
+    const presetRule = failure("existing");
+    await page.setViewportSize(viewport);
+    await page.evaluate(({ key, presetRule }) => {
+      localStorage.setItem(key, JSON.stringify({ rules: [presetRule], hookRules: [], actionLists: [], targets: [] }));
+    }, { key: keys[0], presetRule });
+    await page.reload();
+    await button("新增规则").first().click();
+    await button("套用预设 Codex 轮次上限压缩续跑").click();
+    const duplicate = /与前面的 existing 匹配条件相同/;
+    await dialog.getByText(duplicate).waitFor();
+    await button("添加到草稿").click();
+    await page.getByText(duplicate).waitFor();
+    check(await button("保存规则").isEnabled(), "草稿检查应允许继续保存");
+    const toggle = page.getByRole("checkbox", { name: "启用规则 existing", exact: true });
+    await toggle.click();
+    check(!await page.getByText(duplicate).count(), "停用早期规则后草稿提示应消失");
+    await toggle.click();
+    await page.getByText(duplicate).waitFor();
+    await button("保存规则").click();
+    await button("编辑规则列表").waitFor();
+    check(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).rules.length === 2, keys[0]),
+      "相同条件的两条规则应正常保存");
+    await button("编辑规则列表").click();
+    await button("编辑规则 existing").click();
+    await dialog.getByText(duplicate).waitFor({ timeout: 5000 });
+    results.push({ name: "旧版规则与预设重复时实时提示，允许继续保存", status: "passed" });
+
+    await page.evaluate(({ key, values }) => localStorage.setItem(key, JSON.stringify(values)), { key: keys[0], values });
     await page.goto(url.split("?")[0] + "?lang=en");
+    await button("Edit rule list").click();
+    await page.getByText(/later has the same matching conditions as winner/).waitFor();
     await button("Preview matches").click({ timeout: 5000 });
     await dialog.getByText(/Sample priority conflict/).waitFor({ timeout: 5000 });
     const english = await dialog.innerText();

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -48,12 +48,15 @@ function makeRuntime(
     list?: PaseoApi["agents"]["list"];
     notes?: string[];
     respondToPermission?: () => Promise<void>;
+    runnerSettings?: () => Promise<RecoverySettings>;
   } = {},
 ) {
   const store = new Store(dir);
   const settings = async () => config;
   const controller = new Controller(store, settings);
-  const runner = new HookRunner(store, settings, () => false);
+  const runner = new HookRunner(store, options.runnerSettings ?? settings, () => false, undefined, {
+    observation: controller.observation,
+  });
   const eventsDir = join(dir, "events");
   const runtime = new EventRuntime(eventsDir, runner, controller, settings);
   const notes = options.notes ?? [];
@@ -1631,7 +1634,8 @@ async function newReminderWithUnreadableMarker(t: TestContext, event: "slowReque
       : { field: "request.command", op: "equal", value: "git status" }]],
     actions: [{ type: "note", text: event }],
   }] });
-  const f = makeRuntime(t, dir, config);
+  const runnerSettings = t.mock.fn(async () => config);
+  const f = makeRuntime(t, dir, config, { runnerSettings });
   const runtime = f.runtime as unknown as ReminderTestRuntime & {
     settings(): Promise<RecoverySettings>;
     waitingForOpen: Map<string, unknown>;
@@ -1662,7 +1666,7 @@ async function newReminderWithUnreadableMarker(t: TestContext, event: "slowReque
     return settings;
   };
   return { ...f, begin, tick, reload, files, marker, opened, config, turnId, timers: runtime.timers,
-    failSettingsOnce, waiting: runtime.waitingForOpen };
+    failSettingsOnce, runnerSettings, waiting: runtime.waitingForOpen };
 }
 
 for (const event of ["slowRequest", "slowTurn"] as const) {
@@ -1896,6 +1900,195 @@ for (const event of ["slowRequest", "slowTurn"] as const) {
     assert.deepEqual(await f.files(), []);
   });
 }
+
+const reminderDueMs = 15_000;
+const reminderRetryMs = 30_000;
+
+test("disabled permission rules still receive only sanitized, valid foreground samples", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-permission-observation-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { runtime, controller } = makeRuntime(t, dir, settingsSchema.parse({ enabled: false }));
+  const observation = controller.observation;
+  observation.update(baseAgent.id, "start");
+  const request = {
+    ...generationRequest,
+    id: "private-request",
+    name: "private-tool",
+    description: "private-description",
+    input: { command: "private-command" },
+  };
+  await runtime.permission({ agent: baseAgent, request });
+  const foreground = observation.update(baseAgent.id, "read");
+  assert.deepEqual(foreground.entries.map(row => row.decision), ["received", "disabled"]);
+  await runtime.permission({ agent: { ...baseAgent, background: true }, request });
+  await runtime.permission({ agent: baseAgent, request: { ...request, input: { command: ["invalid"] } } });
+  const maxRequestTextLength = 65_536;
+  await runtime.permission({ agent: baseAgent, request: { ...request, title: "x".repeat(maxRequestTextLength + 1) } });
+  const state = observation.update(baseAgent.id, "read");
+  assert.deepEqual(state.samples?.map(row => row.sample), [{
+    event: "permission", provider: baseAgent.provider, workspaceId: baseAgent.workspaceId,
+    hasTurn: false, requestKind: "tool",
+  }]);
+  assert.doesNotMatch(JSON.stringify(state), /private-/);
+});
+
+for (const event of ["slowRequest", "slowTurn"] as const) {
+  test(`${event} records a single redacted sample at evaluation with the measured wait and decision`, async t => {
+    const fixture = await newReminderWithUnreadableMarker(t, event);
+    const observation = fixture.controller.observation;
+    await writeAtomic(fixture.opened, fixture.marker);
+    await fixture.begin();
+    observation.update(baseAgent.id, "start");
+    const overdueMs = reminderDueMs * 2;
+    await fixture.tick(overdueMs);
+    const state = observation.update(baseAgent.id, "read");
+    assert.deepEqual(state.samples?.map(row => row.sample), [{
+      event, provider: baseAgent.provider, workspaceId: baseAgent.workspaceId,
+      hasTurn: event === "slowTurn", waitMinutes: overdueMs / 60_000,
+      ...(event === "slowRequest" && { requestKind: "tool" }),
+    }]);
+    assert.equal(state.entries.filter(row => row.decision === "received").length, 1);
+    const selection = state.entries.find(row => row.decision === "selected");
+    assert.ok(selection);
+    assert.equal(selection.correlation, state.samples?.[0].correlation);
+    assert.doesNotMatch(JSON.stringify(state), /git status|bash|original-turn|same-pending-request/);
+    assert.deepEqual(fixture.notes, [event]);
+  });
+}
+
+for (const restart of [false, true]) {
+  test(`simultaneous reminders share one observation without crossing windows (restart: ${restart})`, async t => {
+    const fixture = await newReminderWithUnreadableMarker(t, "slowTurn");
+    await writeAtomic(fixture.opened, fixture.marker);
+    fixture.config.hookRules.push({ ...fixture.config.hookRules[0], id: "second", actions: [{ type: "note", text: "second" }] });
+    await fixture.begin();
+    const observation = fixture.controller.observation;
+    observation.update(baseAgent.id, "start");
+    await fixture.tick(reminderDueMs);
+    if (restart) {
+      observation.update(baseAgent.id, "stop");
+      observation.update(baseAgent.id, "start");
+    }
+    await fixture.tick(1);
+    assert.deepEqual(fixture.notes, ["slowTurn", "second"]);
+    const state = observation.update(baseAgent.id, "read");
+    assert.equal(state.samples?.length, restart ? 0 : 1);
+    if (restart) assert.deepEqual(state.entries, []);
+    else {
+      assert.deepEqual(state.entries.filter(row => row.decision === "selected").map(row => row.ruleId), ["delayed", "second"]);
+      assert.ok(state.entries.every(row => row.correlation === state.samples?.[0].correlation));
+      assert.doesNotMatch(JSON.stringify(state), /original-turn/);
+    }
+  });
+}
+
+test("a nonmatching sibling does not mask the reminder already selected for the same sample", async t => {
+  const fixture = await newReminderWithUnreadableMarker(t, "slowTurn");
+  await writeAtomic(fixture.opened, fixture.marker);
+  const [first] = fixture.config.hookRules;
+  fixture.config.hookRules.push({ ...first, id: "different-provider", providers: ["other-provider"] });
+  await fixture.begin();
+  const observation = fixture.controller.observation;
+  observation.update(baseAgent.id, "start");
+  await fixture.tick(reminderDueMs);
+  await fixture.tick(1);
+  const state = observation.update(baseAgent.id, "read");
+  assert.deepEqual(fixture.notes, ["slowTurn"]);
+  assert.ok(state.entries.some(entry => entry.decision === "selected" && entry.ruleId === first.id));
+  assert.ok(!state.entries.some(entry => entry.decision === "no-match"));
+});
+
+test("a due request with no matching command still supplies a slowRequest sample", async t => {
+  const fixture = await newReminderWithUnreadableMarker(t, "slowRequest");
+  await writeAtomic(fixture.opened, fixture.marker);
+  await fixture.begin("private-command");
+  const observation = fixture.controller.observation;
+  observation.update(baseAgent.id, "start");
+  await fixture.tick(reminderDueMs);
+  const state = observation.update(baseAgent.id, "read");
+  assert.equal(state.samples?.[0].sample?.event, "slowRequest");
+  assert.deepEqual(state.entries.map(row => row.decision), ["received", "no-match"]);
+  assert.doesNotMatch(JSON.stringify(state), /private-command/);
+  assert.deepEqual(fixture.notes, []);
+});
+
+for (const phase of ["initial dispatch", "open marker retry"]) {
+  test(`a temporary file read failure during ${phase} survives settings refresh`, async t => {
+    const fixture = await newReminderWithUnreadableMarker(t, "slowRequest");
+    await writeAtomic(fixture.opened, fixture.marker);
+    await fixture.begin();
+    if (phase === "open marker retry") {
+      await writeFile(fixture.opened, "{");
+      await fixture.reload();
+      await writeAtomic(fixture.opened, fixture.marker);
+    }
+    const [name] = await fixture.files();
+    const path = join(fixture.eventsDir, "reminders", name);
+    const saved = join(fixture.eventsDir, "saved-reminder");
+    await rename(path, saved);
+    await mkdir(path);
+    await fixture.tick(phase === "initial dispatch" ? reminderDueMs : reminderRetryMs);
+    assert.deepEqual(fixture.notes, []);
+    await fixture.reload();
+
+    await rm(path, { recursive: true });
+    await rename(saved, path);
+    await fixture.tick(reminderRetryMs);
+    // Restoring an overdue reminder schedules dispatch on the next timer tick.
+    await fixture.tick(1);
+    assert.deepEqual(fixture.notes, ["slowRequest"]);
+    assert.deepEqual(await fixture.files(), []);
+  });
+}
+
+test("refresh skips a reminder replaced by a different turn without dispatching or deleting it", async t => {
+  const fixture = await newReminderWithUnreadableMarker(t, "slowTurn");
+  await writeAtomic(fixture.opened, fixture.marker);
+  await fixture.begin();
+  const [name] = await fixture.files();
+  const path = join(fixture.eventsDir, "reminders", name);
+  const original = JSON.parse(await readFile(path, "utf8"));
+  const replacement = { ...original, id: "another-turn" };
+  await writeAtomic(path, replacement);
+  await fixture.reload();
+  await fixture.tick(reminderDueMs);
+  assert.deepEqual(fixture.notes, []);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), replacement);
+});
+
+test("a due reminder retries a settings failure before dispatch without repeating earlier deliveries", async t => {
+  const fixture = await newReminderWithUnreadableMarker(t, "slowTurn");
+  await writeAtomic(fixture.opened, fixture.marker);
+  const firstRule = fixture.config.hookRules[0];
+  fixture.config.hookRules.push({ ...firstRule, id: "escalation", actions: [{ type: "note", text: "escalation" }] });
+  await fixture.begin();
+  await fixture.tick(reminderDueMs);
+  assert.deepEqual(fixture.notes, ["slowTurn"]);
+
+  fixture.runnerSettings.mock.mockImplementationOnce(async () => {
+    throw new Error("settings temporarily unavailable");
+  });
+  await fixture.tick(1);
+  assert.deepEqual(fixture.notes, ["slowTurn"]);
+  await fixture.tick(reminderRetryMs);
+  assert.deepEqual(fixture.notes, ["slowTurn", "escalation"]);
+  assert.deepEqual(await fixture.files(), []);
+});
+
+test("a reminder with an uncertain submission never repeats the action", async t => {
+  const fixture = await newReminderWithUnreadableMarker(t, "slowRequest");
+  await writeAtomic(fixture.opened, fixture.marker);
+  const append = fixture.handle.timeline.append;
+  fixture.handle.timeline.append = async row => {
+    await append(row);
+    if (row.kind === "hook-note") throw new Error("acknowledgement lost");
+  };
+  await fixture.begin();
+  await fixture.tick(reminderDueMs);
+  await fixture.tick(reminderRetryMs);
+  assert.deepEqual(fixture.notes, ["slowRequest"]);
+  assert.deepEqual(await fixture.files(), []);
+});
 
 test("persisted retry rechecks the open ID after another settings interruption", async t => {
   const f = await newReminderWithUnreadableMarker(t, "slowRequest");

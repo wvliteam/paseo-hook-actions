@@ -11,6 +11,14 @@ async page => {
   const box = name => page.getByRole("checkbox", { name, exact: true });
   const rows = page.getByRole("checkbox", { name: /^选择规则 / });
   const check = (ok, message) => { if (!ok) throw new Error(message); };
+  const min44 = async locator => {
+    const rect = await locator.boundingBox();
+    check(!!rect && rect.width >= 43.5 && rect.height >= 43.5, `触控目标小于 44×44: ${JSON.stringify(rect)}`);
+  };
+  const min36 = async locator => {
+    const rect = await locator.boundingBox();
+    check(!!rect && rect.height === 36, `桌面紧凑控件应保持 36px 高: ${JSON.stringify(rect)}`);
+  };
   const pass = name => results.push({ name, status: "passed" });
   const saved = () => page.evaluate(k => JSON.parse(localStorage.getItem(k)), key);
   const save = async () => {
@@ -31,11 +39,16 @@ async page => {
     await page.reload();
     await button("编辑规则列表").click();
     await button("全选当前结果").click();
-    await button("更多筛选").click();
+    await page.getByRole("button", { name: /^更多筛选/ }).click();
     await box("codex").click();
     check(await rows.count() === 2 && !await button("批量停用").count(), "筛选变化后旧选择应清空");
     const status = page.getByRole("radiogroup", { name: "筛选规则状态" });
     const timing = page.getByRole("radiogroup", { name: "筛选触发时机" });
+    const desktopStatusHeight = (await status.getByRole("radio").first().boundingBox())?.height;
+    const desktopTimingHeight = (await timing.getByRole("radio").first().boundingBox())?.height;
+    check(desktopStatusHeight === 36 && desktopTimingHeight === 36,
+      `桌面筛选项应维持 36px 紧凑高度: ${desktopStatusHeight}, ${desktopTimingHeight}`);
+    await min36(box("启用规则 f1"));
     await timing.getByRole("radio", { name: "事件与权限 1" }).click();
     await status.getByRole("radio", { name: "全部 1" }).waitFor();
     await input("搜索规则").fill("f1");
@@ -66,12 +79,28 @@ async page => {
 
     await page.setViewportSize({ width: 380, height: 820 });
     await button("编辑规则列表").click();
+    await min44(box("启用规则 f1"));
+    const touchStatus = page.getByRole("radiogroup", { name: "筛选规则状态" });
+    const touchTiming = page.getByRole("radiogroup", { name: "筛选触发时机" });
+    await min44(touchStatus.getByRole("radio").first());
+    await min44(touchTiming.getByRole("radio").first());
+    const filterToggle = page.getByRole("button", { name: /^(更多筛选|收起筛选)( · \d+)?$/ });
+    await min44(filterToggle);
+    const providerChip = page.getByRole("checkbox", { name: "codex", exact: true });
+    if (!await providerChip.isVisible()) await filterToggle.click();
+    await providerChip.waitFor();
+    await min44(providerChip);
+    await page.getByRole("button", { name: /^收起筛选/ }).click();
+    await min44(box("选择规则 f1"));
     await box("选择规则 f1").click();
     await box("选择规则 h1").click();
     await button("批量删除").click();
     check(await rows.count() === 3, "确认前不得删除");
     await button("确认批量删除").click();
     check(await rows.count() === 1, "跨类别删除失败");
+    await min44(button("撤销删除"));
+    const dismissDelete = page.getByRole("button", { name: /^(关闭提示|保留此次删除，查看上一条)$/ }).first();
+    await min44(dismissDelete);
     await page.getByRole("radio", { name: /^动作与目标 / }).click();
     await button("共享动作链（2）").click();
     check(await button("删除动作链").first().isDisabled(), "批量删除后仍可撤销的规则应保护共享链");
@@ -110,7 +139,22 @@ async page => {
     await button("导入 / 导出").click();
     await input("导入 JSON 内容").fill(JSON.stringify({ hookRules: [{ ...hook, id: "missing", actionListId: "absent" }] }));
     await button("导入到草稿").click();
-    await page.getByText(/actionList\/absent/).waitFor();
+    await page.getByTestId("rule-editor-error-details").getByText(/actionList\/absent/).waitFor();
+    const mapping = page.getByRole("button", { name: /^actionList\/absent:/ });
+    await mapping.click();
+    await page.getByTestId("rule-select-options").getByRole("button", { name: "notes", exact: true }).click();
+    await page.getByText(/新增 1 项，更改 0 项，删除 0 项/).waitFor();
+    await button("导入到草稿").click();
+    await box("选择规则 missing").waitFor();
+    check(!(await saved()).hookRules.some(rule => rule.id === "missing"), "映射预览不应改写已保存规则");
+    await button("导入 / 导出").click();
+    const mapped = JSON.parse(await page.getByLabel("导出的 JSON").inputValue());
+    const imported = mapped.hookRules.find(rule => rule.id === "missing");
+    check(imported?.actionListId === "notes", "导入项应引用选择的本地共享链");
+    await page.getByRole("dialog").getByRole("button", { name: "取消", exact: true }).click();
+    await button("撤销导入").click();
+    check(!await box("选择规则 missing").count(), "撤销导入应移除映射后的规则");
+    await button("导入 / 导出").click();
     // playwright-cli stops run-code at a native chooser. Supply a real File at that boundary.
     await page.evaluate(bundle => {
       const click = HTMLInputElement.prototype.click;
@@ -163,6 +207,14 @@ async page => {
     pass("名称和备注持久化与搜索");
 
     await page.goto(url.split("?")[0] + "?lang=en");
+    const englishStatus = page.getByRole("radiogroup", { name: "Filter by rule state" });
+    await englishStatus.getByRole("radio", { name: /^Enabled \d+$/ }).waitFor();
+    await englishStatus.getByRole("radio", { name: /^Disabled \d+$/ }).waitFor();
+    check(await englishStatus.getByRole("radio", { name: /^Enable \d+$/ }).count() === 0 &&
+      await englishStatus.getByRole("radio", { name: /^Disable \d+$/ }).count() === 0,
+      "英文状态筛选必须使用形容词 Enabled/Disabled，而不是操作动词 Enable/Disable");
+    check(await page.getByTestId("rule-row-f1").getByText("Enabled", { exact: true }).count() === 1,
+      "只读规则状态胶囊应使用 Enabled");
     await button("Edit rule list").click();
     await button("More filters").click();
     await box("Select rule h1").click();
@@ -261,6 +313,28 @@ async page => {
       if (count === 1) await box("选择规则 " + query).waitFor({ timeout: 3000 });
     }
     pass("满额 40 条规则连续搜索与清空后恢复");
+
+    const narrowRules = full.rules.map((rule, index) => ({
+      ...rule,
+      id: "db" + (index + 1),
+      workspaceIds: ["w"],
+    }));
+    await page.evaluate(({ key, rules }) => {
+      localStorage.setItem(key, JSON.stringify({ rules }));
+    }, { key, rules: narrowRules });
+    await page.setViewportSize({ width: 320, height: 820 });
+    await page.goto(url.split("?")[0] + "?lang=en");
+    await button("Edit rule list").click();
+    for (const id of ["db1", "db2", "db10", "db11"]) {
+      const row = page.getByTestId("rule-row-" + id);
+      const title = row.getByText(id, { exact: true });
+      const fits = await title.evaluate(element => element.clientWidth > 0 && element.scrollWidth <= element.clientWidth);
+      check(fits, "320px 英文编辑列表截断了短规则标识 " + id);
+      await min44(box("Enable rule " + id));
+    }
+    await button("More filters").click();
+    await min44(box("w"));
+    pass("320px 英文编辑列表中一位和两位序号不挤占短标识，启用框和单字符筛选项均可触控");
     return results;
   } finally {
     await page.evaluate(({ key, original }) => original === null ? localStorage.removeItem(key) : localStorage.setItem(key, original), { key, original });

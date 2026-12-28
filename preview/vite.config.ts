@@ -30,6 +30,7 @@ export default defineConfig({
       output: {
         codeSplitting: {
           groups: [
+            { name: "ui-messages", test: /shared[\\/](i18n-catalog|setup-messages|preview-messages)\.ts$/ },
             { name: "react-vendor", test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/, priority: 30 },
             { name: "react-native-web", test: /node_modules[\\/]react-native-web[\\/]/, priority: 25 },
             { name: "tanstack-query", test: /node_modules[\\/]@tanstack[\\/]react-query[\\/]/, priority: 20 },

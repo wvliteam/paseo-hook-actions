@@ -238,9 +238,13 @@ export function hookMatches(rule: HookRule, event: HookRule["event"], provider: 
   return !hookSkipReason(rule, event, provider, workspace, facts, lists);
 }
 
+export function actionTargetKind(action: Extract<HookAction, { target: string }>): Target["kind"] {
+  return action.type === "notify" ? "webhook" : "mcp";
+}
+
 export function findActionTarget(action: HookAction, targets: readonly Target[]) {
   if (!("target" in action)) return;
-  const kind = action.type === "notify" ? "webhook" : "mcp";
+  const kind = actionTargetKind(action);
   return targets.find(target => target.id === action.target && target.kind === kind);
 }
 

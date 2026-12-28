@@ -10,6 +10,10 @@ const callRpc = input => new Promise((resolve, reject) => requests.push({ input,
 const readHistory = async () => host.history;
 const readHistoryPage = async (input = {}) => {
   host.historyCalls.push(input);
+  if (host.holdNextHistoryRead) {
+    host.holdNextHistoryRead = false;
+    await new Promise(resolve => { host.resumeHistoryRead = resolve; });
+  }
   if (host.rebuildError && input.rebuild) throw new Error("fixture: rebuild failed");
   const rows = host.history.filter(row => matchesHistoryFilter(row, input.filter));
   const start = input.rebuild ? 0 : Number(input.cursor ?? 0);

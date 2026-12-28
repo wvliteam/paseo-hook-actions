@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { RuleWarnings } from "./rule-warnings";
+import type { RuleWarning } from "./rule-checks";
 import { RuleTools, RuleSelector, type ManagementProps } from "./rule-tools";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
@@ -38,6 +40,7 @@ export function RulesSection({
   statusCounts,
   hasFilters,
   executionIssues,
+  draftWarnings,
   lastDeleted,
   deletedCount,
   undoHint,
@@ -92,6 +95,7 @@ export function RulesSection({
   statusCounts: { all: number; enabled: number; disabled: number };
   hasFilters: boolean;
   executionIssues: ExecutionIssue[];
+  draftWarnings: RuleWarning[];
   lastDeleted?: { rule: RecoveryRule; index: number };
   deletedCount: number;
   undoHint?: string;
@@ -145,6 +149,7 @@ export function RulesSection({
   const primaryFill = primaryButtonFill(theme);
   const linkAccent = accentTextColor(theme);
   const table = settingsTableStyles(theme, saving, compactRules);
+  const touchSize = table.actionSize;
   const actionGap = 4;
   const actionDividerStyle = { width: 1, height: 18, marginHorizontal: actionGap, backgroundColor: theme.colors.border };
   // Edit, duplicate, reorder, divider, delete form four gaps in the action column.
@@ -206,7 +211,14 @@ export function RulesSection({
       select(next);
     }} />;
   const ruleTitle = (rule: RecoveryRule | HookRule, index: number) =>
-    <Text numberOfLines={1} style={{ flex: 1, color: rule.enabled ? theme.colors.foreground : mutedOnSurface0, fontWeight: rule.enabled ? "600" : "500", fontSize: 14, lineHeight: 20 }}>
+    <Text numberOfLines={1} style={{
+      flexGrow: 1,
+      flexShrink: 1,
+      color: rule.enabled ? theme.colors.foreground : mutedOnSurface0,
+      fontWeight: rule.enabled ? "600" : "500",
+      fontSize: 14,
+      lineHeight: 20,
+    }}>
       {rule.displayName || rule.id || tx("规则 ") + (index + 1)}
     </Text>;
   const secondaryId = (rule: RecoveryRule | HookRule) => !!rule.displayName &&
@@ -414,10 +426,21 @@ export function RulesSection({
         style={{ flex: 1, minWidth: 0, paddingVertical: 6, color: theme.colors.foreground, fontSize: 13 }}
       />
       {!!searchQuery && <Pressable accessibilityRole="button" accessibilityLabel={tx("清空搜索")} hitSlop={6} onPress={() => onSearchChange("")}
-        style={s => {
-          const hovered = isHovered(s);
-          const clearSize = compactRules ? 44 : 36;
-          return { width: clearSize, height: clearSize, alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: s.pressed ? theme.colors.surface2 : hovered ? theme.colors.surface1 : "transparent" };
+        style={state => {
+          let backgroundColor = "transparent";
+          if (state.pressed) {
+            backgroundColor = theme.colors.surface2;
+          } else if (isHovered(state)) {
+            backgroundColor = theme.colors.surface1;
+          }
+          return {
+            width: touchSize,
+            height: touchSize,
+            alignItems: "center",
+            justifyContent: "center",
+            borderRadius: 6,
+            backgroundColor,
+          };
         }}>
         <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
       </Pressable>}
@@ -476,13 +499,26 @@ export function RulesSection({
                             {selector(rule.id)}
                           </View>
                         )}
-                        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <View style={{
+                          flex: 1,
+                          minWidth: 0,
+                          flexDirection: isEditing ? "column" : "row",
+                          alignItems: isEditing ? "flex-start" : "center",
+                          gap: isEditing ? 2 : 6,
+                        }}>
                           <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
                             <Text style={{ color: mutedOnSurface1, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{index + 1}</Text>
                           </View>
                           {ruleTitle(rule, index)}
                         </View>
-                        <RuleEnabledControl rule={rule} isEditing={isEditing} disabled={saving} theme={theme} onToggle={() => onToggleRule(index)} />
+                        <RuleEnabledControl
+                          rule={rule}
+                          isEditing={isEditing}
+                          disabled={saving}
+                          theme={theme}
+                          minHeight={touchSize}
+                          onToggle={() => onToggleRule(index)}
+                        />
                       </View>
                       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                         {secondaryId(rule)}
@@ -554,7 +590,14 @@ export function RulesSection({
                       <ActionStepPills steps={steps} theme={theme} muted={!rule.enabled} />
                     </View>
                     <View style={{ width: 82 }}>
-                      <RuleEnabledControl rule={rule} isEditing={isEditing} disabled={saving} theme={theme} onToggle={() => onToggleRule(index)} />
+                      <RuleEnabledControl
+                        rule={rule}
+                        isEditing={isEditing}
+                        disabled={saving}
+                        theme={theme}
+                        minHeight={touchSize}
+                        onToggle={() => onToggleRule(index)}
+                      />
                     </View>
                     {failureRowActions(rule, index)}
                   </View>
@@ -604,7 +647,14 @@ export function RulesSection({
                           {ruleTitle(rule, index)}
                           {setupBadge(rule.id)}
                         </View>
-                        <RuleEnabledControl rule={rule} isEditing={isEditing} disabled={saving} theme={theme} onToggle={() => onToggleHookRule(index)} />
+                        <RuleEnabledControl
+                          rule={rule}
+                          isEditing={isEditing}
+                          disabled={saving}
+                          theme={theme}
+                          minHeight={touchSize}
+                          onToggle={() => onToggleHookRule(index)}
+                        />
                       </View>
                       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                         {secondaryId(rule)}
@@ -678,7 +728,14 @@ export function RulesSection({
                       <ActionStepPills steps={steps} theme={theme} muted={!rule.enabled} />
                     </View>
                     <View style={{ width: 82 }}>
-                      <RuleEnabledControl rule={rule} isEditing={isEditing} disabled={saving} theme={theme} onToggle={() => onToggleHookRule(index)} />
+                      <RuleEnabledControl
+                        rule={rule}
+                        isEditing={isEditing}
+                        disabled={saving}
+                        theme={theme}
+                        minHeight={touchSize}
+                        onToggle={() => onToggleHookRule(index)}
+                      />
                     </View>
                     {hookRowActions(rule, index)}
                   </View>
@@ -713,7 +770,7 @@ export function RulesSection({
           style={s => {
             const hovered = isHovered(s);
             return {
-              minHeight: 36,
+              minHeight: touchSize,
               justifyContent: "center",
               paddingHorizontal: 11,
               borderRadius: 8,
@@ -735,7 +792,7 @@ export function RulesSection({
         style={s => {
           const hovered = isHovered(s);
           return {
-            minHeight: compactRules ? 40 : 36,
+            minHeight: touchSize,
             justifyContent: "center",
             paddingHorizontal: compactRules ? 10 : 11,
             borderRadius: 8,
@@ -760,7 +817,7 @@ export function RulesSection({
         style={s => {
           const hovered = isHovered(s);
           return {
-            minHeight: compactRules ? 40 : 36,
+            minHeight: touchSize,
             justifyContent: "center",
             paddingHorizontal: compactRules ? 10 : 11,
             borderRadius: 8,
@@ -784,7 +841,7 @@ export function RulesSection({
         style={s => {
           const hovered = isHovered(s);
           return {
-            minHeight: compactRules ? 40 : 36,
+            minHeight: touchSize,
             flexDirection: "row",
             alignItems: "center",
             gap: 5,
@@ -811,8 +868,8 @@ export function RulesSection({
           style={s => {
             const hovered = isHovered(s);
             return {
-              minWidth: 40,
-              minHeight: 40,
+              minWidth: touchSize,
+              minHeight: touchSize,
               alignItems: "center",
               justifyContent: "center",
               paddingHorizontal: 8,
@@ -871,7 +928,7 @@ export function RulesSection({
                 style={s => {
                   const hovered = isHovered(s);
                   return {
-                    minHeight: 36,
+                    minHeight: touchSize,
                     justifyContent: "center",
                     paddingHorizontal: 12,
                     borderRadius: 8,
@@ -891,8 +948,8 @@ export function RulesSection({
                 style={s => {
                   const hovered = isHovered(s);
                   return {
-                    width: 36,
-                    height: 36,
+                    width: touchSize,
+                    height: touchSize,
                     alignItems: "center",
                     justifyContent: "center",
                     borderRadius: 6,
@@ -918,6 +975,7 @@ export function RulesSection({
 
           <RuleTools
             theme={theme}
+            compact={compactRules}
             facets={facets}
             facetIndex={facetIndex}
             onFacets={onFacets}
@@ -951,6 +1009,7 @@ export function RulesSection({
             )}
           </View>
 
+          <RuleWarnings warnings={draftWarnings} theme={theme} />
           {executionIssues.map(issue => (
             <AlertBanner key={JSON.stringify([issue.ruleId, issue.actionListId, issue.shortcutId])} tone="danger" theme={theme}>
               {tx("配置「")}{issue.ruleId || issue.actionListId}{tx("」无法执行 ·")}{builtin(issue.reason || "")}
@@ -965,11 +1024,11 @@ export function RulesSection({
               </View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <Pressable accessibilityRole="button" accessibilityLabel={tx("撤销删除")} disabled={undoDisabled} accessibilityState={{ disabled: undoDisabled }} onPress={onUndoDelete}
-                  style={({ pressed }) => [buttonStyle(true), { minHeight: 36, paddingHorizontal: 12, opacity: undoDisabled ? 0.5 : pressed ? 0.85 : 1 }]}>
+                  style={({ pressed }) => [buttonStyle(true), { minHeight: touchSize, paddingHorizontal: 12, opacity: undoDisabled ? 0.5 : pressed ? 0.85 : 1 }]}>
                   <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>{tx("撤销")}</Text>
                 </Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel={deletedCount > 1 ? tx("保留此次删除，查看上一条") : tx("关闭提示")} disabled={saving} onPress={onDismissDelete}
-                  style={({ pressed }) => ({ minWidth: 36, minHeight: 36, alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: pressed ? theme.colors.surface2 : "transparent" })}>
+                  style={({ pressed }) => ({ minWidth: touchSize, minHeight: touchSize, alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: pressed ? theme.colors.surface2 : "transparent" })}>
                   {deletedCount > 1 ? <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{tx("保留删除，查看上一条")}</Text> : <Icon name="X" size={14} color={theme.colors.foregroundMuted} />}
                 </Pressable>
               </View>
@@ -984,11 +1043,11 @@ export function RulesSection({
               </View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <Pressable accessibilityRole="button" accessibilityLabel={tx("撤销事件规则删除")} disabled={undoHookDisabled} accessibilityState={{ disabled: undoHookDisabled }} onPress={onUndoHookDelete}
-                  style={({ pressed }) => [buttonStyle(true), { minHeight: 36, paddingHorizontal: 12, opacity: undoHookDisabled ? 0.5 : pressed ? 0.85 : 1 }]}>
+                  style={({ pressed }) => [buttonStyle(true), { minHeight: touchSize, paddingHorizontal: 12, opacity: undoHookDisabled ? 0.5 : pressed ? 0.85 : 1 }]}>
                   <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>{tx("撤销")}</Text>
                 </Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel={deletedHookCount > 1 ? tx("保留此次删除，查看上一条") : tx("关闭提示")} disabled={saving} onPress={onDismissHookDelete}
-                  style={({ pressed }) => ({ minWidth: 36, minHeight: 36, alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: pressed ? theme.colors.surface2 : "transparent" })}>
+                  style={({ pressed }) => ({ minWidth: touchSize, minHeight: touchSize, alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: pressed ? theme.colors.surface2 : "transparent" })}>
                   {deletedHookCount > 1 ? <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{tx("保留删除，查看上一条")}</Text> : <Icon name="X" size={14} color={theme.colors.foregroundMuted} />}
                 </Pressable>
               </View>

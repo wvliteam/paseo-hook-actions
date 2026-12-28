@@ -11,6 +11,7 @@ import type { HookConfig, HookRule } from "../shared/hook-actions";
 import { uniqueRuleId, type RulePreset } from "../shared/rule-presets";
 import { isCompactAction, MAX_RECOVERY_RULES, newAction, newStepId, recoveryRuleSchema, type RecoveryRule, type RuleSample } from "../shared/rules";
 import { ActionListsModal } from "./action-lists-editor";
+import { RuleChanges } from "./rule-versions";
 import { actionLabels, RegisterDraftTarget } from "./action-parameters";
 import { ActionTemplatePanel } from "./action-template-panel";
 import { catalogState, reservedShortcutEditIssue } from "./catalog-state";
@@ -34,6 +35,7 @@ import { EditHookRuleModal, EditRuleModal, NewRuleModal } from "./rule-edit-moda
 import {
   applyEditedHookRuleToDraft,
   applyEditedRuleToDraft,
+  editedRecoveryRule,
   createHookRuleEditSession,
   createRuleEditSession,
   hasNewRuleDraftChanges,
@@ -50,13 +52,14 @@ import { setupPriority } from "../shared/setup-priority";
 import { cloneJsonConfig } from "../shared/clone-json-config";
 import { SetupPanel } from "./setup-panel";
 import { RulesSection } from "./rules-section";
+import { checkDraftRules } from "./rule-checks";
 import { DiscardRulesModal, DraftPreviewModal, RevisionConflictModal, RuleImportExportModal, TargetsModal } from "./settings-modals";
 import { buildConflictOverwritePlan, formatConflictValidationError, summarizeRemoteChanges, type ConflictOverwritePlan } from "./revision-conflict";
 import { serializeDirtySnapshot } from "./config-snapshot";
 import { blankTarget, createTargetDraft, targetDraftSnapshot, type TargetEdit, type TargetRegistration } from "./target-editor-state";
 import { editableShortcutSettings, validateRuleSettings, validateShortcutChange } from "./shortcut-settings";
 import { ActionListsSection, TargetsSection } from "./targets-section";
-import { AlertBanner, calibrateReadableColor, isHovered, primaryButtonFill, SegmentedControl, SkeletonLines, useDelayedFlag, withAlpha } from "./ui-primitives";
+import { AlertBanner, calibrateReadableColor, isHovered, primaryButtonFill, SegmentedControl, SkeletonLines, UI_HEIGHT, UiButton, useDelayedFlag, withAlpha } from "./ui-primitives";
 
 import { useRuleDraft, type EventSettings } from "./use-rule-draft";
 import { batchRules, deletedEntries, draftChanges, emptyFacets, matchesFacets, ruleFacets, selectedBundle } from "./rule-management";
@@ -295,6 +298,7 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
 
   const execution = useMemo(() => resolveShortcutSettings({ ...hookDraft, rules: rulesDraft }, templates),
     [hookDraft, rulesDraft, templates]);
+  const draftWarnings = useMemo(() => isEditing ? checkDraftRules(execution.values) : [], [isEditing, execution]);
   const facetIndex = useMemo(() => {
     // Saved action templates can change while the rule draft remains open.
     const live = execution.values;
@@ -693,7 +697,7 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
 
   const saveEditedRule = () => {
     if (!editingRule) return;
-    const candidate = editingRule.sourceListId ? { ...editingRule.rule, actions: [], actionListId: editingRule.sourceListId } : editingRule.rule;
+    const candidate = editedRecoveryRule(editingRule);
     const parsed = recoveryRuleSchema.safeParse(candidate);
     if (!parsed.success) { setEditRuleError(parsed.error.issues.map(issue => `${issue.path.join(".") || "rule"}: ${issue.message}`).join("\n")); return; }
     const targetIndex = resolveEditTargetIndex(rulesDraft, editingRule);
@@ -925,6 +929,7 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
     {activeError}
   </AlertBanner> : null;
   const topBarWarningColor = calibrateReadableColor(theme.colors.statusWarning, theme.colors.surface0, 4.5);
+  const topBarErrorColor = calibrateReadableColor(theme.colors.statusDanger, theme.colors.surface0, 4.5);
 
   const setupRuleId = setupRule?.hostId === host.id && hookDraft.hookRules.some(rule => rule.id === setupRule.id &&
     rule.actions.some(action => action.stepId === setupRule.stepId))
@@ -1036,21 +1041,22 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
               {revisionConflict ? tx("存在外部更新冲突，请核对差异并覆盖或放弃草稿") : tx("保存规则后生效")}
             </Text>
             {!!activeError && (
-              <Text style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 16 }}>
+              <Text accessibilityRole="alert" selectable style={{ color: topBarErrorColor, fontSize: 12, lineHeight: 16 }}>
                 {activeError}
               </Text>
             )}
           </View>
+          {/* Native-only bar: every action keeps a 44pt touch target. */}
           <View style={[draftActionGroupStyle, { gap: 6 }]}>
             {revisionConflict && (
-              <ActionButton theme={theme} label={tx("核对覆盖")} disabled={!canWriteSettings || settings.saving} onPress={openConflictReview} />
+              <UiButton theme={theme} label={tx("核对覆盖")} minHeight={UI_HEIGHT.touch} disabled={!canWriteSettings || settings.saving} onPress={openConflictReview} />
             )}
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={tx("放弃（快捷入口）")}
               disabled={settings.saving}
               onPress={requestCancelEditing}
-              style={s => [buttonStyle(), { minHeight: 36, paddingHorizontal: 10, backgroundColor: s.pressed ? theme.colors.surface2 : isHovered(s) ? theme.colors.surface1 : theme.colors.surface0 }]}
+              style={s => [buttonStyle(), { minHeight: UI_HEIGHT.touch, paddingHorizontal: 10, backgroundColor: s.pressed ? theme.colors.surface2 : isHovered(s) ? theme.colors.surface1 : theme.colors.surface0 }]}
             >
               <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>{tx("放弃")}</Text>
             </Pressable>
@@ -1059,7 +1065,7 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
               accessibilityLabel={saveLabel}
               disabled={!canWriteSettings || settings.saving || revisionConflict || !hasUnsavedChanges}
               onPress={() => void saveRules()}
-              style={s => [buttonStyle(true), { minHeight: 36, paddingHorizontal: 12, opacity: !canWriteSettings || settings.saving || revisionConflict || !hasUnsavedChanges ? 0.45 : s.pressed ? 0.85 : isHovered(s) ? 0.92 : 1 }]}
+              style={s => [buttonStyle(true), { minHeight: UI_HEIGHT.touch, paddingHorizontal: 12, opacity: !canWriteSettings || settings.saving || revisionConflict || !hasUnsavedChanges ? 0.45 : s.pressed ? 0.85 : isHovered(s) ? 0.92 : 1 }]}
             >
               <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
                 {saveLabel}
@@ -1109,6 +1115,7 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
             setRulesError("");
           }}
           executionIssues={library.status === "ready" ? execution.issues : []}
+          draftWarnings={draftWarnings}
           lastDeleted={lastDeleted}
           deletedCount={deletedRules.length}
           undoHint={undoHint}
@@ -1188,17 +1195,7 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
 
       {!showStickyError && (isEditing || activeTab === "rules") && errorBanner}
       {isEditing && showChanges && hasUnsavedChanges && <View style={{ gap: 5, padding: 12, backgroundColor: theme.colors.surface1, borderRadius: 8 }}>
-        {changes.map(({ id, kind, group }) => <Text key={group + ":" + id} selectable style={{ fontSize: 13, color: theme.colors.foreground }}>
-          {tx({
-            added: "新增",
-            removed: "删除",
-            changed: "修改",
-            moved: "移动",
-            changedAndMoved: "修改并移动",
-            listMoved: "调整列表顺序",
-            changedAndListMoved: "修改并调整列表顺序",
-          }[kind])} · {tx({ rules: "失败恢复", hookRules: "事件规则", actionLists: "共享动作链" }[group])} · {id}
-        </Text>)}
+        <RuleChanges changes={changes} theme={theme} />
         {stagedTargets.map(target => (
           <Text key={target.id} style={{ color: theme.colors.foreground, fontSize: 13 }}>
             {tx("新增")} · {tx("通知与 MCP")} · {target.id}

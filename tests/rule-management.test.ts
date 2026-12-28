@@ -3,7 +3,7 @@ import test from "node:test";
 import { settingsSchema } from "../shared/contracts";
 import { ruleVersion } from "../server/recovery";
 import { batchRules, draftChanges, emptyFacets, matchesFacets, ruleFacets, selectedBundle } from "../client/rule-management";
-import { exportRulesConfigJson, missingDependencies, parseImportedRulesConfig } from "../client/rule-import-export";
+import { exportDependencyIds, exportRulesConfigJson, parseImportedRulesConfig } from "../client/rule-import-export";
 import { ruleSearchHaystack } from "../client/rule-condition-summary";
 
 const chain = { id: "notes", name: "Notes", revision: 1, actions: [{ type: "note" as const, text: "OK", stepId: "s" }] };
@@ -63,11 +63,124 @@ test("merge renames only incoming conflicts, remaps references, reserves suffixe
 
 test("missing dependency report lists actionable identifiers without connection details", () => {
   const bundle = { rules: [], hookRules: [hook], actionLists: [{ ...chain, id: "other", actions: [
-    { type: "note" as const, shortcutId: "template", text: "" },
+    { type: "note" as const, shortcutId: "template", text: "Notice" },
     { type: "notify" as const, target: "chat", text: "note" }, { type: "mcp" as const, target: "adapter" },
   ] }] };
-  assert.deepEqual(missingDependencies(bundle, [], []), ["actionList/notes", "shortcut/template", "webhook/chat", "mcp/adapter"]);
-  assert.deepEqual(missingDependencies(bundle, [], [], [chain]), ["shortcut/template", "webhook/chat", "mcp/adapter"]);
+  const raw = exportRulesConfigJson(bundle);
+  const replace = parseImportedRulesConfig(raw, { ...options, mode: "replace" });
+  assert.ok(!replace.ok);
+  assert.deepEqual(replace.missing, ["actionList/notes", "shortcut/template", "webhook/chat", "mcp/adapter"]);
+  const merge = parseImportedRulesConfig(raw, options);
+  assert.ok(!merge.ok);
+  assert.deepEqual(merge.missing, ["shortcut/template", "webhook/chat", "mcp/adapter"]);
+});
+
+test("the external dependency list uses IDs and live saved-action targets without exposing parameters", () => {
+  const bundle = {
+    rules: [],
+    hookRules: [hook],
+    actionLists: [{
+      ...chain,
+      actions: [
+        { type: "notify" as const, target: "old", shortcutId: "alert", text: "private snapshot" },
+        { type: "notify" as const, target: "chat", text: "private inline text" },
+        { type: "mcp" as const, target: "adapter" },
+      ],
+    }],
+  };
+  const templates = [{
+    id: "alert",
+    name: "Private name",
+    action: { type: "notify" as const, target: "chat", text: "private definition" },
+  }];
+  assert.deepEqual(exportDependencyIds(bundle, templates), ["shortcut/alert", "webhook/chat", "mcp/adapter"]);
+  const exported = JSON.parse(exportRulesConfigJson(bundle));
+  assert.deepEqual(exported, { format: "paseo-hook-actions-rules", version: 1, ...bundle });
+});
+
+test("mapping resolves typed references in imported rules and renamed chains without rewriting local items", () => {
+  const validation = {
+    ...options.validation,
+    targets: [
+      { kind: "webhook" as const, id: "chat", url: "https://example.org/chat" },
+      { kind: "mcp" as const, id: "adapter", url: "https://example.org/mcp" },
+    ],
+    templates: [
+      { id: "local-note", name: "Local note", action: { type: "note" as const, text: "Current text" } },
+      { id: "local-alert", name: "Local alert", action: { type: "notify" as const, target: "chat", text: "Alert" } },
+    ],
+  };
+  const raw = JSON.stringify({
+    rules: [{ ...failure, id: "alert", actions: [{ type: "notify", text: "Check", target: "remote" }] }],
+    hookRules: [
+      hook,
+      { ...hook, id: "legacy", actionListId: "external" },
+      { ...hook, id: "startup", event: "create", actionListId: undefined, actions: [{ type: "mcp", target: "remote" }] },
+    ],
+    actionLists: [{
+      ...chain, actions: [{ type: "note", shortcutId: "saved", stepId: "step", text: "Old text" }],
+    }],
+  });
+  const preview = parseImportedRulesConfig(raw, { ...options, validation });
+  assert.ok(!preview.ok);
+  assert.deepEqual(preview.missing, ["webhook/remote", "actionList/external", "mcp/remote", "shortcut/saved"]);
+  const mappings = new Map([
+    ["webhook/remote", "chat"],
+    ["mcp/remote", "adapter"],
+    ["actionList/external", "spare"],
+    ["shortcut/saved", "local-note"],
+  ]);
+  const result = parseImportedRulesConfig(raw, { ...options, validation, mappings });
+  assert.ok(result.ok, result.ok ? undefined : result.error);
+  assert.equal(result.hookRules.find(item => item.id === "complete-2")?.actionListId, "notes-2");
+  assert.equal(result.hookRules.find(item => item.id === "legacy")?.actionListId, "spare");
+  assert.deepEqual(result.rules.find(item => item.id === "alert")?.actions, [{ type: "notify", text: "Check", target: "chat" }]);
+  assert.deepEqual(result.hookRules.find(item => item.id === "startup")?.actions, [{ type: "mcp", target: "adapter" }]);
+  assert.deepEqual(result.actionLists.find(item => item.id === "notes-2")?.actions,
+    [{ type: "note", text: "Current text", shortcutId: "local-note", stepId: "step" }]);
+  assert.deepEqual(result.actionLists.find(item => item.id === "notes"), chain);
+
+  mappings.set("webhook/remote", "adapter");
+  const wrongTarget = parseImportedRulesConfig(raw, { ...options, validation, mappings });
+  assert.ok(!wrongTarget.ok);
+  assert.deepEqual(wrongTarget.missing, ["webhook/adapter"]);
+  mappings.set("webhook/remote", "chat");
+  mappings.set("shortcut/saved", "local-alert");
+  const wrongAction = parseImportedRulesConfig(raw, { ...options, validation, mappings });
+  assert.ok(!wrongAction.ok);
+  assert.deepEqual(wrongAction.missing, ["shortcut/local-alert"]);
+});
+
+test("mapping a saved action checks its live target without redirecting the saved definition", () => {
+  const validation = {
+    ...options.validation,
+    targets: [{ kind: "webhook" as const, id: "chat", url: "https://example.org/chat" }],
+    templates: [{ id: "notify", name: "Notify", action: { type: "notify" as const, target: "deleted", text: "Alert" } }],
+  };
+  const raw = JSON.stringify({ hookRules: [{
+    ...hook, id: "new", actionListId: undefined,
+    actions: [{ type: "notify", text: "Old", shortcutId: "remote", target: "old" }],
+  }] });
+  const mappings = new Map([["shortcut/remote", "notify"], ["webhook/deleted", "chat"]]);
+  const result = parseImportedRulesConfig(raw, { ...options, validation, mappings });
+  assert.ok(!result.ok);
+  assert.deepEqual(result.missing, ["webhook/deleted"]);
+  assert.equal(validation.templates[0].action.target, "deleted");
+});
+
+test("replace cannot borrow chains scheduled for removal, and merge checks mapped chains against the event", () => {
+  const raw = exportRulesConfigJson({
+    rules: [],
+    hookRules: [{ ...hook, id: "create", event: "create", actionListId: "external" }],
+    actionLists: [],
+  });
+  const mappings = new Map([["actionList/external", "notes"]]);
+  const merge = parseImportedRulesConfig(raw, { ...options, mappings });
+  assert.ok(!merge.ok);
+  assert.match(merge.error, /此事件不支持/);
+  const replace = parseImportedRulesConfig(raw, { ...options, mappings, mode: "replace" });
+  assert.ok(!replace.ok);
+  assert.deepEqual(replace.missing, ["actionList/notes"]);
 });
 
 test("merge reports missing dependencies inside an existing chain used by imported rules", () => {

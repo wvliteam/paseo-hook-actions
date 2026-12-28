@@ -9,8 +9,9 @@ export function uiLocale(locale?: string): UiLocale {
 }
 
 /** Only source-owned UI copy belongs here. Never pass saved names, IDs, prompts, notes, or provider errors. */
-export function uiText(source: string, locale?: string, values: MessageValues = {}): string {
+export function uiText(source: string, locale?: string, values?: MessageValues): string {
   const template = uiLocale(locale) === "en" ? uiCatalog[source] ?? source : source;
+  if (!values) return template;
   return template.replace(/\{\{(\w+)\}\}/g, (token, name: string) =>
     Object.hasOwn(values, name) ? String(values[name]) : token);
 }
@@ -48,8 +49,9 @@ export function builtinMessage(source: string, locale?: string): string {
   if (original !== undefined) return uiText(original, locale);
   if (source.length > 16384) return source;
   if (source.includes("\n")) return source.split("\n").map(line => builtinMessage(line, locale)).join("\n");
+  const sourceLanguage = uiLocale(locale) === "zh-CN" ? "en" : "zh";
   for (const template of builtinTemplates) {
-    const shape = uiLocale(locale) === "zh-CN" ? template.en : template.zh;
+    const shape = template[sourceLanguage];
     const match = shape.pattern.exec(source);
     if (!match) continue;
     const values = Object.fromEntries(shape.slots.map((slot, index) => [slot,

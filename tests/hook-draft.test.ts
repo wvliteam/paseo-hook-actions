@@ -4,6 +4,7 @@ import { DEFAULT_RECOVERY_RULES, recoveryRuleSchema } from "../shared/rules";
 import { matchRecoveryRule } from "../server/recovery";
 import { blankRecoveryFromEvent, eventFromRecovery, hookDraftIssues, recoveryDraftActions, recoveryFromEvent } from "../client/hook-draft";
 import type { ActionList, HookRule } from "../shared/hook-actions";
+import { builtinMessage } from "../shared/i18n";
 
 const shared: ActionList = { id: "legacy", revision: 3, name: "旧链", definitionVersion: 1,
   actions: [{ type: "note", stepId: "keep", text: "原参数" }] };
@@ -37,9 +38,12 @@ test("incompatible condition operands and shared steps require explicit removal 
   assert.equal(rule.actionListId, undefined);
   assert.deepEqual(rule.actions, []);
   assert.equal(blocked.length, 3);
-  assert.match(blocked[0], /request.kind.*tool.*question/);
-  assert.match(blocked[1], /步骤 1.*permission/);
-  assert.match(blocked[2], /共享动作链 legacy · 修订 3/);
+  const messages = blocked.join("\n");
+  assert.match(messages, /request.kind.*tool.*question/);
+  assert.match(messages, /步骤 1.*permission/);
+  assert.match(messages, /共享动作链 legacy · 修订 3/);
+  const english = blocked.map(issue => builtinMessage(issue, "en")).join("\n");
+  assert.match(english, /Shared chain legacy · Revision 3/);
   assert.equal(list.actions[0].stepId, "reply");
 });
 

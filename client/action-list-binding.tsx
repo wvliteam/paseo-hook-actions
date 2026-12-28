@@ -20,7 +20,14 @@ export function ActionListBinding<R extends ActionListRule>({ rule, lists, templ
   return <View style={{ gap: 6 }}>
     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx(actionListCopy.source)}</Text>
     <RuleSelect label={tx(actionListCopy.source)} value={rule.actionListId ?? ""} displayValue={current?.name ?? (rule.actionListId || tx(actionListCopy.inline))} theme={theme} disabled={disabled}
-      options={[{ value: "", label: tx(actionListCopy.inline) }, ...compatible.map(list => ({ value: list.id, label: list.name, subtitle: `${list.id} · r${list.revision}` }))]}
+      options={[
+        { value: "", label: tx(actionListCopy.inline) },
+        ...compatible.map(list => ({
+          value: list.id,
+          label: list.name,
+          subtitle: `${list.id} · ${tx("修订 {{p0}}", { p0: list.revision })}`,
+        })),
+      ]}
       onSelect={id => {
         setError("");
         if (id === (rule.actionListId ?? "")) return;

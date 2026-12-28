@@ -1,11 +1,14 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { requestKinds } from "./event-catalog";
 
 const sample = z.object({
-  event: z.enum(["failed", "completed"]),
+  event: z.enum(["failed", "completed", "permission", "slowRequest", "slowTurn"]),
   provider: z.string().max(64).optional(),
   workspaceId: z.string().max(128).optional(),
   hasTurn: z.boolean(),
+  requestKind: z.enum(requestKinds).optional(),
+  waitMinutes: z.number().nonnegative().optional(),
   errorCode: z.string().max(80).optional(),
   limitCodeEvidence: z.object({
     semantics: z.literal("codex-limit-legacy-token-v1"),

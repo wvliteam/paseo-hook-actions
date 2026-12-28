@@ -15,7 +15,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { createBuiltinTools } from "./builtin-tools";
 import { isCompactAction, stepIdentity, type RecoveryRule } from "../shared/rules";
-import { isRequestLaneEvent, type HookEvent, type Facts } from "../shared/event-catalog";
+import { hasIndependentThresholds, isRequestLaneEvent, type HookEvent, type Facts } from "../shared/event-catalog";
 import type { HookAction } from "../shared/hook-actions";
 import { executionSchema, isOrdinaryDeliveryExecution, eventFields, boundList, hookActions, selectHookRule, renderActions, type Execution, type PermissionResult } from "../shared/hook-actions";
 import type { RecoverySettings } from "../shared/contracts";
@@ -342,7 +342,14 @@ export class HookRunner {
     const ticket = origin ? origin.ticket : this.observation?.begin(agent.id, event);
     const lane = isRequestLaneEvent(event) ? requestLane(agent.id, identity) : agent.id;
     return this.runForAgent(agent.id, signal => this.serial(lane, async () => {
-      const config = await this.settings();
+      let config: RecoverySettings;
+      try {
+        config = await this.settings();
+      } catch (error) {
+        if (!hasIndependentThresholds(event)) throw error;
+        this.observation?.recordFor(ticket, "deferred", { reasonCode: "settings-unavailable" });
+        return "settings-unavailable" as const;
+      }
       if (!config.enabled || signal.aborted) {
         if (!config.enabled) this.observation?.recordFor(ticket, "disabled");
         return;

@@ -6,10 +6,17 @@ import { eventNames, type HookEvent } from "../shared/event-catalog";
 import { accentTextColor, calibrateReadableColor, Checkbox, isHovered, SegmentedControl, StatusPill, withAlpha } from "./ui-primitives";
 
 const ruleStatusOptions = [
-  { value: "all", label: "全部状态", shortLabel: "全部" },
-  { value: "enabled", label: "仅启用", shortLabel: "启用" },
-  { value: "disabled", label: "仅停用", shortLabel: "停用" },
+  { value: "all", label: "全部状态" },
+  { value: "enabled", label: "仅启用" },
+  { value: "disabled", label: "仅停用" },
 ] as const;
+
+function ruleStateLabel(state: typeof ruleStatusOptions[number]["value"], { locale, tx }: ReturnType<typeof useI18n>) {
+  if (state === "all") return tx("全部");
+  // The English catalog distinguishes state labels from the Enable/Disable actions.
+  if (state === "enabled") return tx(locale === "en" ? "已启用" : "启用");
+  return tx(locale === "en" ? "已停用" : "停用");
+}
 
 export function RuleStatusFilter({ value, disabled, theme, counts, fullWidth = false, onValueChange }: {
   value: string;
@@ -19,14 +26,14 @@ export function RuleStatusFilter({ value, disabled, theme, counts, fullWidth = f
   fullWidth?: boolean;
   onValueChange(value: string): void;
 }) {
-  const { tx } = useI18n();
+  const i18n = useI18n();
   return <SegmentedControl
-    label={tx("筛选规则状态")}
+    label={i18n.tx("筛选规则状态")}
     value={value}
     fullWidth={fullWidth}
     options={ruleStatusOptions.map(option => ({
       value: option.value,
-      label: counts ? `${tx(option.shortLabel)} ${counts[option.value]}` : tx(option.label),
+      label: counts ? `${ruleStateLabel(option.value, i18n)} ${counts[option.value]}` : i18n.tx(option.label),
     }))}
     disabled={disabled}
     theme={theme}
@@ -34,18 +41,19 @@ export function RuleStatusFilter({ value, disabled, theme, counts, fullWidth = f
   />;
 }
 
-export function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle }: {
+export function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle, minHeight }: {
   rule: { id: string; enabled: boolean };
   isEditing: boolean;
   disabled: boolean;
   theme: PluginSurfaceProps["theme"];
   onToggle(): void;
+  minHeight: number;
 }) {
-  const { tx } = useI18n();
+  const i18n = useI18n();
   if (!isEditing) {
     return (
       <StatusPill
-        label={rule.enabled ? tx("启用") : tx("停用")}
+        label={ruleStateLabel(rule.enabled ? "enabled" : "disabled", i18n)}
         color={rule.enabled ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
         muted={!rule.enabled}
         theme={theme}
@@ -53,11 +61,12 @@ export function RuleEnabledControl({ rule, isEditing, disabled, theme, onToggle 
     );
   }
   return <Checkbox
-    label={tx("启用")}
-    accessibilityLabel={tx("启用规则 ") + rule.id}
+    label={i18n.tx("启用")}
+    accessibilityLabel={i18n.tx("启用规则 ") + rule.id}
     checked={rule.enabled}
     disabled={disabled}
     compact
+    minHeight={minHeight}
     theme={theme}
     onChange={onToggle}
   />;

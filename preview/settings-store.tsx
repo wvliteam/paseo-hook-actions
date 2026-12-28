@@ -4,6 +4,7 @@ import { actionTemplates, templateCatalog } from "../shared/action-templates";
 import type { SettingsState } from "@getpaseo/plugin/client";
 import { recoveryCatalog, settingsSchema, type RecoverySettings } from "../shared/contracts";
 import { DEFAULT_RECOVERY_RULES, initialConditions } from "../shared/rules";
+import { ruleVersions } from "../shared/rule-versions";
 
 // This store is only bundled by preview/vite.config.ts. It never contacts Paseo.
 const storageKey = "paseo-recovery-h5-preview-v1";
@@ -79,6 +80,7 @@ function usePreviewDocument<S extends z.ZodType>(key: string, schema: S, default
 }
 
 type PreviewSettings = {
+  versions: SettingsState<typeof ruleVersions.schema>;
   recovery: SettingsState<typeof recoveryCatalog.schema>; library: SettingsState<typeof templateCatalog.schema>;
   resetDemo(): void; saved: boolean; saveFailed: boolean;
 };
@@ -86,9 +88,19 @@ const PreviewContext = createContext<PreviewSettings | null>(null);
 export function PreviewSettingsProvider({ children }: { children: ReactNode }) {
   const recovery = usePreviewDocument(storageKey, recoveryCatalog.schema, () => recoveryCatalog.schema.parse(demoValues()));
   const library = usePreviewDocument("paseo-action-templates-h5-preview-v1", templateCatalog.schema, () => templateCatalog.schema.parse({}));
-  return <PreviewContext.Provider value={{ recovery: recovery.state, library: library.state, saved: recovery.saved || library.saved,
-    saveFailed: !!(recovery.state.saveError || library.state.saveError),
-    resetDemo() { recovery.resetDemo(); library.resetDemo(); } }}>{children}</PreviewContext.Provider>;
+  const versions = usePreviewDocument("paseo-rule-versions-h5-preview-v1", ruleVersions.schema, () => ({ versions: [] }));
+  return <PreviewContext.Provider value={{
+    recovery: recovery.state,
+    library: library.state,
+    versions: versions.state,
+    saved: recovery.saved || library.saved || versions.saved,
+    saveFailed: !!(recovery.state.saveError || library.state.saveError || versions.state.saveError),
+    resetDemo() {
+      recovery.resetDemo();
+      library.resetDemo();
+      versions.resetDemo();
+    },
+  }}>{children}</PreviewContext.Provider>;
 }
 
 export function usePreviewSettings() {
@@ -99,6 +111,7 @@ export function usePreviewSettings() {
 
 export function useSettings(definition: { id: string }) {
   const preview = usePreviewSettings();
+  if (definition.id === ruleVersions.id) return preview.versions;
   return definition.id === actionTemplates.id ? preview.library : preview.recovery;
 }
 

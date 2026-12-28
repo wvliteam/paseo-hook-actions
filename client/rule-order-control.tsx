@@ -4,8 +4,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PanResponder, Platform, Pressable, View, type ViewStyle } from "react-native";
 import { ruleDropTarget, type RuleFrame } from "./rule-order";
-import { settingsTableActionSize } from "./settings-table";
-import { isHovered, withAlpha } from "./ui-primitives";
+import { actionSizeForLayout, isHovered, withAlpha } from "./ui-primitives";
 
 type Drag = { id: string; offset: number; targetId: string; after: boolean; frames: RuleFrame[] };
 type Session = { id: string; offset: number; frames: RuleFrame[] };
@@ -205,7 +204,7 @@ export function RuleOrderHandle(props: HandleProps) {
       }}
       style={state => {
         const hovered = isHovered(state);
-        const size = settingsTableActionSize(props.compact);
+        const size = actionSizeForLayout(props.compact);
         return {
           width: size,
           height: size,

@@ -78,6 +78,7 @@ function derived(label: string, resolverId: string, options: FieldOptions = {}):
 }
 const bool = { boolean: true, values: ["true", "false"] } as const;
 const joined = { fromRequest: true } as const;
+export const requestKinds = ["tool", "plan", "question", "mode", "other"] as const;
 export const fields: Record<string, Field> = {
   provider: raw("会话引擎", ["agent", "provider"]), "workspace.id": raw("工作区 ID", ["agent", "workspaceId"], { nullable: true }),
   "agent.title": raw("会话标题", ["agent", "title"], { nullable: true }), "agent.id": raw("会话标识", ["agent", "id"]),
@@ -89,7 +90,7 @@ export const fields: Record<string, Field> = {
   "outcome.error.code": raw("原始错误码", ["outcome", "error", "code"], { optional: true }),
   "error.message": raw("错误文本", ["outcome", "error", "message"]), "turn.id": raw("轮次 ID", ["turnId"], { nullable: true }),
   "cancel.reason": raw("取消原因", ["outcome", "reason"]),
-  "request.kind": raw("请求种类", ["request", "kind"], { ...joined, values: ["tool", "plan", "question", "mode", "other"] }),
+  "request.kind": raw("请求种类", ["request", "kind"], { ...joined, values: requestKinds }),
   "request.provider": raw("请求引擎", ["request", "provider"], joined),
   "request.name": raw("请求名称", ["request", "name"], joined),
   "request.title": raw("请求标题", ["request", "title"], { ...joined, optional: true }),
@@ -364,6 +365,13 @@ export function matchWildcard(actual: string, pattern: string): boolean {
   }
   return position <= limit;
 }
+// A future threshold excludes the whole rule before any regex work, even
+// when the wait predicate appears last in the group.
+export function reminderTimeMatches(groups: Predicate[][] | undefined, facts: Facts, event: EventTiming) {
+  return !groups?.length || groups.some(group => group.every(test =>
+    test.field !== "wait.minutes" || testPredicate(test, facts, event)));
+}
+
 export function hasIndependentThresholds(event: string) {
   return event === "slowTurn" || event === "slowRequest";
 }

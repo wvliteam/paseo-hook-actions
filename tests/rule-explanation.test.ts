@@ -6,6 +6,8 @@ import { permissionBinding } from "../shared/event-catalog";
 import { actionChainIssue, hookMatches, renderActions, type HookConfig, type HookRule, type Target } from "../shared/hook-actions";
 import { RegexWorkBudget, REGEX_BUDGET_REASON } from "../shared/safe-regex";
 import { explainRuleSample } from "../shared/rule-explanation";
+import { checkDraftRules } from "../client/rule-checks";
+import { editableFailureConditions } from "../client/rule-legacy-edit";
 import { evaluateRecoveryRule, type RecoveryRule, type RuleSample } from "../shared/rules";
 
 const sample: RuleSample = { provider: "codex", workspaceId: "sample-workspace", error: { message: "Timeout UPSTREAM_CODE." } };
@@ -17,6 +19,110 @@ const failure = (id: string, patch: Partial<RecoveryRule> = {}): RecoveryRule =>
   actions: [{ type: "note", text: id }], ...patch,
 });
 const config = (patch: Partial<HookConfig> = {}): HookConfig => ({ rules: [], hookRules: [], actionLists: [], ...patch });
+
+test("draft checks use enabled rules, event, workspace and effective provider scope", () => {
+  const grouped = failure("grouped", {
+    providers: ["codex"],
+    conditions: [[{ field: "error.code", op: "equal", value: "timeout" }]],
+  });
+  const rules = [
+    failure("off", { enabled: false }),
+    failure("first"),
+    failure("another-workspace", { workspaceIds: ["project"] }),
+    failure("another-provider", { providers: ["codex"] }),
+    failure("later"),
+    grouped,
+    { ...grouped, id: "same-tests", providers: ["claude"] },
+  ];
+  assert.deepEqual(checkDraftRules(config({ rules })), [
+    { kind: "duplicate", ruleId: "later", earlierId: "first" },
+    { kind: "duplicate", ruleId: "same-tests", earlierId: "grouped" },
+  ]);
+});
+
+test("draft checks recognize equivalent legacy and grouped failures without folding exact matches", () => {
+  const legacy = failure("legacy", { providers: ["codex"] });
+  const grouped = failure("grouped", { conditions: [[
+    { field: "error.message", op: "contains", value: "Timeout" },
+    { field: "error.code", op: "equal", value: "UPSTREAM_CODE" },
+    { field: "provider", op: "equal", value: "codex" },
+  ]] });
+  const other = failure("other", { providers: ["codex"], trigger: { errorCodes: ["upstream_code"], messageContains: ["timeout"] } });
+  assert.deepEqual(checkDraftRules(config({ rules: [legacy, grouped, other] })), [
+    { kind: "duplicate", ruleId: "grouped", earlierId: "legacy" },
+  ]);
+});
+
+test("large legacy triggers match the grouped conditions produced by the editor", () => {
+  const maxTriggerValues = 16;
+  const legacy = failure("legacy", {
+    providers: ["codex", "claude"],
+    trigger: {
+      errorCodes: Array.from({ length: maxTriggerValues }, (_, index) => `ERROR_${index}`),
+      messageContains: Array.from({ length: maxTriggerValues }, (_, index) => `timeout ${index}`),
+    },
+  });
+  const edited = failure("edited", { conditions: editableFailureConditions(legacy) });
+  assert.deepEqual(checkDraftRules(config({ rules: [legacy, edited] })), [
+    { kind: "duplicate", ruleId: edited.id, earlierId: legacy.id },
+  ]);
+});
+
+test("integer count ranges exclude fractional gaps but elapsed minutes can be fractional", () => {
+  const cases = [
+    { field: "tool.failures", event: "toolFailed" },
+    { field: "request.optionCount", event: "slowRequest" },
+    { field: "wait.minutes", event: "slowRequest" },
+  ] as const;
+  const rules = cases.map(({ field, event }) => hook(field, {
+    event,
+    tests: [[{ field, op: "gt", value: 1 }, { field, op: "lt", value: 2 }]],
+  }));
+  assert.deepEqual(checkDraftRules(config({ hookRules: rules })).map(issue => issue.ruleId), ["tool.failures", "request.optionCount"]);
+});
+
+test("only an earlier unconditional rule covering the entire scope takes priority", () => {
+  const tests: HookRule["tests"] = [[{ field: "agent.title", op: "contains", value: "release" }]];
+  const hookRules = [
+    hook("limited", { providers: ["codex"], workspaceIds: ["project"] }),
+    hook("other-workspace", { workspaceIds: ["another"], tests }),
+    hook("more-providers", { workspaceIds: ["project"], tests }),
+    hook("within", { providers: ["codex"], workspaceIds: ["project"], tests }),
+    hook("other-event", { event: "canceled", tests }),
+    hook("reply", { event: "permission", actions: [{ type: "permission", decision: "deny" }] }),
+    hook("all-requests", { event: "permission" }),
+  ];
+  assert.deepEqual(checkDraftRules(config({ hookRules })), [
+    { kind: "covered", ruleId: "within", earlierId: "limited" },
+  ]);
+});
+
+test("numeric conflicts are local to a field and an AND group and respect inclusive boundaries", () => {
+  const field = "context.percent";
+  const rule = hook("usage", {
+    event: "contextHigh",
+    tests: [
+      [{ field, op: "gte", value: 80 }, { field, op: "lte", value: 80 }],
+      [{ field, op: "gte", value: "90" }, { field, op: "lt", value: 90 }],
+      [{ field, op: "gt", value: 95 }],
+      [{ field, op: "gte", value: 70 }, { field, op: "equal", value: 80 }, { field, op: "not_equal", value: 80 }],
+    ],
+  });
+  assert.deepEqual(checkDraftRules(config({ hookRules: [rule] })), [
+    { kind: "bounds", ruleId: rule.id, group: 2, field },
+    { kind: "bounds", ruleId: rule.id, group: 4, field },
+  ]);
+});
+
+test("identical deadline reminders fire independently", () => {
+  for (const event of ["slowRequest", "slowTurn"] as const) {
+    const reminder = hook("first", { event, tests: [[{ field: "wait.minutes", op: "gte", value: 5 }]] });
+    const hookRules = [reminder, { ...reminder, id: "second" }];
+    assert.deepEqual(checkDraftRules(config({ hookRules })), [
+      { kind: "independent", ruleId: "second", earlierId: "first" },
+    ]);
+  }
+});
 
 test("failure previews follow runtime order and preserve legacy error-code and scoped matching", () => {
   const conditionRule = failure("grouped", { providers: ["other"], conditions: [[

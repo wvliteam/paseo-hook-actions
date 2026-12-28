@@ -1,16 +1,35 @@
 import { resolveShortcutSettings, type ActionTemplate } from "../shared/action-templates";
-import { isModelAction } from "../shared/action-bindings";
+import { canonicalType, completionFor, isModelAction } from "../shared/action-bindings";
 import { matchConditions } from "../shared/conditions";
 import { LIMIT_CODE } from "../shared/error";
-import { readField, testPredicate, type Facts, type Predicate } from "../shared/event-catalog";
-import { actionChainIssue, hookActions, resolveFailure, type HookConfig, type HookRule } from "../shared/hook-actions";
+import { fieldForKey, hasIndependentThresholds, permissionBinding, readField, reminderTimeMatches, testPredicate, type Facts, type Predicate } from "../shared/event-catalog";
+import { actionChainIssue, hookActions, resolveFailure, type HookAction, type HookConfig, type HookRule } from "../shared/hook-actions";
 import type { ObservationSample } from "../shared/rule-observation";
-import type { RecoveryRule } from "../shared/rules";
+import { isCompactAction, newAction, type RecoveryRule } from "../shared/rules";
 import { RegexBudgetExceeded, RegexWorkBudget, safeRegexIssue } from "../shared/safe-regex";
+import { serializeDirtySnapshot } from "./config-snapshot";
 
-export type ObservedPreview = { state: "unknown" | "none" | "disabled" } | {
-  state: "match"; id: string; steps: string[]; runtimeBlock?: "missing-turn-id";
+type PreviewRule = { id: string; steps: string[] };
+export type ObservedPreview =
+  | { state: "unknown" | "none" | "disabled" }
+  | { state: "match"; runtimeBlock?: "missing-turn-id" } & PreviewRule
+  | { state: "due"; rules: PreviewRule[]; unknownIds?: string[] };
+
+type MatchedRule = {
+  id: string;
+  actions: HookAction[];
+  actionListId?: string;
 };
+
+type ObservedEvaluation = { preview: ObservedPreview; matches: MatchedRule[] };
+
+type StepChange =
+  | { kind: "listChanged" | "reordered" }
+  | { kind: "added" | "removed" | "parametersChanged" | "typeChanged"; step: number };
+type ObservedChange =
+  | { kind: "dueChanged"; ruleId: string }
+  | { kind: "ruleChanged" }
+  | (StepChange & { ruleId?: string });
 
 type Sample = ObservationSample;
 type Verdict = true | false | "redacted";
@@ -66,7 +85,18 @@ function projectedPredicate(p: Predicate, s: Sample, facts: Facts, budget: Regex
     if (p.op === "in" && Array.isArray(p.value) && p.value.includes(s.errorCode)) return true;
     if (p.op === "exists") return true;
   }
+  // A positive presence bit proves a non-null ID, never its contents. A
+  // negative bit cannot distinguish an absent field from a null value.
+  if (p.field === "turn.id" && s.hasTurn && (failed || s.event === "completed" || s.event === "slowTurn")) {
+    if (p.op === "exists" || p.op === "not_null") return true;
+    if (p.op === "not_exists" || p.op === "is_null") return false;
+  }
   const read = readField(s.event, p.field, facts);
+  // A projected request intentionally omits tool details and booleans such as hasOptions.
+  if (read.status === "unavailable" && fieldForKey(p.field)?.fromRequest) {
+    if (s.requestKind === undefined || s.requestKind === "tool") return "redacted";
+    if (fieldForKey(p.field)?.availableWhen !== "tool") return "redacted";
+  }
   if (!legacy && (read.status === "unavailable" || read.status === "invalid")) return false;
   if (!legacy && read.status === "value") return testPredicate(p, facts, s.event, budget);
   if (p.op === "regex" && typeof p.value === "string") {
@@ -115,45 +145,163 @@ function matchRule(rule: Candidate, s: Sample, facts: Facts, budget: RegexWorkBu
   return condition === false ? false : scoped === "redacted" ? "redacted" : condition;
 }
 
-export function compareObservedRules(
-  config: HookConfig, templates: readonly ActionTemplate[], sample: Sample, enabled = true,
+function evaluateObservedRules(
+  config: HookConfig, templates: readonly ActionTemplate[], sample: Sample,
   budget = new RegexWorkBudget(),
-): ObservedPreview {
-  if (!enabled) return { state: "disabled" };
+): ObservedEvaluation {
+  const unknown: ObservedEvaluation = { preview: { state: "unknown" }, matches: [] };
   const unique = (items: readonly { id: string }[]) => new Set(items.map(x => x.id)).size === items.length;
   if (!unique([...config.rules, ...config.hookRules]) || !unique(config.actionLists) || !unique(config.targets ?? []))
-    return { state: "unknown" };
+    return unknown;
   const facts: Facts = {
-    "outcome.kind": sample.event,
     "agent.background": false,
     ...(sample.provider !== undefined ? { provider: sample.provider } : {}),
     ...(sample.workspaceId !== undefined ? { "workspace.id": sample.workspaceId } : {}),
     ...(sample.event === "failed" && sample.errorCode !== undefined ? { "outcome.error.code": sample.errorCode } : {}),
   };
+  if (sample.event === "failed" || sample.event === "completed") facts["outcome.kind"] = sample.event;
+  if (sample.requestKind !== undefined) facts["request.kind"] = sample.requestKind;
+  if (sample.waitMinutes !== undefined) facts["wait.minutes"] = sample.waitMinutes;
+  const matches: MatchedRule[] = [];
+  const independent = hasIndependentThresholds(sample.event);
+  const unknownIds: string[] = [];
+  let remainingRegexBudget = budget;
 
   try {
     // With a known catalog this is exactly the production prefilter: unavailable
     // named actions and explicitly blocked targets can isolate a single rule.
     // Unknown catalog state is handled by the calling surface and never simulated.
-    const { values } = resolveShortcutSettings({ ...config, enabled }, templates);
+    const { values } = resolveShortcutSettings({ ...config, enabled: true }, templates);
     const rules = sample.event === "failed" ? values.rules : values.hookRules;
     for (const rule of rules) {
       if (!rule.enabled || ("event" in rule && rule.event !== sample.event)) continue;
-      const decision = matchRule(rule, sample, facts, budget);
-      if (decision === false) continue;
-      if (decision === "redacted") return { state: "unknown" };
-      // Inline/shared action validation after selection must not select a fallback.
-      const actions = "event" in rule ? hookActions(rule, values.actionLists) : resolveFailure(rule, values.actionLists).actions;
-      if (actionChainIssue(sample.event, actions, rule.workspaceIds, values.targets ?? [], { resolved: true })) return { state: "unknown" };
-      const matched: ObservedPreview = { state: "match", id: rule.id, steps: actions.map(action => action.type) };
-      if (sample.event === "completed" && !sample.hasTurn && !actions.some(isModelAction))
-        matched.runtimeBlock = "missing-turn-id";
-      return matched;
+      if (sample.event === "permission" && "event" in rule) {
+        if (scope(rule, sample) === false) continue;
+        const responds = hookActions(rule, values.actionLists).some(action => action.type === "permission");
+        if (responds && sample.requestKind === undefined) return unknown;
+        if (responds && !testPredicate(permissionBinding.condition, facts, sample.event)) continue;
+      }
+      if (independent && "event" in rule && sample.waitMinutes !== undefined &&
+          !reminderTimeMatches(rule.tests, facts, sample.event)) continue;
+      try {
+        const decision = matchRule(rule, sample, facts, remainingRegexBudget);
+        if (decision === false) continue;
+        if (decision === true) {
+          const actions = "event" in rule ? hookActions(rule, values.actionLists) : resolveFailure(rule, values.actionLists).actions;
+          if (!actionChainIssue(sample.event, actions, rule.workspaceIds, values.targets ?? [], { resolved: true })) {
+            matches.push({ id: rule.id, actions, actionListId: rule.actionListId });
+            if (!independent) break;
+            continue;
+          }
+        }
+      } catch (error) {
+        if (!(error instanceof RegexBudgetExceeded)) throw error;
+        // A redacted input may have spent the entire event budget. Later
+        // reminders can still decide without reaching a regex.
+        remainingRegexBudget = new RegexWorkBudget(0);
+      }
+      // An unresolved first-match rule blocks fallback. Independent reminders
+      // can still prove other matches, including after regex exhaustion.
+      if (!independent) return unknown;
+      unknownIds.push(rule.id);
     }
   } catch {
     // Includes hard budget exhaustion, redacted regex budget, and selected
     // dependencies whose resolution could not be verified.
-    return { state: "unknown" };
+    return unknown;
   }
-  return { state: "none" };
+  const [first] = matches;
+  if (independent && (first || unknownIds.length)) {
+    const rules = matches.map(({ id, actions }) => ({ id, steps: actions.map(canonicalType) }));
+    return { preview: { state: "due", rules, ...(unknownIds.length && { unknownIds }) }, matches };
+  }
+  if (!first) return { preview: { state: "none" }, matches };
+  const preview: ObservedPreview = { state: "match", id: first.id, steps: first.actions.map(canonicalType) };
+  if (sample.event === "completed" && !sample.hasTurn && !first.actions.some(isModelAction)) {
+    preview.runtimeBlock = "missing-turn-id";
+  }
+  return { preview, matches };
+}
+
+export function compareObservedRules(
+  config: HookConfig, templates: readonly ActionTemplate[], sample: Sample, enabled = true,
+  budget = new RegexWorkBudget(),
+): ObservedPreview {
+  if (!enabled) return { state: "disabled" };
+  return evaluateObservedRules(config, templates, sample, budget).preview;
+}
+
+function stepConfiguration(action: HookAction) {
+  if (isCompactAction(action)) return serializeDirtySnapshot(newAction("command"));
+  const { stepId, shortcutId, ...configuration } = action;
+  if (action.type === "prompt" || action.type === "continue") {
+    return serializeDirtySnapshot({ ...configuration, completion: completionFor(action) });
+  }
+  return serializeDirtySnapshot(configuration);
+}
+
+function compareSteps(saved: HookAction[], draft: HookAction[]): StepChange[] {
+  const savedSteps = saved.map(stepConfiguration);
+  const draftSteps = draft.map(stepConfiguration);
+  const changes: StepChange[] = [];
+  for (let index = 0; index < Math.max(saved.length, draft.length); index++) {
+    const step = index + 1;
+    if (!saved[index]) {
+      changes.push({ kind: "added", step });
+    } else if (!draft[index]) {
+      changes.push({ kind: "removed", step });
+    } else if (canonicalType(saved[index]) !== canonicalType(draft[index])) {
+      changes.push({ kind: "typeChanged", step });
+    } else if (savedSteps[index] !== draftSteps[index]) {
+      changes.push({ kind: "parametersChanged", step });
+    }
+  }
+  if (!changes.length || savedSteps.length !== draftSteps.length) return changes;
+  savedSteps.sort();
+  draftSteps.sort();
+  if (savedSteps.every((step, index) => step === draftSteps[index])) return [{ kind: "reordered" }];
+  return changes;
+}
+
+export function compareObservedDraft({ savedConfig, draftConfig, templates, sample }: {
+  savedConfig: HookConfig;
+  draftConfig: HookConfig;
+  templates: readonly ActionTemplate[];
+  sample: Sample;
+}) {
+  const saved = evaluateObservedRules(savedConfig, templates, sample);
+  const draft = evaluateObservedRules(draftConfig, templates, sample);
+  const changes: ObservedChange[] = [];
+  const result = { saved: saved.preview, draft: draft.preview, changes };
+  if (saved.preview.state === "unknown" || draft.preview.state === "unknown") return result;
+  if (hasIndependentThresholds(sample.event)) {
+    const uncertain = new Set([saved.preview, draft.preview].flatMap(side => side.state === "due" ? side.unknownIds ?? [] : []));
+    const remaining = new Map(saved.matches.map(rule => [rule.id, rule]));
+    for (const rule of draft.matches) {
+      const before = remaining.get(rule.id);
+      remaining.delete(rule.id);
+      if (uncertain.has(rule.id)) continue;
+      const details = before ? compareSteps(before.actions, rule.actions) : [];
+      if (before && before.actionListId !== rule.actionListId) details.unshift({ kind: "listChanged" });
+      if (!before || details.length) {
+        changes.push({ kind: "dueChanged", ruleId: rule.id });
+        for (const detail of details) changes.push({ ...detail, ruleId: rule.id });
+      }
+    }
+    for (const ruleId of remaining.keys()) {
+      if (!uncertain.has(ruleId)) changes.push({ kind: "dueChanged", ruleId });
+    }
+    if (!uncertain.size && !changes.length && saved.matches.some((rule, index) => rule.id !== draft.matches[index].id)) {
+      changes.push({ kind: "ruleChanged" });
+    }
+    return result;
+  }
+  const [before] = saved.matches;
+  const [after] = draft.matches;
+  if (before?.id !== after?.id) changes.push({ kind: "ruleChanged" });
+  if (before && after) {
+    if (before.actionListId !== after.actionListId) changes.push({ kind: "listChanged" });
+    changes.push(...compareSteps(before.actions, after.actions));
+  }
+  return result;
 }

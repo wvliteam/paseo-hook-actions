@@ -67,6 +67,52 @@ async page => {
       await page.getByRole('alert').waitFor();
       check(await page.getByRole('alert').textContent()==='Enter an action name','local validation untranslated');
     });
+    await observe('SetupPanel 加载与可用态保持折叠，停用与两类检查失败保持可辨识且可读', async () => {
+      const minimumTextContrast = 4.5;
+      await page.evaluate(() => window.host.open('setup-panel', 'zh-CN', ''));
+      const open = button('打开安装体检');
+      await open.waitFor();
+      check(await button('检查当前 daemon').count() === 0, 'loading 不应自动展开体检内容');
+      const unchecked = page.getByText('尚未检查 daemon', { exact: true });
+      const neutral = await unchecked.evaluate(element => getComputedStyle(element).color);
+      await page.evaluate(() => window.host.updateSetupAvailability('ready', 'ready'));
+      check(await button('检查当前 daemon').count() === 0, 'ready 后应保持紧凑折叠状态');
+      await open.click();
+      await page.getByText('规则设置：可读', { exact: true }).waitFor();
+      await button('检查当前 daemon').click();
+      const off = page.getByText('daemon 可用，但自动规则已关闭', { exact: true });
+      await off.waitFor();
+      const warning = await off.evaluate(element => getComputedStyle(element).color);
+      check(warning !== neutral, '已检查的停用状态不应与未检查使用同一中性色');
+      const failures = [
+        {
+          setupError: false,
+          message: 'daemon 无法读取有效设置，请检查配置与动作库',
+        },
+        {
+          setupError: true,
+          message: '无法确认 daemon 状态，请检查 Paseo 连接后重试',
+        },
+      ];
+      for (const failure of failures) {
+        await page.evaluate(({ setupError }) => {
+          window.host.setupResult = { effective: 'unavailable' };
+          window.host.setupError = setupError;
+        }, failure);
+        await button('检查当前 daemon').click();
+        const error = page.getByText(failure.message, { exact: true });
+        await error.waitFor();
+        const appearance = await error.evaluate(element => {
+          const foreground = getComputedStyle(element).color;
+          const surface = element.closest('[data-testid="setup-fixture"]');
+          const background = getComputedStyle(surface).backgroundColor;
+          return { foreground, contrast: window.host.contrastRatio(foreground, background) };
+        });
+        check(appearance.foreground !== neutral, failure.message + '应与未检查使用不同颜色');
+        check(appearance.foreground !== warning, failure.message + '应与停用状态使用不同颜色');
+        check(appearance.contrast >= minimumTextContrast, failure.message + '文字对比度不足 4.5:1');
+      }
+    });
     return results;
   } finally {
     await page.unroute(adapters);

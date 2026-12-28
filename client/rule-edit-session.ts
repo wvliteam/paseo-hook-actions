@@ -52,6 +52,11 @@ export type RuleEditSession = {
   openedBase: DraftBaseSnapshot;
 };
 
+export function editedRecoveryRule({ rule, sourceListId }: RuleEditSession): RecoveryRule {
+  if (!sourceListId) return rule;
+  return { ...rule, actions: [], actionListId: sourceListId };
+}
+
 export type RuleEditConflict = {
   hasConflict: boolean;
   kind: "none" | "deleted" | "reordered" | "modified";

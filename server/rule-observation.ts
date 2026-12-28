@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DEFAULT_RECOVERY_RULES, matchesRuleError } from "../shared/rules";
+import { readField, requestFieldKeys, requestKinds, type Facts } from "../shared/event-catalog";
 import type { ObservationEntry, ObservationSample, ObservationState } from "../shared/rule-observation";
 import type { TurnEvent } from "./types";
 
@@ -9,6 +10,24 @@ type Window = { id: string; startedAt: number; expiresAt: number; groups: Map<nu
 type Details = Pick<ObservationEntry, "ruleId" | "revision" | "reasonCode" | "reason" | "result" | "sample">;
 
 export type ObservationTicket = { agentId: string; event: string; windowId: string; correlation: number };
+
+type ObservedAgent = TurnEvent["agent"];
+
+function sampleScope(agent: ObservedAgent) {
+  const token = (value: unknown, max: number) => typeof value === "string" &&
+    value.length <= max && /^[a-zA-Z0-9_.:-]+$/.test(value) ? value : undefined;
+  return {
+    provider: token(agent.provider, 64),
+    workspaceId: token(agent.workspaceId, 128),
+  };
+}
+
+function requestSample(agent: ObservedAgent, event: "permission" | "slowRequest", facts: Facts): ObservationSample | undefined {
+  const requestKind = requestKinds.find(kind => kind === facts["request.kind"]);
+  if (!requestKind) return;
+  if (requestFieldKeys.some(key => readField(event, key, facts).status === "invalid")) return;
+  return { event, ...sampleScope(agent), hasTurn: false, requestKind };
+}
 
 export class RuleObservation {
   private windows = new Map<string, Window>();
@@ -133,6 +152,24 @@ export class RuleObservation {
     }
   }
 
+  permission(agent: ObservedAgent, facts?: Facts) {
+    if (typeof agent?.id !== "string" || !this.isActive(agent.id)) return;
+    if (agent.background) return this.begin(agent.id, "permission", "background");
+    const sample = facts && requestSample(agent, "permission", facts);
+    return this.begin(agent.id, "permission", "received", { sample });
+  }
+
+  reminder(agent: ObservedAgent, event: "slowRequest" | "slowTurn", facts: Facts) {
+    if (!this.isActive(agent.id)) return;
+    const waitMinutes = facts["wait.minutes"];
+    if (typeof waitMinutes !== "number" || !Number.isFinite(waitMinutes) || waitMinutes < 0) return this.begin(agent.id, event);
+    const sample: ObservationSample | undefined = event === "slowTurn"
+      ? { event, ...sampleScope(agent), hasTurn: Boolean(facts["turn.id"]) }
+      : requestSample(agent, event, facts);
+    if (sample) sample.waitMinutes = waitMinutes;
+    return this.begin(agent.id, event, "received", { sample });
+  }
+
   turn(event: TurnEvent) {
     if (this.windows.size === 0 || !this.current(event.agent.id) || this.turns.has(event)) return;
     if (event.agent.background) {
@@ -140,16 +177,13 @@ export class RuleObservation {
       return;
     }
     const kind = event.outcome.kind;
-    const token = (value: unknown, max: number) => typeof value === "string" &&
-      value.length <= max && /^[a-zA-Z0-9_.:-]+$/.test(value) ? value : undefined;
     if (kind !== "failed" && kind !== "completed") {
       this.begin(event.agent.id, "turn.after");
       return;
     }
     const code = event.outcome.kind === "failed" ? event.outcome.error.code : undefined;
     const sample: ObservationSample = {
-      event: kind, hasTurn: Boolean(event.turnId), provider: token(event.agent.provider, 64),
-      workspaceId: token(event.agent.workspaceId, 128),
+      event: kind, hasTurn: Boolean(event.turnId), ...sampleScope(event.agent),
       // Only this documented, canonical code is admitted; never retain an
       // arbitrary provider-supplied string or derive an error from raw text.
       errorCode: code === "session_turn_limit_exceeded" ? code : undefined,

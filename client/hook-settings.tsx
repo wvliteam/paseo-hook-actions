@@ -4,7 +4,7 @@ import { useWorkspaces, type PluginSurfaceProps } from "@getpaseo/plugin/client"
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { Platform, Pressable, Text, View, type ViewStyle } from "react-native";
 import { ConditionGroups, RuleCard, RuleForm, RuleInput } from "./rule-form";
-import { checkboxWebProps, isHovered, SegmentedControl, UiButton, withAlpha } from "./ui-primitives";
+import { AlertBanner, checkboxWebProps, isHovered, SegmentedControl, UiButton, withAlpha } from "./ui-primitives";
 import { RuleSelect, useCloseRuleMenu } from "./rule-select";
 import { isCompactAction, newStepId, type RuleSample } from "../shared/rules";
 import { renderActions, newHookAction, type Target, type HookAction, type HookConfig, type HookRule } from "../shared/hook-actions";
@@ -30,6 +30,18 @@ import { explainRuleSample } from "../shared/rule-explanation";
 import { RulePreviewResults } from "./rule-explanation";
 
 type Theme = PluginSurfaceProps["theme"];
+
+function hasExactWait(tests: HookRule["tests"]) {
+  return tests?.some(group => group.some(test => test.field === "wait.minutes" && test.op === "equal"));
+}
+
+function ExactWaitWarning({ theme }: { theme: Theme }) {
+  const { tx } = useI18n();
+  return <AlertBanner tone="warning" theme={theme}>
+    {tx("实际检查只晚 1 毫秒就可能错过提醒。建议保留等待时长的「大于等于」条件，移除额外的「等于」条件。")}
+  </AlertBanner>;
+}
+
 export function ActionButton(props: { label: string; onPress(): void; theme: Theme; disabled?: boolean; selected?: boolean }) {
   return <UiButton {...props} minHeight={36} />;
 }
@@ -177,6 +189,7 @@ export function DryRun({ config, templates = [], sample, change, fields, changeF
     }
   });
   const referencedFields = new Set<string>();
+  let warnExactWait = false;
   if (failed) {
     for (const rule of config.rules) {
       for (const group of rule.conditions ?? []) {
@@ -186,6 +199,7 @@ export function DryRun({ config, templates = [], sample, change, fields, changeF
   } else {
     for (const rule of config.hookRules) {
       if (rule.event !== event) continue;
+      if (rule.enabled && hasExactWait(rule.tests)) warnExactWait = true;
       for (const group of rule.tests ?? []) {
         for (const test of group) referencedFields.add(test.field);
       }
@@ -251,6 +265,7 @@ export function DryRun({ config, templates = [], sample, change, fields, changeF
         split && Platform.OS === "web" ? ({ position: "sticky", top: 0, alignSelf: "flex-start" } as unknown as ViewStyle) : undefined,
       ]}
     >
+      {warnExactWait && <ExactWaitWarning theme={theme} />}
       <RulePreviewResults result={result} event={event} theme={theme} enabled={enabled} basisLabel={basisLabel} />
       <View style={{ gap: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{tx("渲染后动作预览")}</Text>
@@ -481,6 +496,7 @@ export function EventForm({ rule, config, theme, compact, templates, reservedRul
         const issue = conditionIssue(rule.event, test) ?? conditionValueIssue(test);
         return { field, operator, target, validationMessage: issue && builtin(issue) };
       }} />
+      {hasExactWait(groups) && <ExactWaitWarning theme={theme} />}
       {needsThreshold && <ActionButton label={tx("补上默认阈值")} theme={theme} onPress={() => {
         patch({ tests: groups.length ? groups.map(group => missingThreshold(group, required) ? [...group, { ...required }] : group) : [[required]] });
       }} />}</>}

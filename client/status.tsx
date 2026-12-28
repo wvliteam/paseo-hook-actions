@@ -5,10 +5,11 @@ import { mergeStatusMetadata, resolveStatusRpc } from "./recovery-status-state";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { ActionButton } from "./hook-settings";
 import { classifyExecutionRecord, permissionHistory, submissionLabels } from "./status-classification";
-import { HistoryControls } from "./history-controls";
+import { HistoryControls, HistoryStatistics, type RuleHistorySelection } from "./history-controls";
+import type { StatisticsOrder } from "./history-statistics";
 import { failureCategory, failureLabels } from "./history-diagnostics";
 import type { HistoryFilter } from "../shared/history-filter";
-import { isHovered, SkeletonLines, StatusPill, useDelayedFlag, withAlpha } from "./ui-primitives";
+import { isHovered, SkeletonLines, StatusPill, UI_FONT, useDelayedFlag, withAlpha } from "./ui-primitives";
 import { eventNames } from "../shared/event-catalog";
 import type { Execution } from "../shared/hook-actions";
 import type { UiLocale } from "../shared/i18n";
@@ -16,7 +17,7 @@ import { useAgent, useRpc, type PluginAgentPanelProps, type PluginTimelineItemPr
 import { Icon, SettingsCard, SettingsSection, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { cancelRpc, historyPageRpc, hookActivityRpc, inspectRpc, phaseLabels, releaseRpc, retryRpc, STATUS_KEY, statusSchema, type HistoryPage, type HookExecutionStatus, type Phase, type RecoveryStatus } from "../shared/contracts";
+import { cancelRpc, historyPageRpc, hookActivityRpc, inspectRpc, MAX_HISTORY_PAGE_SIZE, phaseLabels, releaseRpc, retryRpc, STATUS_KEY, statusSchema, type HistoryPage, type HookExecutionStatus, type Phase, type RecoveryStatus } from "../shared/contracts";
 
 const ACTIVE_PHASES = new Set<Phase>([
   "detected", "checking", "compact_dispatching", "compact_waiting",
@@ -54,11 +55,11 @@ function HookExecutionStatusView({ data, theme }: { data: HookExecutionStatus; t
     : { color: colors.accent, label: data.state === "waiting" ? tx("等待结果") : tx("进行中") };
   return <View style={{ paddingVertical: 10, gap: 4 }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-      <Text style={{ color: colors.foreground, fontWeight: "600" }}>{tx("自动规则")}</Text>
+      <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{tx("自动规则")}</Text>
       <StatusPill label={tone.label} color={tone.color} theme={theme} muted={tone.color === colors.foregroundMuted} />
     </View>
-    {!!data.step && <Text style={{ color: colors.foregroundMuted }}>{tx("当前步骤：")}{data.step}</Text>}
-    {!!data.summary && <Text style={{ color: colors.foregroundMuted }}>{data.summary}</Text>}
+    {!!data.step && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{tx("当前步骤：")}{data.step}</Text>}
+    {!!data.summary && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{data.summary}</Text>}
   </View>;
 }
 
@@ -69,9 +70,9 @@ export function RecoveryRow({ item, theme }: PluginTimelineItemProps<RecoverySta
   return <View style={{ paddingVertical: 10, gap: 4 }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: tone.color }} />
-      <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>{tx(phaseLabels[item.data.phase])}</Text>
+      <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>{tx(phaseLabels[item.data.phase])}</Text>
     </View>
-    {!!item.data.reason && <Text style={{ color: theme.colors.foregroundMuted }}>{item.data.reason}</Text>}
+    {!!item.data.reason && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{item.data.reason}</Text>}
   </View>;
 }
 
@@ -105,7 +106,7 @@ function CompactActionBtn({
       style={state => {
         const hovered = isHovered(state);
         return {
-          minHeight: 34,
+          minHeight: 36,
           justifyContent: "center",
           paddingHorizontal: 11,
           borderRadius: 8,
@@ -122,7 +123,7 @@ function CompactActionBtn({
         };
       }}
     >
-      <Text style={{ color: isWarning ? colors.statusWarning : colors.foreground, fontSize: 12.5, fontWeight: isWarning ? "600" : "500" }}>
+      <Text style={{ color: isWarning ? colors.statusWarning : colors.foreground, fontSize: 13, fontWeight: isWarning ? "600" : "500" }}>
         {label}
       </Text>
     </Pressable>
@@ -251,13 +252,13 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
           <View style={{ gap: 6 }}>
             <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "600" }}>{heading}</Text>
+                <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>{heading}</Text>
                 {tone && <StatusPill label={tx(tone.label)} color={tone.color} muted={tone.color === theme.colors.foregroundMuted} theme={theme} />}
               </View>
-              {!!updatedText && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontVariant: ["tabular-nums"] }}>{tx("更新于")}{updatedText}</Text>}
+              {!!updatedText && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{tx("更新于")}{updatedText}</Text>}
             </View>
             {!!status?.reason && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 19 }}>{status.reason}</Text>}
-            {!!error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12.5, lineHeight: 18 }}>{error}</Text>}
+            {!!error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 13, lineHeight: 18 }}>{error}</Text>}
           </View>
 
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
@@ -291,7 +292,7 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
           </View>
 
           {status?.workflowId && (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, lineHeight: 17 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
               {status.workflowKind === "recovery"
                 ? tx("会检查会话是否空闲；请先在原会话确认上次操作结果，解除后不会重发。")
                 : tx("会检查会话是否空闲及对应轮次的证据。")}
@@ -300,7 +301,7 @@ function AgentRecoveryPanel({ params: { agentId }, theme, layout }: PluginAgentP
         </View>
       </SettingsCard>
 
-      <ObservationPanel agentId={agentId} theme={theme} />
+      <ObservationPanel agentId={agentId} theme={theme} compact={layout.compact} />
       <ExecutionHistory agentId={agentId} theme={theme} />
     </View>
   );
@@ -319,7 +320,12 @@ function executionBadgeTone(
   return { color, label: classified.label, muted: classified.tone === "muted" };
 }
 
-function formatExecutionRawDetails(row: Execution, tx: (s: string, params?: Record<string, string | number>) => string, locale: UiLocale): string {
+function formatExecutionRawDetails(
+  row: Execution,
+  tx: (source: string, params?: Record<string, string | number>) => string,
+  locale: UiLocale,
+  actionListLabel: string | undefined,
+): string {
   return [
     row.event + " · " + row.source,
     row.contract && tx("目录 v{{p0}} · {{p1}}", { p0: row.contract.definitionVersion, p1: row.contract.hook }),
@@ -334,7 +340,7 @@ function formatExecutionRawDetails(row: Execution, tx: (s: string, params?: Reco
       : null,
     row.cursor && tx("时间线 {{p0}} · 基线 {{p1}}", { p0: row.cursor.epoch, p1: row.cursor.baselineSeq }),
     (row.prompt?.observedTurnId || row.cursor?.observedTurnId) && tx("已观察轮次 ") + (row.prompt?.observedTurnId ?? row.cursor?.observedTurnId),
-    row.actionListId && row.actionListId + tx(" · 修订 ") + row.revision,
+    actionListLabel,
     row.permission && permissionHistory(row.permission, locale),
     ...row.steps.map((step, i) => [
       (i + 1) + ". " + step.type,
@@ -351,19 +357,30 @@ function formatExecutionRawDetails(row: Execution, tx: (s: string, params?: Reco
   ].filter(Boolean).join("\n");
 }
 
+type StatisticsView = { order: StatisticsOrder; search: string };
+type StatisticsOrigin = { filter: HistoryFilter; ruleIdInput: string; statistics: StatisticsView };
+
 function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAgentPanelProps["theme"] }) {
   const { tx, locale } = useI18n();
   const toast = useToast();
   const load = useRpc(historyPageRpc);
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState<HistoryFilter>({});
+  const [ruleIdInput, setRuleIdInput] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [statistics, setStatistics] = useState<StatisticsView | null>(null);
+  const [origin, setOrigin] = useState<StatisticsOrigin | null>(null);
   const filtered = Object.values(filter).some(value => value !== undefined);
   const queryKey = ["paseo-hook-actions", "hooks-history", agentId, filter] as const;
   const [expanded, setExpanded] = useState<string | null>(null);
   const request = { agentId, limit: 20, filter: filtered ? filter : undefined };
+  async function readHistoryPage(input: Parameters<typeof load>[0]) {
+    const page = await load(input);
+    return { ...page, loadedAt: Date.now() };
+  }
   const historyQuery = useInfiniteQuery({
     queryKey,
-    queryFn: ({ pageParam }) => load({ ...request, cursor: pageParam }),
+    queryFn: ({ pageParam }) => readHistoryPage({ ...request, cursor: pageParam }),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last: HistoryPage) => last.nextCursor ?? undefined,
     retry: false,
@@ -371,58 +388,111 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
   });
   const rebuild = useMutation({
     onMutate: ({ key }) => queryClient.cancelQueries({ queryKey: key, exact: true }),
-    mutationFn: ({ input }: { key: typeof queryKey; input: typeof request }) => load({ ...input, rebuild: true }),
-    onSuccess: (page, { key }) => queryClient.setQueryData<InfiniteData<HistoryPage, string | undefined>>(key, { pages: [page], pageParams: [undefined] }),
+    mutationFn: ({ input }: { key: typeof queryKey; input: typeof request }) => readHistoryPage({ ...input, rebuild: true }),
+    onSuccess: (page, { key }) => queryClient.setQueryData<InfiniteData<typeof page, string | undefined>>(key, { pages: [page], pageParams: [undefined] }),
   });
   const rows = historyQuery.data?.pages.flatMap(page => page.records) ?? [];
   const partial = !!historyQuery.data?.pages.some(page => page.partial);
   const error = rebuild.isError ? tx("无法重新读取原始记录") : historyQuery.isError ? tx("无法读取执行历史")
     : partial ? tx("部分记录暂时无法读取，已暂停分页。请刷新记录后重试。") : "";
   const loading = historyQuery.isPending;
-  const refreshing = (historyQuery.isFetching && !historyQuery.isPending) || rebuild.isPending;
+  const reloading = historyQuery.isRefetching || rebuild.isPending;
+  const refreshing = reloading || historyQuery.isFetchingNextPage;
   const showSkeleton = useDelayedFlag(loading && !rows.length && !error, 300, 500, !!error);
   const holdingSkeleton = showSkeleton && !error;
   const colors = theme.colors;
 
+  function showHistory(next: {
+    filter: HistoryFilter;
+    statistics?: StatisticsView;
+    origin?: StatisticsOrigin;
+  }) {
+    setExpanded(null);
+    setExporting(false);
+    setStatistics(next.statistics ?? null);
+    setOrigin(next.origin ?? null);
+    rebuild.reset();
+    setFilter(next.filter);
+  }
+
+  function filterByRule(selection: RuleHistorySelection, source?: StatisticsOrigin) {
+    setRuleIdInput(selection.ruleId);
+    showHistory({
+      filter: { ...filter, ...selection },
+      origin: source,
+    });
+  }
+
+  function returnToStatistics() {
+    if (!origin) return;
+    setRuleIdInput(origin.ruleIdInput);
+    showHistory(origin);
+  }
+
   return (
-    <SettingsSection
-      title={tx("最近执行")}
-      trailing={
-        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-          <CompactActionBtn
-            label={refreshing ? tx("刷新中…") : tx("刷新记录")}
-            disabled={loading || refreshing}
-            theme={theme}
-            onPress={() => { rebuild.reset(); void historyQuery.refetch(); }}
-          />
-          <CompactActionBtn
-            label={rebuild.isPending ? tx("重新读取中…") : tx("重新读取原始记录")}
-            disabled={loading || refreshing}
-            theme={theme}
-            onPress={() => rebuild.mutate({ input: request, key: queryKey })}
-          />
-        </View>
-      }
-    >
+    <SettingsSection title={tx("最近执行")}>
       <SettingsCard>
         <View style={{ padding: 12, gap: 10 }} aria-busy={loading || refreshing || holdingSkeleton || undefined}>
-          <HistoryControls rows={rows} theme={theme} filter={filter} partial={!!error}
-            hasMore={historyQuery.hasNextPage} loading={loading || refreshing} change={next => {
-              setExpanded(null);
-              rebuild.reset();
-              setFilter(next);
-            }} />
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <CompactActionBtn
+              label={refreshing ? tx("刷新中…") : tx("刷新记录")}
+              disabled={loading || refreshing}
+              theme={theme}
+              onPress={() => { rebuild.reset(); void historyQuery.refetch(); }}
+            />
+            <CompactActionBtn
+              label={rebuild.isPending ? tx("重新读取中…") : tx("重新读取原始记录")}
+              disabled={loading || refreshing}
+              theme={theme}
+              onPress={() => rebuild.mutate({ input: request, key: queryKey })}
+            />
+          </View>
+          <HistoryControls
+            rows={rows}
+            theme={theme}
+            filter={filter}
+            filtered={filtered}
+            change={next => showHistory({ filter: next })}
+            returnToStatistics={origin ? returnToStatistics : undefined}
+            ruleId={ruleIdInput}
+            setRuleId={setRuleIdInput}
+            exporting={exporting}
+            toggleExport={() => setExporting(!exporting)}
+            showStatistics={statistics !== null}
+            toggleStatistics={() => setStatistics(statistics ? null : { order: "recent", search: "" })}
+            statistics={statistics && !reloading && rows.length > 0 && historyQuery.data &&
+              <HistoryStatistics
+                theme={theme}
+                order={statistics.order}
+                changeOrder={order => setStatistics({ ...statistics, order })}
+                search={statistics.search}
+                changeSearch={search => setStatistics({ ...statistics, search })}
+                filterByRule={selection => filterByRule(selection, { filter, ruleIdInput, statistics })}
+                queryKey={["paseo-hook-actions", "hooks-statistics", agentId, filter, historyQuery.data.pages[0].loadedAt]}
+                loadedPages={historyQuery.data.pages}
+                loadNextPage={cursor => load({ agentId, filter: request.filter, cursor, limit: MAX_HISTORY_PAGE_SIZE })}
+                partial={!!error}
+                historyError={historyQuery.isError}
+              />}
+            partial={!!error}
+            hasMore={historyQuery.hasNextPage}
+            loading={loading || refreshing}
+          />
 
           {!!error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12 }}>{error}</Text>}
           {holdingSkeleton && <SkeletonLines theme={theme} rows={2} />}
-          {!holdingSkeleton && loading && !rows.length && !error && <View style={{ minHeight: 38 }} />}
+          {!holdingSkeleton && loading && !rows.length && !error && <View style={{ minHeight: 40 }} />}
 
           <View style={{ gap: 8 }}>
             {rows.map(row => {
               const tone = executionBadgeTone(row, colors);
               const isOpen = expanded === row.id;
               const failure = failureCategory(row);
-              const rawDetails = isOpen ? formatExecutionRawDetails(row, tx, locale) : "";
+              let actionListLabel = row.actionListId;
+              if (row.actionListId && row.revision !== undefined) {
+                actionListLabel = `${row.actionListId} · ${tx("修订 {{p0}}", { p0: row.revision })}`;
+              }
+              const rawDetails = isOpen ? formatExecutionRawDetails(row, tx, locale, actionListLabel) : "";
               const metaItems = [
                 { k: tx("触发时机"), v: tx(eventNames[row.event]) ?? row.event },
                 { k: tx("来源"), v: row.source },
@@ -430,10 +500,10 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
                 ...(row.contract?.provider ? [{ k: tx("会话引擎"), v: row.contract.provider }] : []),
                 ...(row.contract?.workspaceId ? [{ k: tx("工作区"), v: row.contract.workspaceId }] : []),
                 ...((row.prompt?.observedTurnId || row.cursor?.observedTurnId) ? [{ k: tx("已观察轮次"), v: row.prompt?.observedTurnId ?? row.cursor?.observedTurnId ?? "" }] : []),
-                ...(row.actionListId ? [{ k: tx("共享动作链"), v: `${row.actionListId} · r${row.revision ?? 1}` }] : []),
+                ...(actionListLabel ? [{ k: tx("共享动作链"), v: actionListLabel }] : []),
               ];
               return (
-                <View key={row.id} style={{ borderRadius: 9, borderWidth: 1, borderColor: isOpen ? withAlpha(colors.accent, 0.4) : colors.border, backgroundColor: colors.surface0, overflow: "hidden" }}>
+                <View key={row.id} style={{ borderRadius: 8, borderWidth: 1, borderColor: isOpen ? withAlpha(colors.accent, 0.4) : colors.border, backgroundColor: colors.surface0, overflow: "hidden" }}>
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`${row.ruleId} · ${formatUpdatedAt(row.startedAt)} · ${row.reason}`}
@@ -468,18 +538,37 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
 
                   {isOpen && (
                     <View style={{ padding: 11, gap: 10, borderTopWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
+                      <View style={{ gap: 4 }}>
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <Text style={{ color: colors.foregroundMuted, fontSize: UI_FONT.helper }}>{tx("规则标识")}</Text>
+                          {!!row.ruleId && <CompactActionBtn
+                            label={tx("按此规则筛选")}
+                            theme={theme}
+                            onPress={() => filterByRule({ ruleId: row.ruleId })}
+                          />}
+                        </View>
+                        <Text selectable style={{ color: colors.foreground, fontFamily: "monospace", fontSize: UI_FONT.helper }}>
+                          {row.ruleId}
+                        </Text>
+                      </View>
+                      <View style={{ gap: 4 }}>
+                        <Text style={{ color: colors.foregroundMuted, fontSize: UI_FONT.helper }}>{tx("执行原因")}</Text>
+                        <Text selectable style={{ color: colors.foreground, fontSize: UI_FONT.body, lineHeight: 19 }}>
+                          {row.reason}
+                        </Text>
+                      </View>
                       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                         {metaItems.map(item => (
                           <View key={item.k} style={{ minWidth: 110, gap: 2, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
-                            <Text style={{ color: colors.foregroundMuted, fontSize: 10.5 }}>{item.k}</Text>
+                            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{item.k}</Text>
                             <Text selectable numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>{item.v}</Text>
                           </View>
                         ))}
                       </View>
 
                       {row.permission && (
-                        <View style={{ padding: 9, borderRadius: 7, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
-                          <Text selectable style={{ color: colors.foreground, fontFamily: "monospace", fontSize: 11.5, lineHeight: 17 }}>
+                        <View style={{ padding: 9, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
+                          <Text selectable style={{ color: colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 17 }}>
                             {permissionHistory(row.permission, locale)}
                           </Text>
                         </View>
@@ -487,18 +576,18 @@ function ExecutionHistory({ agentId, theme }: { agentId: string; theme: PluginAg
 
                       {row.steps.length > 0 && (
                         <View style={{ gap: 5 }}>
-                          <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontWeight: "600" }}>{tx("执行步骤")}</Text>
+                          <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{tx("执行步骤")}</Text>
                           {row.steps.map((step, i) => (
                             <View key={`${step.stepId ?? step.type}-${i}`} style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingHorizontal: 9, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
                               <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>#{i + 1}</Text>
                               <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>{step.type}</Text>
-                              {step.durationMs !== undefined && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontVariant: ["tabular-nums"] }}>
+                              {step.durationMs !== undefined && <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>
                                 {tx("耗时 {{p0}} 毫秒", { p0: step.durationMs })}
                               </Text>}
-                              {!!step.stepId && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>· {step.stepId}</Text>}
-                              {!!step.state && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>· {step.state}</Text>}
-                              {!!step.submission && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>· {tx(submissionLabels[step.submission])}</Text>}
-                              {!!step.observation?.turnId && <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>· {tx("轮次 ")}{step.observation.turnId}</Text>}
+                              {!!step.stepId && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>· {step.stepId}</Text>}
+                              {!!step.state && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>· {step.state}</Text>}
+                              {!!step.submission && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>· {tx(submissionLabels[step.submission])}</Text>}
+                              {!!step.observation?.turnId && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>· {tx("轮次 ")}{step.observation.turnId}</Text>}
                             </View>
                           ))}
                         </View>

@@ -3,9 +3,10 @@ import { RULE_IMPORT_TOO_DEEP, RULE_IMPORT_TOO_LARGE, ruleImportDepthFits, ruleI
 import { draftChanges } from "./rule-management";
 import { uniqueRuleId } from "../shared/rule-presets";
 import { z } from "zod";
+import { canonicalType } from "../shared/action-bindings";
 import { shortcutIdFor, type ActionTemplate } from "../shared/action-templates";
 import type { RecoverySettings } from "../shared/contracts";
-import { actionListSchema, hookRuleSchema, type ActionList, type HookRule, type Target } from "../shared/hook-actions";
+import { actionListSchema, actionTargetKind, hookRuleSchema, type ActionList, type HookAction, type HookRule, type Target } from "../shared/hook-actions";
 import { MAX_RECOVERY_RULES, recoveryRuleSchema, type RecoveryRule } from "../shared/rules";
 import { MAX_HOOK_RULES } from "./hook-editor-state";
 import { validateRuleSettings } from "./shortcut-settings";
@@ -35,32 +36,95 @@ export function importChanges(before: ExportableRulesBundle, after: ExportableRu
   return { added, changed: changes.length - added - removed, removed };
 }
 
-export function missingDependencies(bundle: ExportableRulesBundle, templates: ActionTemplate[], targets: Target[], existing: readonly ActionList[] = []) {
-  const incomingListIds = new Set(bundle.actionLists.map(list => list.id));
-  const existingLists = new Map(existing.map(list => [list.id, list]));
-  const shortcuts = new Map(templates.map(item => [shortcutIdFor(item), item.action]));
+export type ImportDependency = {
+  source: string;
+  originalId: string;
+  selectedId: string;
+  candidates: string[];
+};
+
+type DependencyCatalog = {
+  templates: ActionTemplate[];
+  targets: Target[];
+  existingLists?: readonly ActionList[];
+};
+
+// Only a freshly parsed import receives mappings. References inside local
+// chains and saved actions are checked against their own local definitions.
+function resolveBundleDependencies(
+  bundle: ExportableRulesBundle,
+  { templates, targets, existingLists = [] }: DependencyCatalog,
+  mappings?: ReadonlyMap<string, string>,
+) {
+  const included = new Set(bundle.actionLists.map(list => list.id));
+  const shortcuts = new Map(templates.map(entry => [shortcutIdFor(entry), entry.action]));
+  const dependencies = new Map<string, ImportDependency>();
+  const localReferences = new Set<string>();
   const missing = new Set<string>();
+  const targetIds = {
+    webhook: targets.filter(target => target.kind === "webhook").map(target => target.id),
+    mcp: targets.filter(target => target.kind === "mcp").map(target => target.id),
+  };
+
+  function resolveReference(kind: Target["kind"] | "shortcut" | "actionList", id: string, candidates: string[]) {
+    const source = kind + "/" + id;
+    const selectedId = mappings?.get(source) ?? id;
+    dependencies.set(source, { source, originalId: id, selectedId, candidates });
+    if (!candidates.includes(selectedId)) missing.add(kind + "/" + selectedId);
+    return selectedId;
+  }
+
+  function checkLocalTarget(action: HookAction) {
+    if (!("target" in action)) return;
+    const kind = actionTargetKind(action);
+    const reference = kind + "/" + action.target;
+    localReferences.add(reference);
+    if (!targetIds[kind].includes(action.target)) missing.add(reference);
+  }
+
+  function checkLocalStep(step: HookAction) {
+    if (!step.shortcutId) return checkLocalTarget(step);
+    const reference = "shortcut/" + step.shortcutId;
+    localReferences.add(reference);
+    const definition = shortcuts.get(step.shortcutId);
+    if (definition) checkLocalTarget(definition);
+    else missing.add(reference);
+  }
+
   for (const row of [...bundle.rules, ...bundle.hookRules, ...bundle.actionLists]) {
-    let actions = row.actions;
     if ("actionListId" in row && row.actionListId) {
-      if (incomingListIds.has(row.actionListId)) continue;
-      const list = existingLists.get(row.actionListId);
-      if (!list) {
-        missing.add("actionList/" + row.actionListId);
-        continue;
-      }
-      actions = list.actions;
+      if (included.has(row.actionListId)) continue;
+      const id = resolveReference("actionList", row.actionListId, existingLists.map(list => list.id));
+      if (mappings) row.actionListId = id;
+      existingLists.find(list => list.id === id)?.actions.forEach(checkLocalStep);
+      continue;
     }
-    for (const step of actions) {
-      const action = step.shortcutId ? shortcuts.get(step.shortcutId) : step;
-      if (!action) { missing.add("shortcut/" + step.shortcutId); continue; }
-      if (action.type === "notify" || action.type === "mcp") {
-        const kind = action.type === "notify" ? "webhook" : "mcp";
-        if (!targets.some(target => target.id === action.target && target.kind === kind)) missing.add(kind + "/" + action.target);
+    for (const step of row.actions) {
+      if (step.shortcutId) {
+        const candidates = templates.filter(entry => canonicalType(entry.action) === canonicalType(step)).map(shortcutIdFor);
+        const id = resolveReference("shortcut", step.shortcutId, candidates);
+        if (mappings) step.shortcutId = id;
+        const definition = shortcuts.get(id);
+        if (definition) checkLocalTarget(definition);
+      } else if ("target" in step) {
+        const kind = actionTargetKind(step);
+        const id = resolveReference(kind, step.target, targetIds[kind]);
+        if (mappings) step.target = id;
       }
     }
   }
-  return [...missing];
+  return {
+    dependencies: [...dependencies.values()],
+    localReferences: [...localReferences],
+    missing: [...missing],
+  };
+}
+
+export function exportDependencyIds(bundle: ExportableRulesBundle, templates: ActionTemplate[]) {
+  const { dependencies, localReferences } = resolveBundleDependencies(bundle, { templates, targets: [] });
+  const ids = new Set(dependencies.map(item => item.source));
+  for (const reference of localReferences) ids.add(reference);
+  return [...ids];
 }
 
 // Reserve every original ID first. A generated suffix cannot take the place of another incoming item.
@@ -104,7 +168,10 @@ export function exportRulesConfigJson(bundle: ExportableRulesBundle): string {
   );
 }
 
-export type ParseImportResult =
+export type ParseImportResult = {
+  dependencies?: ImportDependency[];
+  localReferences?: string[];
+} & (
   | {
       ok: true;
       rules: RecoveryRule[];
@@ -113,7 +180,8 @@ export type ParseImportResult =
       renamed: string[];
       importedCounts: { rules: number; hookRules: number; actionLists: number };
     }
-  | { ok: false; error: string; missing?: string[] };
+  | { ok: false; error: string; missing?: string[] }
+);
 
 export function parseImportedRulesConfig(
   rawText: string,
@@ -125,6 +193,7 @@ export function parseImportedRulesConfig(
     reservedActionListIds?: readonly string[];
     mode: ImportMode;
     autoRename?: boolean;
+    mappings?: ReadonlyMap<string, string>;
     validation?: {
       baseSettings: RecoverySettings;
       savedSettings: RecoverySettings;
@@ -161,17 +230,19 @@ export function parseImportedRulesConfig(
   }
   // Refuse oversized collections before recursively validating every member.
   const raw = rawJson as Record<string, unknown>;
-  const previous = options.mode === "merge"
-    ? [options.currentRules.length, options.currentHookRules.length, options.currentActionLists.length]
-    : [0, 0, 0];
-  const checks = [
-    ["rules", MAX_RECOVERY_RULES, "恢复规则数量已达上限"],
-    ["hookRules", MAX_HOOK_RULES, `事件规则数量超过上限（${MAX_HOOK_RULES} 条）。`],
-    ["actionLists", MAX_ACTION_LISTS, `共享动作链数量已达上限（${MAX_ACTION_LISTS} 条）。`],
-  ] as const;
-  for (const [index, [key, limit, error]] of checks.entries()) {
+  const retained = options.mode === "merge"
+    ? { rules: options.currentRules, hookRules: options.currentHookRules, actionLists: options.currentActionLists }
+    : { rules: [], hookRules: [], actionLists: [] };
+  const limits = {
+    rules: { maximum: MAX_RECOVERY_RULES, error: "恢复规则数量已达上限" },
+    hookRules: { maximum: MAX_HOOK_RULES, error: `事件规则数量超过上限（${MAX_HOOK_RULES} 条）。` },
+    actionLists: { maximum: MAX_ACTION_LISTS, error: `共享动作链数量已达上限（${MAX_ACTION_LISTS} 条）。` },
+  };
+  for (const key of ["rules", "hookRules", "actionLists"] as const) {
     const collection = raw[key];
-    if (Array.isArray(collection) && collection.length + previous[index] > limit) return { ok: false, error };
+    if (!Array.isArray(collection)) continue;
+    const { maximum, error } = limits[key];
+    if (collection.length + retained[key].length > maximum) return { ok: false, error };
   }
   const parsed = importBundleSchema.safeParse(rawJson);
   if (!parsed.success) {
@@ -193,20 +264,6 @@ export function parseImportedRulesConfig(
     return { ok: false, error: "导入内容中未包含任何规则或共享动作链。" };
   }
 
-  const nextRules = options.mode === "replace" ? [...incoming.rules] : [...options.currentRules, ...incoming.rules];
-  const nextHookRules = options.mode === "replace" ? [...incoming.hookRules] : [...options.currentHookRules, ...incoming.hookRules];
-  const nextActionLists = options.mode === "replace" ? [...incoming.actionLists] : [...options.currentActionLists, ...incoming.actionLists];
-
-  if (nextRules.length > MAX_RECOVERY_RULES) {
-    return { ok: false, error: "恢复规则数量已达上限" };
-  }
-  if (nextHookRules.length > MAX_HOOK_RULES) {
-    return { ok: false, error: `事件规则数量超过上限（${MAX_HOOK_RULES} 条）。` };
-  }
-  if (nextActionLists.length > MAX_ACTION_LISTS) {
-    return { ok: false, error: `共享动作链数量已达上限（${MAX_ACTION_LISTS} 条）。` };
-  }
-
   let renamed: string[] = [];
   if (options.mode === "merge" && options.autoRename) {
     const ids = [...incoming.rules, ...incoming.hookRules].map(rule => rule.id);
@@ -220,7 +277,7 @@ export function parseImportedRulesConfig(
 
   const reservedRules = new Set(options.reservedRuleIds ?? []);
   const seenRuleIds = new Set<string>();
-  for (const rule of [...nextRules, ...nextHookRules]) {
+  for (const rule of [...retained.rules, ...retained.hookRules, ...incoming.rules, ...incoming.hookRules]) {
     if (reservedRules.has(rule.id)) {
       return { ok: false, error: `规则标识「${rule.id}」已被高版本保留规则占用。` };
     }
@@ -232,7 +289,7 @@ export function parseImportedRulesConfig(
 
   const reservedLists = new Set(options.reservedActionListIds ?? []);
   const seenListIds = new Set<string>();
-  for (const list of nextActionLists) {
+  for (const list of [...retained.actionLists, ...incoming.actionLists]) {
     if (reservedLists.has(list.id)) {
       return { ok: false, error: `动作链标识「${list.id}」已被高版本保留配置占用。` };
     }
@@ -242,38 +299,40 @@ export function parseImportedRulesConfig(
     seenListIds.add(list.id);
   }
 
+  const preview = options.validation && resolveBundleDependencies(incoming, {
+    templates: options.validation.templates,
+    targets: options.validation.targets,
+    existingLists: retained.actionLists,
+  }, options.mappings);
+  if (preview?.missing.length) {
+    return { ok: false, error: "请先补齐以下依赖。", ...preview };
+  }
+
+  let next: ExportableRulesBundle = {
+    rules: [...retained.rules, ...incoming.rules],
+    hookRules: [...retained.hookRules, ...incoming.hookRules],
+    actionLists: [...retained.actionLists, ...incoming.actionLists],
+  };
   if (options.validation) {
-    const { baseSettings, savedSettings, templates, targets } = options.validation;
-    const missing = missingDependencies(incoming, templates, targets, options.mode === "merge" ? options.currentActionLists : []);
-    if (missing.length) return { ok: false, error: "请先补齐以下依赖。", missing };
+    const { baseSettings, savedSettings, templates, targets, protectedActionListIds } = options.validation;
     const checked = validateRuleSettings(
-      { ...baseSettings, targets, rules: nextRules, hookRules: nextHookRules, actionLists: nextActionLists },
+      { ...baseSettings, targets, ...next },
       templates,
       savedSettings,
       options.reservedRuleIds ?? [],
-      options.validation.protectedActionListIds,
+      protectedActionListIds,
     );
-    if (!checked.values) {
-      return { ok: false, error: checked.error };
-    }
-    return {
-      ok: true, renamed,
-      rules: checked.values.rules,
-      hookRules: checked.values.hookRules,
-      actionLists: checked.values.actionLists,
-      importedCounts: {
-        rules: incoming.rules.length,
-        hookRules: incoming.hookRules.length,
-        actionLists: incoming.actionLists.length,
-      },
-    };
+    if (!checked.values) return { ok: false, error: checked.error, ...preview };
+    next = checked.values;
   }
 
   return {
-    ok: true, renamed,
-    rules: nextRules,
-    hookRules: nextHookRules,
-    actionLists: nextActionLists,
+    ok: true,
+    renamed,
+    ...preview,
+    rules: next.rules,
+    hookRules: next.hookRules,
+    actionLists: next.actionLists,
     importedCounts: {
       rules: incoming.rules.length,
       hookRules: incoming.hookRules.length,

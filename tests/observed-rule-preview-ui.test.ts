@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compareObservedRules } from "../client/observed-rule-preview";
-import { hookRuleSchema, type HookConfig } from "../shared/hook-actions";
+import { compareObservedDraft, compareObservedRules } from "../client/observed-rule-preview";
+import { hookRuleSchema, type HookAction, type HookConfig } from "../shared/hook-actions";
 import type { Predicate } from "../shared/event-catalog";
 import { RegexWorkBudget } from "../shared/safe-regex";
-import { DEFAULT_RECOVERY_RULES } from "../shared/rules";
+import { DEFAULT_RECOVERY_RULES, editableActions } from "../shared/rules";
+import { LIMIT_CODE } from "../shared/error";
 
 test("observed comparison checks saved and draft independently without running note actions", () => {
   const note = hookRuleSchema.parse({ id: "note", enabled: true, event: "completed", providers: ["*"], workspaceIds: ["workspace"],
@@ -39,6 +40,204 @@ const fallback = { ...DEFAULT_RECOVERY_RULES[0], id: "fallback", providers: ["*"
 const note = hookRuleSchema.parse({id: "note", enabled: true, event: "completed", providers: ["*"],
   actions: [{type: "note", text: "note"}]});
 const doneConfig = (tests?: Predicate[][]): HookConfig => ({rules: [], hookRules: [{ ...note, tests }], actionLists: []});
+
+test("permission samples enforce the tool-only response guard and keep omitted request details unknown", () => {
+  const response = hookRuleSchema.parse({
+    id: "deny-tool",
+    event: "permission",
+    providers: ["*"],
+    enabled: true,
+    actions: [{ type: "permission", decision: "deny" }],
+  });
+  const feedback = hookRuleSchema.parse({ ...note, event: "permission" });
+  const config = { rules: [], hookRules: [response, feedback], actionLists: [] };
+  const tool = { event: "permission", requestKind: "tool", hasTurn: false } as const;
+  assert.deepEqual(compareObservedRules(config, [], tool), {
+    state: "match", id: response.id, steps: ["permission"],
+  });
+  assert.deepEqual(compareObservedRules(config, [], { ...tool, requestKind: "plan" }), {
+    state: "match", id: feedback.id, steps: ["note"],
+  });
+  for (const field of ["request.hasOptions", "request.command"]) {
+    const restricted = hookRuleSchema.parse({
+      ...response,
+      tests: [[{ field, op: "not_exists", value: "" }]],
+    });
+    const draftConfig = { ...config, hookRules: [restricted, feedback] };
+    const comparison = compareObservedDraft({ savedConfig: config, draftConfig, templates: [], sample: tool });
+    assert.deepEqual(comparison.draft, { state: "unknown" });
+    assert.deepEqual(comparison.changes, []);
+  }
+});
+
+test("future reminders skip redacted regular expressions; turn presence needs no raw ID", () => {
+  const sample = { event: "slowTurn", hasTurn: true, waitMinutes: 5 } as const;
+  const wait = (value: number): Predicate => ({ field: "wait.minutes", op: "gte", value });
+  const reminder = { ...note, event: sample.event, tests: [[hiddenRegex, wait(10)]] };
+  const config = { rules: [], hookRules: [reminder], actionLists: [] };
+  assert.deepEqual(compareObservedRules(config, [], sample), { state: "none" });
+  for (const op of ["exists", "not_null", "is_null", "not_exists", "equal"] as const) {
+    reminder.tests = [[wait(5), { field: "turn.id", op, value: "private" }]];
+    const result = compareObservedRules(config, [], sample);
+    if (op === "equal") assert.deepEqual(result, { state: "due", rules: [], unknownIds: [note.id] });
+    else assert.equal(result.state, op === "exists" || op === "not_null" ? "due" : "none");
+  }
+});
+
+test("a redacted title can exhaust the regex budget shared by later reminders", () => {
+  const sample = { event: "slowTurn", provider: "codex", hasTurn: true, waitMinutes: 5 } as const;
+  const wait: Predicate = { field: "wait.minutes", op: "gte", value: 5 };
+  const reminder = { ...note, event: sample.event };
+  // A 3,500-character title of all "a"s exhausts the shared budget before the provider check.
+  const title = { ...hiddenRegex, value: ".".repeat(230) + "Z" };
+  const hookRules = [
+    { ...reminder, id: "title", tests: [[wait, title]] },
+    { ...reminder, id: "provider", tests: [[wait, regex]] },
+    { ...reminder, id: "known", tests: [[wait, yes], [wait, regex]] },
+  ];
+  assert.deepEqual(compareObservedRules({ rules: [], hookRules, actionLists: [] }, [], sample), {
+    state: "due",
+    rules: [{ id: "known", steps: ["note"] }],
+    unknownIds: ["title", "provider"],
+  });
+});
+
+test("indeterminate reminders do not hide known changes or imply a removed match", () => {
+  const sample = { event: "slowTurn", hasTurn: true, waitMinutes: 5 } as const;
+  const wait: Predicate = { field: "wait.minutes", op: "gte", value: 5 };
+  const known = { ...note, event: sample.event, tests: [[wait]] };
+  const other = { ...known, id: "other" };
+  const savedConfig = { rules: [], hookRules: [other, known], actionLists: [] };
+  for (const predicate of [hidden, hiddenRegex]) {
+    const draftConfig = { ...savedConfig, hookRules: [
+      { ...other, tests: [[predicate, wait]] },
+      { ...known, actions: [{ type: "note" as const, text: "changed privately" }] },
+    ] };
+    const comparison = compareObservedDraft({ savedConfig, draftConfig, templates: [], sample });
+    assert.deepEqual(comparison.draft, { state: "due", rules: [{ id: known.id, steps: ["note"] }], unknownIds: [other.id] });
+    assert.deepEqual(comparison.changes, [{ kind: "dueChanged", ruleId: known.id },
+      { kind: "parametersChanged", ruleId: known.id, step: 1 }]);
+    assert.doesNotMatch(JSON.stringify(comparison), /privately/);
+  }
+});
+
+for (const event of ["slowTurn", "slowRequest"] as const) {
+  test(`${event} compares all due reminders and reports changed actions without exposing values`, () => {
+    function reminder(minutes: number, text: string) {
+      const tests: Predicate[] = [{ field: "wait.minutes", op: "gte", value: minutes }];
+      if (event === "slowRequest") tests.push({ field: "request.kind", op: "equal", value: "tool" });
+      return hookRuleSchema.parse({
+        ...note,
+        event,
+        id: `wait-${minutes}`,
+        tests: [tests],
+        actions: [{ type: "note", text }],
+      });
+    }
+    const sample = {
+      event,
+      hasTurn: event === "slowTurn",
+      requestKind: event === "slowRequest" ? "tool" as const : undefined,
+      waitMinutes: 10,
+    };
+    const first = reminder(5, "private warning");
+    const second = reminder(10, "private escalation");
+    const later = reminder(15, "private follow-up");
+    const savedConfig = { rules: [], hookRules: [first, second, later], actionLists: [] };
+    const draftConfig = { ...savedConfig, hookRules: [reminder(5, "updated warning"), later] };
+    const comparison = compareObservedDraft({ savedConfig, draftConfig, templates: [], sample });
+    assert.deepEqual(comparison.saved, {
+      state: "due",
+      rules: [{ id: first.id, steps: ["note"] }, { id: second.id, steps: ["note"] }],
+    });
+    assert.deepEqual(comparison.draft, { state: "due", rules: [{ id: first.id, steps: ["note"] }] });
+    assert.deepEqual(comparison.changes, [
+      { kind: "dueChanged", ruleId: first.id },
+      { kind: "parametersChanged", ruleId: first.id, step: 1 },
+      { kind: "dueChanged", ruleId: second.id },
+    ]);
+    assert.deepEqual(compareObservedRules(savedConfig, [], { ...sample, waitMinutes: 0 }), { state: "none" });
+  });
+}
+
+test("observed draft reports the affected step without exposing private arguments or internal IDs", () => {
+  const savedConfig = doneConfig();
+  const draftConfig = doneConfig();
+  const [draftRule] = draftConfig.hookRules;
+  draftRule.actions = [{ type: "note", stepId: "edited", text: "private draft text" }];
+  const comparison = compareObservedDraft({ savedConfig, draftConfig, templates: [], sample: completed });
+  const match = { state: "match", id: note.id, steps: ["note"] };
+  assert.deepEqual(comparison, {
+    saved: match,
+    draft: match,
+    changes: [{ kind: "parametersChanged", step: 1 }],
+  });
+
+  const [noteAction] = note.actions;
+  const template = { id: "named-note", name: "Named note", action: noteAction };
+  draftRule.actions = [{ ...noteAction, stepId: "copied", shortcutId: template.id }];
+  const bound = compareObservedDraft({ savedConfig, draftConfig, templates: [template], sample: completed });
+  assert.deepEqual(bound.changes, []);
+});
+
+test("editing the default recovery rule preserves compact and the default completion mode", () => {
+  const [defaultRule] = DEFAULT_RECOVERY_RULES;
+  const savedConfig: HookConfig = { rules: [defaultRule], hookRules: [], actionLists: [] };
+  const actions = editableActions(defaultRule.actions);
+  for (const action of actions) {
+    if (action.type === "continue") action.completion = "turn_finished";
+  }
+  const edited = {
+    ...defaultRule,
+    displayName: "Renamed recovery",
+    actions,
+  };
+  const draftConfig = { ...savedConfig, rules: [edited] };
+  const sample = { ...failed, errorCode: LIMIT_CODE };
+  const comparison = compareObservedDraft({ savedConfig, draftConfig, templates: [], sample });
+  assert.equal(comparison.saved.state, "match");
+  assert.deepEqual(comparison.saved, comparison.draft);
+  assert.deepEqual(comparison.changes, []);
+});
+
+test("observed draft distinguishes changed order, new steps, removed steps and replacement actions", () => {
+  const first: HookAction = { type: "note", text: "first" };
+  const second: HookAction = { type: "note", text: "second" };
+  const prompt: HookAction = { type: "prompt", prompt: "private prompt" };
+  const config = (actions: HookAction[]): HookConfig => ({
+    rules: [],
+    hookRules: [{ ...note, workspaceIds: [completed.workspaceId], actions }],
+    actionLists: [],
+  });
+  const savedConfig = config([first, second]);
+  function compare(actions: HookAction[]) {
+    return compareObservedDraft({ savedConfig, draftConfig: config(actions), templates: [], sample: completed }).changes;
+  }
+  assert.deepEqual(compare([second, first]), [{ kind: "reordered" }]);
+  assert.deepEqual(compare([first, second, prompt]), [{ kind: "added", step: 3 }]);
+  assert.deepEqual(compare([first]), [{ kind: "removed", step: 2 }]);
+  assert.deepEqual(compare([first, prompt]), [{ kind: "typeChanged", step: 2 }]);
+});
+
+test("observed draft distinguishes a new shared chain reference from edits inside the same chain", () => {
+  function withSharedNote(actionListId: string, text: string): HookConfig {
+    const rule = { ...note, actions: [], actionListId };
+    const chain = {
+      id: actionListId,
+      name: "Shared notes",
+      revision: 1,
+      actions: [{ type: "note" as const, text }],
+    };
+    return { rules: [], hookRules: [rule], actionLists: [chain] };
+  }
+  const savedConfig = withSharedNote("saved-chain", "private note");
+  const compare = (draftConfig: HookConfig) =>
+    compareObservedDraft({ savedConfig, draftConfig, templates: [], sample: completed }).changes;
+  assert.deepEqual(compare(withSharedNote("other-chain", "private note")), [{ kind: "listChanged" }]);
+  assert.deepEqual(compare(withSharedNote("saved-chain", "edited note")), [{ kind: "parametersChanged", step: 1 }]);
+  assert.deepEqual(compare(doneConfig([[hidden]])), []);
+  assert.deepEqual(compare(doneConfig([[no]])), [{ kind: "ruleChanged" }]);
+});
 
 test("uses ordered three-valued short-circuiting and does not read redaction as absence", () => {
   const decide = (groups: Predicate[][]) => compareObservedRules(doneConfig(groups), [], completed).state;

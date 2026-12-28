@@ -2,7 +2,7 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Modal } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
 import { Platform, Text } from "react-native";
-import type { ActionTemplate } from "../shared/action-templates";
+import { resolveShortcutSettings, type ActionTemplate } from "../shared/action-templates";
 import type { RecoverySettings } from "../shared/contracts";
 import { hookEvents, type HookEvent } from "../shared/event-catalog";
 import { resolveFailure, type ActionList, type HookConfig, type HookRule, type Target } from "../shared/hook-actions";
@@ -15,7 +15,12 @@ import { ruleIdCollisionError } from "./hook-editor-state";
 import { ActionButton, EventForm, TimingPicker } from "./hook-settings";
 import { UiLocaleProvider, useI18n } from "./i18n";
 import { RuleBuilder } from "./rule-builder";
+import { checkDraftRules } from "./rule-checks";
+import { RuleWarnings } from "./rule-warnings";
 import {
+  applyEditedHookRuleToDraft,
+  applyEditedRuleToDraft,
+  editedRecoveryRule,
   inspectHookRuleEditConflict,
   inspectRuleEditConflict,
   isHookEditDirty,
@@ -33,6 +38,12 @@ import { editableShortcutSettings } from "./shortcut-settings";
 import { AlertBanner } from "./ui-primitives";
 
 type Theme = PluginSurfaceProps["theme"];
+
+function editorWarnings(config: HookConfig, templates: ActionTemplate[], candidate: RecoveryRule | HookRule) {
+  if (!candidate.enabled) return [];
+  return checkDraftRules(resolveShortcutSettings(config, templates).values).filter(issue =>
+    issue.ruleId === candidate.id || ("earlierId" in issue && issue.earlierId === candidate.id));
+}
 
 function RuleEditorModal({ title, theme, open, onClose, onBack, children }: {
   title: string;
@@ -107,6 +118,8 @@ export function EditRuleModal({
   const editConflict = editingRule
     ? inspectRuleEditConflict(editingRule, editableShortcutSettings(latestSettingsValues, templates), latestRevision)
     : null;
+  const candidate = editingRule && editedRecoveryRule(editingRule);
+  const proposal = editingRule && candidate ? applyEditedRuleToDraft(rulesDraft, editingRule, candidate) : null;
   const targetIndex = editingRule ? resolveEditTargetIndex(rulesDraft, editingRule) : -1;
   const pendingIssue = editingRule ? pendingRuleIssue(guard.pendingInputs, "failed", editingRule.rule.actions) : "";
   const submitError = [tx(pendingIssue), builtin(error || "")].filter(Boolean).join("\n");
@@ -137,7 +150,7 @@ export function EditRuleModal({
             />
           )}
         >
-          {editingRule && editConflict && (
+          {editingRule && candidate && editConflict && (
             <>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
                 {tx("修改条件和命中后的动作，确认后需点击“保存规则”生效。")}
@@ -150,12 +163,15 @@ export function EditRuleModal({
                     : tx("配置已在其他位置更新，当前编辑基于旧版本。当前保留你的本地输入；更新草稿后请核对差异并确认覆盖，才会覆盖外部修改。")}
               </AlertBanner>}
               <TimingPicker value="failed" choices={["failed"]} theme={theme} />
+              {proposal && <RuleWarnings theme={theme} warnings={editorWarnings({
+                rules: proposal.nextRules, hookRules, actionLists, targets,
+              }, templates, candidate)} />}
               <RuleBuilder
                 targets={targets}
                 templates={templates}
                 rule={editingRule.rule}
                 actionBinding={<ActionListBinding
-                  rule={editingRule.sourceListId ? { ...editingRule.rule, actions: [], actionListId: editingRule.sourceListId } : editingRule.rule}
+                  rule={candidate}
                   lists={actionLists}
                   templates={templates}
                   targets={targets}
@@ -258,6 +274,11 @@ export function NewRuleModal({
     ? pendingRuleIssue(guard.pendingInputs, newHook.event, draftActions(newHook, actionLists))
     : pendingRuleIssue(guard.pendingInputs, "failed", newFailureActions);
   const submitError = [tx(pendingIssue), builtin(error || "")].filter(Boolean).join("\n");
+  const candidate = newHook ?? newRuleDraft;
+  const proposed = newHook
+    ? { ...config, hookRules: [...hookRules, newHook] }
+    : { ...config, rules: newRuleDraft ? [...rulesDraft, newRuleDraft] : rulesDraft };
+  const warnings = candidate ? editorWarnings(proposed, templates, candidate) : [];
   return (
     <RuleEditorModal title={tx("新增规则")} theme={theme} open={newRuleDraft !== null} onClose={guard.requestClose}
       onBack={guard.showConfirm ? guard.keepEditing : guard.requestClose}>
@@ -291,6 +312,7 @@ export function NewRuleModal({
             </Text>
             <RulePresetPicker selectedId={selectedPresetId} theme={theme} compact={compact} disabled={saving} onApply={preset => { guard.clearPending(); onApplyPreset(preset); }} />
             {timingPicker}
+            <RuleWarnings warnings={warnings} theme={theme} />
             {blockedItems.map((issue, i) => (
               <AlertBanner key={i} tone="danger" theme={theme}
                 action={<ActionButton theme={theme} label={tx("移除失效项 {{p0}}", { p0: i + 1 })} onPress={() => onRemoveBlockedItem(i)} />}>
@@ -435,6 +457,9 @@ export function EditHookRuleModal({
                     : tx("配置已在其他位置更新，当前编辑基于旧版本。当前保留你的本地输入；更新草稿后请核对差异并确认覆盖，才会覆盖外部修改。")}
               </AlertBanner>}
               <TimingPicker value={editingHook.rule.event} choices={hookEvents} theme={theme} change={onChangeEvent} />
+              <RuleWarnings theme={theme} warnings={editorWarnings({
+                ...config, hookRules: applyEditedHookRuleToDraft(config.hookRules, editingHook, editingHook.rule).nextHookRules,
+              }, templates, editingHook.rule)} />
               <EventForm
                 templates={templates}
                 compact={compact}

@@ -7,6 +7,8 @@ async page => {
   const keys = ["paseo-recovery-h5-preview-v1", "paseo-action-templates-h5-preview-v1"];
   const url = page.url();
   const viewport = page.viewportSize();
+  const narrowViewport = { width: 390, height: 820 };
+  const desktopViewport = { width: 1200, height: 860 };
   const original = await page.evaluate(ks => ks.map(k => localStorage.getItem(k)), keys);
   const check = (ok, message) => { if (!ok) throw new Error(message); };
   const btn = (root, name) => root.getByRole("button", { name, exact: typeof name === "string" });
@@ -19,7 +21,7 @@ async page => {
 
   try {
     // 1. UX-10: Compact 44px touch targets & destructive delete separation
-    await page.setViewportSize({ width: 390, height: 820 });
+    await page.setViewportSize(narrowViewport);
     await page.evaluate(ks => {
       localStorage.setItem(ks[0], JSON.stringify({
         enabled: true,
@@ -77,7 +79,7 @@ async page => {
     results.push({ name: "UX-10: 紧凑态触控热区 >= 44×44 且拖拽手柄与危险删除按钮空间隔离", status: "passed" });
 
     // 2. UX-11: Tab 2 empty-state direct creation, demoted revision badges, & uniform ReadOnlyField radius
-    await page.setViewportSize({ width: 1200, height: 860 });
+    await page.setViewportSize(desktopViewport);
     await page.getByRole("radio", { name: /^动作与目标 / }).click();
 
     await btn(page, "＋ 登记 Webhook").click();
@@ -130,6 +132,83 @@ async page => {
     await btn(actionDialog, "放弃更改").click();
     await actionDialog.waitFor({ state: "hidden" });
     results.push({ name: "UX-11: Tab 2 空态直达创建表单、修订号降级为徽标、表单与只读框圆角收敛为 8px", status: "passed" });
+
+    // 3. UX-11: Structured ObservationPanel collapsible revision + EN i18n check
+    await page.setViewportSize(narrowViewport);
+    await page.evaluate(() => {
+      const now = Date.now();
+      window.__paseoPreviewRpc = async name => {
+        if (name !== "hooks.observe-rules") throw new Error("Unexpected RPC: " + name);
+        return {
+          state: "active",
+          windowId: "obs-ux11",
+          startedAt: now,
+          expiresAt: now + 60_000,
+          entries: [{
+            id: 99,
+            correlation: 7,
+            at: now,
+            event: "completed",
+            decision: "blocked",
+            ruleId: "alpha-rule",
+            revision: "abcdef1234567890",
+            reasonCode: "workspace-mismatch",
+            sample: { event: "completed", provider: "codex", workspaceId: "preview-workspace", hasTurn: true },
+          }],
+          samples: [{
+            id: 99,
+            correlation: 7,
+            at: now,
+            event: "completed",
+            decision: "blocked",
+            ruleId: "alpha-rule",
+            revision: "abcdef1234567890",
+            reasonCode: "workspace-mismatch",
+            sample: { event: "completed", provider: "codex", workspaceId: "preview-workspace", hasTurn: true },
+          }],
+        };
+      };
+    });
+    await page.getByRole("radio", { name: /^规则 / }).click();
+    await btn(page, "预览匹配").click();
+    const preview = page.getByRole("dialog", { name: "预览规则匹配", exact: true });
+    await preview.getByRole("radiogroup", { name: "预览模式" }).getByRole("radio", { name: "真实会话观察样本", exact: true }).click();
+    await btn(preview, /^当前宿主会话[:：]/).click();
+    await btn(preview.getByTestId("rule-select-options"), /Preview session/).click();
+    await btn(preview, "读取观察样本").click();
+    await btn(preview, /^观察样本（仅本会话）[:：]/).click();
+    await btn(preview.getByTestId("rule-select-options"), /轮次成功/).click();
+    const obsEntry = preview.getByTestId("observation-entry").first();
+    await obsEntry.waitFor();
+    check(!(await obsEntry.innerText()).includes("abcdef123456"), "12 位内部修订号默认应折叠在详情内");
+    const showDetails = btn(obsEntry, "详情");
+    await assertTouch(showDetails, "观察记录详情按钮");
+    await showDetails.click();
+    await obsEntry.getByText(/abcdef123456/).waitFor();
+    const hideDetails = btn(obsEntry, "收起详情");
+    await assertTouch(hideDetails, "观察记录收起详情按钮");
+    await hideDetails.click();
+    check(!(await obsEntry.innerText()).includes("abcdef123456"), "点击收起详情后应重新隐藏修订号");
+    await page.keyboard.press("Escape");
+    await preview.waitFor({ state: "hidden" });
+
+    // EN empty-state check
+    await page.setViewportSize(desktopViewport);
+    await page.evaluate(ks => {
+      localStorage.setItem(ks[0], JSON.stringify({ enabled: true, rules: [], hookRules: [], actionLists: [], targets: [] }));
+      localStorage.setItem(ks[1], JSON.stringify({ templates: [] }));
+    }, keys);
+    await page.goto(url.split("?")[0] + "?lang=en");
+    await page.getByRole("radio", { name: /^Actions & targets / }).click();
+    const enActionsText = await page.locator("main").innerText();
+    check(
+      enActionsText.includes("+ New action chain")
+        && enActionsText.includes("+ Register Webhook")
+        && enActionsText.includes("+ Register MCP server")
+        && !/[\u3400-\u9fff]/u.test(enActionsText),
+      `英文 Tab 2 空态存在未翻译中文: ${enActionsText.slice(0, 500)}`,
+    );
+    results.push({ name: "UX-11: ObservationPanel 结构化条目默认折叠 12 位修订号，英文空态无中文泄漏", status: "passed" });
     return results;
   } finally {
     await page.evaluate(({ ks, prev }) => {

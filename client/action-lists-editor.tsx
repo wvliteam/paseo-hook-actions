@@ -120,7 +120,7 @@ export function ActionListsModal({ open, initialCreate = false, config, template
             return <RuleCard key={list.id} theme={theme}>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
                 <Text style={{ color: theme.colors.foreground, fontSize: UI_FONT.title, fontWeight: "600" }}>{list.name}</Text>
-                <CountPill theme={theme}>r{list.revision}</CountPill>
+                <CountPill theme={theme}>{tx("修订 {{p0}}", { p0: list.revision })}</CountPill>
               </View>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: UI_FONT.helper }}>{list.id} · {list.actions.length} {tx("个步骤 ·")}{references.length} {tx("条规则引用")}</Text>
               {!!references.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{references.map(rule => rule.id).join("、")}</Text>}

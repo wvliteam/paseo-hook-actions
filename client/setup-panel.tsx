@@ -6,7 +6,7 @@ import type { HookRule } from "../shared/hook-actions";
 import { firstNoteRule, firstRuleText, setupHealthRpc } from "../shared/setup-health";
 import { ActionButton } from "./hook-settings";
 import { useI18n } from "./i18n";
-import { StatusPill } from "./ui-primitives";
+import { calibrateReadableColor, StatusPill } from "./ui-primitives";
 
 type Availability = "ready" | "partial" | "loading" | "unavailable";
 type Health = "unchecked" | "checking" | "on" | "off" | "unavailable" | "unknown";
@@ -27,9 +27,13 @@ export function SetupPanel({ theme, host, revisionKey, rules, actions, disabled,
   located?: { id: string; locate(): void };
 }) {
   const { tx } = useI18n();
-  const configurationNeedsAttention = rules !== "ready" || actions !== "ready";
+  // Loading is an expected transient state. Expand only when the loaded result
+  // needs user attention; otherwise the panel would open and close as requests settle.
+  const configurationNeedsAttention = [rules, actions].some(state => state === "partial" || state === "unavailable");
   const [show, setShow] = useState(configurationNeedsAttention);
   useEffect(() => {
+    // Loading is not an attention state. Synchronize only when the derived
+    // attention state changes, not for every loading/ready field transition.
     setShow(configurationNeedsAttention);
   }, [configurationNeedsAttention]);
   const [healthResult, setHealth] = useState<{ key: string; value: Health }>();
@@ -64,6 +68,14 @@ export function SetupPanel({ theme, host, revisionKey, rules, actions, disabled,
     }
   };
   const colors = theme.colors;
+  let healthColor = colors.foregroundMuted;
+  if (health === "on") {
+    healthColor = calibrateReadableColor(colors.statusSuccess, colors.surface0);
+  } else if (health === "off" || health === "checking") {
+    healthColor = calibrateReadableColor(colors.statusWarning, colors.surface0);
+  } else if (health === "unavailable" || health === "unknown") {
+    healthColor = calibrateReadableColor(colors.statusDanger, colors.surface0);
+  }
   const textStyle = { color: colors.foreground, fontSize: 13, lineHeight: 19 };
   const headingStyle = { ...textStyle, fontWeight: "600" as const };
   const mutedTextStyle = { ...textStyle, color: colors.foregroundMuted };
@@ -86,7 +98,7 @@ export function SetupPanel({ theme, host, revisionKey, rules, actions, disabled,
               minWidth: 160,
             }}>
               <Text style={{ ...textStyle, flexShrink: 1 }}>{host.label ? tx("Paseo 中的连接：{{p0}}", { p0: host.label }) : tx("无法确认当前连接的名称。")}</Text>
-              <Text accessibilityLiveRegion="polite" style={{ ...mutedTextStyle, flexShrink: 1 }}>{tx(healthMessage[health])}</Text>
+              <Text accessibilityLiveRegion="polite" style={{ color: healthColor, fontSize: 13, lineHeight: 19, flexShrink: 1 }}>{tx(healthMessage[health])}</Text>
             </View>
             {located && <ActionButton theme={theme} label={tx("定位首条规则：{{p0}}", { p0: located.id })} onPress={located.locate} />}
             <ActionButton theme={theme} label={tx(show ? "收起安装体检" : "打开安装体检")} onPress={() => setShow(!show)} />

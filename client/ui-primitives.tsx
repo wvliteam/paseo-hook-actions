@@ -52,6 +52,10 @@ export const UI_HEIGHT = {
   touch: 44,
 } as const;
 
+export function actionSizeForLayout(compactLayout = false) {
+  return compactLayout || Platform.OS !== "web" ? UI_HEIGHT.touch : UI_HEIGHT.compact;
+}
+
 export type ChoiceOption<Value extends string = string> = {
   value: Value;
   label: string;
@@ -62,12 +66,18 @@ export function isHovered(state: unknown): boolean {
   return !!state && typeof state === "object" && "hovered" in state && Boolean((state as { hovered?: boolean }).hovered);
 }
 
-export function UiButton({ label, onPress, theme, disabled = false, minHeight = UI_HEIGHT.compact, selected }: {
-  label: string; onPress(): void; theme: Theme; disabled?: boolean; minHeight?: number; selected?: boolean;
+export function UiButton({ label, accessibilityLabel, onPress, theme, disabled = false, minHeight = UI_HEIGHT.compact, selected }: {
+  label: string;
+  accessibilityLabel?: string;
+  onPress(): void;
+  theme: Theme;
+  disabled?: boolean;
+  minHeight?: number;
+  selected?: boolean;
 }) {
   const closeMenu = useCloseRuleMenu();
   const colors = theme.colors;
-  return <Pressable accessibilityRole="button"
+  return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel}
     {...(selected !== undefined ? { accessibilityState: { selected }, ...(Platform.OS === "web" ? { "aria-pressed": selected } : {}) } : {})}
     disabled={disabled} onPress={() => { closeMenu(); onPress(); }}
     style={state => {
@@ -106,6 +116,7 @@ export function Checkbox({
   checked,
   disabled = false,
   compact = false,
+  minHeight = UI_HEIGHT.touch,
   theme,
   onChange,
 }: {
@@ -115,6 +126,7 @@ export function Checkbox({
   checked: boolean;
   disabled?: boolean;
   compact?: boolean;
+  minHeight?: number;
   theme: Theme;
   onChange(checked: boolean): void;
 }) {
@@ -138,7 +150,7 @@ export function Checkbox({
         const hovered = isHovered(state);
         const backgroundColor = checked ? withAlpha(colors.accent, 0.06) : colors.surface0;
         return {
-          minHeight: compact ? UI_HEIGHT.compact : UI_HEIGHT.touch,
+          minHeight,
           flexDirection: "row",
           alignItems: "center",
           alignSelf: compact ? "flex-start" : "stretch",
@@ -309,6 +321,7 @@ export function SegmentedControl<Value extends string>({
   const colors = theme.colors;
   const navigation = variant === "navigation";
   const compactNavigation = navigation && fullWidth;
+  const optionHeight = actionSizeForLayout(fullWidth);
   const selectedText = navigation ? accentTextColor(theme) : colors.foreground;
   return (
     <View
@@ -359,7 +372,7 @@ export function SegmentedControl<Value extends string>({
                 borderBottomColor: selected ? selectedText : "transparent",
                 backgroundColor: surface,
               } : {
-                minHeight: UI_HEIGHT.compact,
+                minHeight: optionHeight,
                 borderRadius: UI_RADIUS.sm,
                 borderWidth: 1,
                 borderColor: selected ? colors.border : "transparent",

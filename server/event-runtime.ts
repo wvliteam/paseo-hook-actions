@@ -3,13 +3,13 @@ import { isCompactAction, isSessionUpdate, ruleInScope } from "../shared/rules";
 import { performSessionUpdate } from "./feedback";
 import { randomUUID } from "node:crypto";
 import { readFile, readdir, rm, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { types } from "node:util";
 import type { PaseoApi, PaseoAgent, AgentPermissionRequest, AgentPermissionResponse } from "./sdk-types";
 import type { PluginHookAgent, PluginHookEvents } from "@getpaseo/plugin/server";
 import type { RecoverySettings, RecoveryStatus } from "../shared/contracts";
 import { evaluateHookRule, eventFields, hookActions, selectHookRule } from "../shared/hook-actions";
-import { eventSpecificKeys, isObserverEvent, isRequestLaneEvent, projectFields, readField, requestFieldKeys, testPredicate, type Predicate, type HookEvent, type Facts } from "../shared/event-catalog";
+import { eventSpecificKeys, isObserverEvent, isRequestLaneEvent, projectFields, readField, reminderTimeMatches, requestFieldKeys, testPredicate, type Predicate, type HookEvent, type Facts } from "../shared/event-catalog";
 import { failedToolDetails, PERMISSION_FIELDS_VERSION } from "../shared/event-projection";
 import type { Controller } from "./controller";
 import { requestLane, type HookRunner } from "./hook-runner";
@@ -138,6 +138,7 @@ function waitBoundaries(group: Predicate[], event: Reminder["event"]) {
   return [...candidates].filter(ms => waits.every(test => testPredicate(test, { "wait.minutes": ms / 60_000 }, event)));
 }
 const EVENT_RETENTION_MS = 30 * 86400000;
+const REMINDER_RETRY_MS = 30_000;
 const OBSERVER_IO_TIMEOUT_MS = 15_000;
 const OBSERVER_LIST_MAX_PAGES = 100;
 const OBSERVER_REPLAY_MAX_PAGES = 40;
@@ -218,8 +219,7 @@ export class EventRuntime {
       }
       clearTimeout(this.settingsRetry);
       this.settingsRetry = undefined;
-      for (const timer of this.timers.values()) clearTimeout(timer);
-      this.timers.clear();
+      for (const key of this.waitingForOpen.keys()) this.clearReminderTimer(key);
       // Retry independently: one failed lane must not prevent observer restoration.
       const retries = Array.from(this.waitingForOpen, ([key, r]) => this.retryOpen(key, r));
       await Promise.all([this.restore(), Promise.allSettled(retries)]);
@@ -476,10 +476,30 @@ export class EventRuntime {
   }
   private async restore() {
     // Request retention runs independently during periodic maintenance.
-    await this.forEachReminder(async r => {
-      await this.enqueue(r.agent.id, async signal => { await this.schedule(r, true, signal); },
-        isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
+    await this.forEachReminder(async (r, path) => {
+      const lane = isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id;
+      await this.enqueue(r.agent.id, async signal => {
+        // Keep the current timer until the persisted reminder is readable again.
+        this.clearReminderTimer(path);
+        await this.schedule(r, true, signal);
+      }, lane);
     });
+  }
+  private async readPersistedReminder(path: string) {
+    let value: unknown;
+    try {
+      value = await readState<unknown>(path);
+    } catch (error) {
+      if (error instanceof SyntaxError) throw error;
+      console.warn("Unable to read persisted hook reminder", { file: basename(path) });
+      return "unavailable" as const;
+    }
+    if (value === undefined) return;
+    if (isReminder(value)) {
+      const expected = this.reminderPath(value.agent.id, value.event, value.id, value.openId);
+      if (expected === path) return value;
+    }
+    console.error("Skipped invalid persisted hook reminder", { file: basename(path) });
   }
   private async forEachReminder(visit: (r: Reminder, path: string) => Promise<void>) {
     const dir = join(this.directory, "reminders");
@@ -488,13 +508,8 @@ export class EventRuntime {
     for (const name of names.filter(n => n.endsWith(".json"))) {
       const path = join(dir, name);
       try {
-        const value = await readState<unknown>(path);
-        if (value === undefined) continue;
-        if (!isReminder(value) || this.reminderPath(value.agent.id, value.event, value.id, value.openId) !== path) {
-          console.error("Skipped invalid persisted hook reminder", { file: name });
-          continue;
-        }
-        await visit(value, path);
+        const reminder = await this.readPersistedReminder(path);
+        if (reminder && reminder !== "unavailable") await visit(reminder, path);
       } catch {
         // A damaged record or an unlink failure must not block unrelated records or events.
         console.error("Unable to process persisted hook reminder", { file: name });
@@ -505,14 +520,17 @@ export class EventRuntime {
     const identity = openId === undefined ? [agent, event, id] : [agent, event, id, openId];
     return join(this.directory, "reminders", hash(JSON.stringify(identity)) + ".json");
   }
+  private clearReminderTimer(key: string) {
+    clearTimeout(this.timers.get(key));
+    this.timers.delete(key);
+  }
   private async forget(path: string) {
-    clearTimeout(this.timers.get(path)); this.timers.delete(path);
+    this.clearReminderTimer(path);
     await rm(path, { force: true });
   }
   private cancelOpenRetry(key: string) {
     if (!this.waitingForOpen.delete(key)) return;
-    clearTimeout(this.timers.get(key));
-    this.timers.delete(key);
+    this.clearReminderTimer(key);
   }
   private cancelOpenRetries(agentId: string) {
     for (const [key, { reminder }] of this.waitingForOpen) if (reminder.agent.id === agentId) this.cancelOpenRetry(key);
@@ -558,10 +576,14 @@ export class EventRuntime {
         this.timers.delete(path);
         if (!existing) { void this.retryOpen(key, pending); return; }
         void this.enqueue(r.agent.id, async retrySignal => {
-          const stored = await readState<unknown>(path);
-          if (isReminder(stored)) await this.schedule(stored, true, retrySignal);
+          const stored = await this.readPersistedReminder(path);
+          if (stored === "unavailable") {
+            if (!retrySignal.aborted) retry();
+            return;
+          }
+          if (stored) await this.schedule(stored, true, retrySignal);
         }, isRequestLaneEvent(r.event) ? requestLane(r.agent.id, r.id) : r.agent.id);
-      }, 30000);
+      }, REMINDER_RETRY_MS);
       timer.unref(); this.timers.set(path, timer);
     };
     if (generation === null) {
@@ -615,7 +637,8 @@ export class EventRuntime {
       return;
     }
     if (this.timers.has(path)) return;
-    const stored = await readState<Reminder>(path);
+    const stored = existing ? await this.readPersistedReminder(path) : await readState<Reminder>(path);
+    if (stored === "unavailable") return "deferred";
     if (existing && !stored) return;
     const state: Reminder = stored ?? { ...r, openId, agent: { id: r.agent.id, background: r.agent.background } };
     const eligible = (config: RecoverySettings) => config.enabled ? config.hookRules.filter(rule => rule.enabled && rule.event === r.event && !state.fired?.includes(rule.id)) : [];
@@ -636,22 +659,33 @@ export class EventRuntime {
     if (!stillCurrent()) return;
     if (!existing) await writeAtomic(path, state);
     let reportedBudgetRule: string | undefined;
-    const arm = (after: number, sameSample?: number) => {
+    const arm = (after: number, sameSample?: { elapsed: number; ticket?: ObservationTicket }) => {
       if (!stillCurrent()) return;
       const timer = setTimeout(() => {
         if (this.timers.get(path) !== timer) return;
         this.timers.delete(path);
         // Measure before queue and host I/O. A sibling due at this instant
         // keeps the same time sample but must recheck liveness and generation.
-        const elapsed = sameSample ?? Date.now() - state.start;
+        const elapsed = sameSample?.elapsed ?? Date.now() - state.start;
         void this.enqueue(r.agent.id, async signal => {
-          if (!await readState(path)) return;
+          const reminder = await this.readPersistedReminder(path);
+          if (!reminder || signal.aborted) return;
+          if (reminder === "unavailable") {
+            arm(REMINDER_RETRY_MS);
+            return;
+          }
           const observed = await this.currentOpenGeneration(r.agent.id);
-          if (observed === null) { arm(30000); return; }
+          if (observed === null) {
+            arm(REMINDER_RETRY_MS);
+            return;
+          }
           if (observed?.id !== currentOpenId) { await this.forget(path); return; }
           const observerSignal = this.observerSignal(signal);
           const current = await this.reminderSettings(observerSignal);
-          if (!current) { if (!signal.aborted) arm(30000); return; }
+          if (!current) {
+            if (!signal.aborted) arm(REMINDER_RETRY_MS);
+            return;
+          }
           if (!current.enabled) { await this.forget(path); return; }
           let snapshot: PaseoAgent;
           try {
@@ -664,7 +698,7 @@ export class EventRuntime {
               await this.forget(path);
               return;
             }
-            if (!signal.aborted) arm(30000);
+            if (!signal.aborted) arm(REMINDER_RETRY_MS);
             return;
           }
           const pending = r.event === "slowTurn" ? snapshot.activeTurn?.turnId === r.id : snapshot.pendingPermissions.some(p => p.id === r.id);
@@ -678,10 +712,14 @@ export class EventRuntime {
             arm(Math.min(1000, Math.max(10, Math.min(...remaining)))); return;
           }
           const fields = { ...eventFields(agent), ...facts };
-          // A later threshold cannot match yet, irrespective of any regex
-          // predicate preceding the cheap time test inside its condition group.
-          const candidates = eligible(current).filter(rule => !rule.tests?.length ||
-            rule.tests.some(group => group.every(test => test.field !== "wait.minutes" || testPredicate(test, fields, r.event))));
+          const candidates = eligible(current).filter(rule => reminderTimeMatches(rule.tests, fields, r.event));
+          const observation = this.controller.observation;
+          let ticket: ObservationTicket | undefined;
+          if (candidates.length && !agent.background) {
+            // Keep simultaneous decisions on the original sample, even when
+            // observation was off or restarted between sibling deliveries.
+            ticket = sameSample ? sameSample.ticket : observation.reminder(agent, r.event, facts);
+          }
           const budget = new RegexWorkBudget();
           let budgetRule: string | undefined;
           // Slow reminders are independently eligible escalation entries.
@@ -699,22 +737,38 @@ export class EventRuntime {
             // Stable per-request/turn AND per-rule identity permits escalation and survives reloads.
             const latest = await this.currentOpenGeneration(r.agent.id);
             if (signal.aborted || !stillCurrent()) return;
-            if (latest === null) { arm(30000); return; }
+            if (latest === null) {
+              arm(REMINDER_RETRY_MS);
+              return;
+            }
             if (latest?.id !== currentOpenId) { await this.forget(path); return; }
-            await this.dispatch(r.event, agent, JSON.stringify([r.id, winner.id]), facts, signal, winner.id);
+            const delivery = await this.dispatch(r.event, agent, JSON.stringify([r.id, winner.id]), facts, signal,
+              { ruleId: winner.id, origin: { ticket } });
             if (signal.aborted) return;
+            if (delivery === "settings-unavailable") {
+              console.warn("Unable to read settings for due reminder, will retry", { event: r.event, agentId: r.agent.id });
+              arm(REMINDER_RETRY_MS);
+              return;
+            }
             state.fired = [...(state.fired ?? []), winner.id];
             await writeAtomic(path, state);
+          } else if (budgetRule) {
+            observation.recordFor(ticket, "budget-exhausted");
+          } else if (!sameSample) {
+            observation.recordFor(ticket, "no-match");
           }
           if (signal.aborted) return;
           // Recheck still-due siblings on a new, fully fenced sample; do not
           // run a second regex selection merely to decide whether to arm it.
-          if (winner && winnerIndex + 1 < candidates.length) { arm(1, elapsed); return; }
+          if (winner && winnerIndex + 1 < candidates.length) {
+            arm(1, { elapsed, ticket });
+            return;
+          }
           const next = Math.min(...thresholds(current).filter(ms => ms > elapsed));
           if (budgetRule) {
             // If no sibling remains due, retain the unconfirmed reminder with
             // backoff instead of retrying the same expensive condition at 1ms.
-            arm(Number.isFinite(next) ? Math.max(1000, state.start + next - Date.now()) : 30000);
+            arm(Number.isFinite(next) ? Math.max(1000, state.start + next - Date.now()) : REMINDER_RETRY_MS);
             return;
           }
           if (Number.isFinite(next)) arm(state.start + next - Date.now());
@@ -725,8 +779,15 @@ export class EventRuntime {
     };
     arm(state.start + Math.min(...initial) - Date.now());
   }
-  private dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, facts: Facts, parentSignal?: AbortSignal, ruleId?: string, initialRequestVersion?: string, compactReservation?: () => void, origin?: { ticket?: ObservationTicket }) {
+  private dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, facts: Facts, parentSignal?: AbortSignal,
+    options: {
+      ruleId?: string;
+      initialRequestVersion?: string;
+      compactReservation?: () => void;
+      origin?: { ticket?: ObservationTicket };
+    } = {}) {
     if (parentSignal?.aborted || this.lifetime.signal.aborted) return Promise.resolve();
+    const { ruleId, initialRequestVersion, compactReservation, origin } = options;
     let noteOrdinal = 0;
     return this.runner.dispatch(event, agent, identity, facts, async (action, delivery, config, laneSignal, beforePermission, startSubmissionTimer) => {
       const signal = this.observerSignal(parentSignal ? observerAbort.any([parentSignal, laneSignal]) : laneSignal);
@@ -828,11 +889,10 @@ export class EventRuntime {
       return;
     }
     const safeAgent = safeEvent.agent;
-    // The original request path is unchanged; only the observation checks that
-    // the projected source has a valid agent identifier before touching state.
-    const ticket = typeof safeAgent?.id === "string"
-      ? observation.begin(safeAgent.id, "permission", safeAgent.background ? "background" : "received") : undefined;
     const captured = captureRequest(safeEvent.request);
+    const observedFacts = captured && !safeAgent?.background && observation.isActive(safeAgent?.id)
+      ? requestFacts(captured.request) : undefined;
+    const ticket = observation.permission(safeAgent, observedFacts);
     if (!captured) {
       observation.recordFor(ticket, "blocked", { reasonCode: "permission-request-invalid" });
       return;
@@ -852,14 +912,17 @@ export class EventRuntime {
         observation.recordFor(ticket, "deduplicated");
         return;
       }
-      const facts = requestFacts(request);
+      const facts = observedFacts ?? requestFacts(request);
       if (config) await writeAtomic(path, { agentId: agent.id, requestId, done: false, facts });
       const scheduled = await this.schedule({ agent, event: "slowRequest", id: requestId, start, facts }, false, signal, openAtArrival, !config);
       if (!config || scheduled === "deferred") {
         observation.recordFor(ticket, "deferred", { reasonCode: config ? "permission-schedule-deferred" : "settings-unavailable" });
         return;
       }
-      await this.dispatch("permission", agent, requestId, facts, signal, undefined, captured.requestVersion, undefined, { ticket });
+      await this.dispatch("permission", agent, requestId, facts, signal, {
+        initialRequestVersion: captured.requestVersion,
+        origin: { ticket },
+      });
     }, requestLane(safeEvent.agent.id, requestId));
   }
   private requestPath(agent: string, id: string) { return join(this.directory, "requests", hash(JSON.stringify([agent,id])) + ".json"); }
@@ -1066,7 +1129,7 @@ export class EventRuntime {
         const next = { agentId: agent.id, rule: rule.id, id: randomUUID() };
         await writeAtomic(crossingPath, next);
         crossing = next;
-        await this.dispatch("contextHigh", asHookAgent(snapshot), next.id, facts, signal, undefined, undefined, reservation);
+        await this.dispatch("contextHigh", asHookAgent(snapshot), next.id, facts, signal, { compactReservation: reservation });
       } finally { reservation?.(); }
     };
     const onUpdate = sdk.subscribe(update => {

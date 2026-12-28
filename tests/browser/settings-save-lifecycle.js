@@ -34,7 +34,7 @@ async page => {
   const checked = rule => rule.getAttribute("aria-checked");
   const waitForCalls = count => page.waitForFunction(expected => window.saveLifecycle.calls.length === expected, count);
   const calls = () => page.evaluate(() => window.saveLifecycle.calls);
-  const transition = name => page.evaluate(name => window.saveLifecycle[name](), name);
+  const transition = (name, value) => page.evaluate(([name, value]) => window.saveLifecycle[name](value), [name, value]);
   const settle = (index, ok, remoteChange = false) =>
     page.evaluate(([index, ok, remoteChange]) => window.saveLifecycle.settle(index, ok, remoteChange), [index, ok, remoteChange]);
   const master = page.getByRole("switch", { name: "启用自动规则", exact: true });
@@ -99,6 +99,14 @@ async page => {
         remoteEditInPlace() {
           first.values.rules[1].opaqueFields.values[3].name = "远端高版本字段";
           first.revision = "first-r1";
+          refresh();
+        },
+        bumpRevision() {
+          first.revision = "first-r1";
+          refresh();
+        },
+        libraryRevision(revision) {
+          host.library.revision = revision;
           refresh();
         },
         switchHost() {
@@ -536,6 +544,53 @@ async page => {
         "就近重试应使用同一修订和草稿载荷");
       await settle(1, true);
       await nearby.last().waitFor({ state: "hidden" });
+    });
+    await run("H5 模拟原生顶部草稿栏覆盖所有分区且触控入口不少于 44pt", async () => {
+      await boot({ simulateNative: true });
+      await button("编辑规则列表").click();
+      await toggle("native-1").click();
+      const top = page.getByTestId("top-draft-bar");
+      await top.waitFor();
+      check(await top.getByText("1 处更改未保存", { exact: true }).count() === 1, "原生顶栏应显示跨分区草稿计数");
+      for (const name of ["放弃（快捷入口）", "保存规则"]) {
+        const rect = await top.getByRole("button", { name, exact: true }).boundingBox();
+        check(!!rect && rect.height >= 43.5, `${name} 原生顶栏触控区小于 44pt: ${JSON.stringify(rect)}`);
+      }
+      await page.getByRole("radio", { name: /^动作与目标/ }).click();
+      check(await top.isVisible() && await top.getByText("1 处更改未保存", { exact: true }).count() === 1,
+        "切换到动作与目标后顶栏必须仍展示同一规则草稿");
+      await page.getByRole("radio", { name: "执行保护", exact: true }).click();
+      check(await top.isVisible(), "切换到执行保护后顶栏必须仍可达");
+      await page.getByRole("radio", { name: /^规则/ }).click();
+      await transition("bumpRevision");
+      const review = top.getByRole("button", { name: "核对覆盖", exact: true });
+      await review.waitFor();
+      check(await top.getByRole("button", { name: "保存规则", exact: true }).isDisabled(), "冲突时原生顶栏普通保存必须锁定");
+      await review.click();
+      const dialog = page.getByRole("dialog", { name: "核对冲突并确认覆盖" });
+      await dialog.waitFor();
+      await button("取消", dialog).click();
+      check(await top.isVisible() && await undo.isEnabled(), "取消核对不得丢弃顶栏草稿或撤销历史");
+    });
+    await run("动作库基线变化会撤销已核对状态并要求重新核对", async () => {
+      await boot();
+      await button("编辑规则列表").click();
+      await toggle("save-a").click();
+      await transition("remoteEditInPlace");
+      await button("核对差异并覆盖…").click();
+      const dialog = page.getByRole("dialog", { name: "核对冲突并确认覆盖" });
+      const confirm = button("确认覆盖并保存", dialog);
+      check(await confirm.isEnabled(), "首次打开时应可确认基线修订");
+      await transition("libraryRevision", 2);
+      await dialog.getByText(/远端配置在确认前已再次更新/).waitFor();
+      check(await confirm.isDisabled() && (await calls()).length === 0,
+        "动作库基线变化后必须撤销确认，且不得隐式写入");
+      await button("已核对最新差异", dialog).click();
+      check(await confirm.isEnabled() && (await calls()).length === 0,
+        "显式重新核对后才允许确认，核对本身不写入");
+      await button("取消", dialog).click();
+      check(await undo.isEnabled() && await checked(toggle("save-a")) === "false",
+        "取消重新核对应保留本地草稿和 Undo");
     });
     return results;
   } finally {

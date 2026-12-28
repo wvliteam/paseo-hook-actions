@@ -144,9 +144,10 @@ export const phaseLabels: Record<Phase, string> = {
   uncertain: "结果尚未确认，未自动重发", tripped: "已触发恢复限制，自动恢复已停止",
 };
 
+export const MAX_HISTORY_PAGE_SIZE = 200;
 export const historyRpc = defineRpc({
   name: "hooks.history",
-  input: input.extend({ limit: z.number().int().min(1).max(200).optional() }),
+  input: input.extend({ limit: z.number().int().min(1).max(MAX_HISTORY_PAGE_SIZE).optional() }),
   output: z.array(executionSchema),
 });
 export const historyPageSchema = z.object({
@@ -158,7 +159,7 @@ export type HistoryPage = z.infer<typeof historyPageSchema>;
 export const historyPageRpc = defineRpc({
   name: "hooks.history-page",
   input: input.extend({
-    limit: z.number().int().min(1).max(200).optional(),
+    limit: z.number().int().min(1).max(MAX_HISTORY_PAGE_SIZE).optional(),
     cursor: z.string().min(1).max(2048).optional(),
     rebuild: z.boolean().optional(),
     filter: historyFilterSchema.optional(),

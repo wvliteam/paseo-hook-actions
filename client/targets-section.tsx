@@ -92,7 +92,7 @@ export function ActionListsSection({
                         <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: UI_FONT.body, fontWeight: "600" }}>
                           {list.name}
                         </Text>
-                        <CountPill theme={theme}>r{list.revision}</CountPill>
+                        <CountPill theme={theme}>{tx("修订 {{p0}}", { p0: list.revision })}</CountPill>
                       </View>
                       <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: UI_FONT.helper }}>
                         {list.id} · {list.actions.length} {tx("个步骤 ·")}{refs.length} {tx("条规则引用")}

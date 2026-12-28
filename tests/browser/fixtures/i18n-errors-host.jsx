@@ -3,12 +3,14 @@ import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
 import { Platform } from "react-native";
 import { RecoverySettingsScreen } from "../../../client/settings";
+import { SetupPanel } from "../../../client/setup-panel";
 import { ActionTemplatePanel } from "../../../client/action-template-panel";
 import { RecoveryRow } from "../../../client/status";
 import { EventForm, TimingPicker } from "../../../client/hook-settings";
 import { TargetConnectionEditor } from "../../../client/target-connection-editor";
 import { UiLocaleProvider } from "../../../client/i18n";
 import { RuleEditorScroll } from "../../../client/rule-select";
+import { contrastRatio } from "../../../client/theme-contrast";
 import { recoveryCatalog } from "../../../shared/contracts";
 import { templateLibrarySchema } from "../../../shared/action-templates";
 
@@ -18,7 +20,11 @@ export const useWorkspaces = () => [];
 export const useAgents = () => [];
 export const useWorkspace = () => null;
 export const useAgent = () => null;
-export const useRpc = () => async () => {
+export const useRpc = contract => async () => {
+  if (contract.name === "setup.health" && host.setupResult) {
+    if (host.setupError) throw new Error(host.raw || "fixture setup health unavailable");
+    return host.setupResult;
+  }
   if (host.webhookResult) return host.webhookResult;
   throw new Error(host.raw);
 };
@@ -52,12 +58,30 @@ const theme = { colors: {
   foreground: "#111", foregroundMuted: "#666", accent: "#2563eb", accentForeground: "#fff",
   statusSuccess: "#16a34a", statusWarning: "#a65d00", statusDanger: "#dc2626",
 } };
+const setupTheme = {
+  ...theme,
+  colors: { ...theme.colors, statusDanger: "#f87171" },
+};
 const layout = { compact: false };
 const ready = values => ({ status: "ready", values, revision: "1", saving: false, saveError: null,
   async save() { return true; }, async reset() { return true; }, async reload() {} });
+const SetupFixture = ({ rules, actions }) => (
+  <div data-testid="setup-fixture" style={{ backgroundColor: setupTheme.colors.surface0 }}>
+    <SetupPanel
+      theme={setupTheme}
+      host={{ id: "fixture-host", label: "Fixture host" }}
+      revisionKey="setup-r1"
+      rules={rules}
+      actions={actions}
+      disabled
+    />
+  </div>
+);
 
 export const host = {
   raw: "", recovery: null, library: null, sequence: 0, scene: null, locale: "zh-CN", webhookResult: null, resetModalLocale: false,
+  setupResult: null, setupError: false,
+  contrastRatio,
   // Simulate a platform branch in this page only; this is not a native renderer.
   simulateSettingsPlatform(platform) { Platform.OS = platform; },
   setLanguage(locale) {
@@ -103,6 +127,10 @@ export const host = {
         <TimingPicker value="completed" choices={["completed", "canceled"]} theme={theme} change={() => {}} />
         <EventForm rule={rule} config={{ ...this.recovery.values, hookRules: [rule] }} theme={theme} compact={false} templates={[]} currentHookIndex={0} change={() => {}} />
       </RuleEditorScroll>;
+    } else if (kind === "setup-panel") {
+      this.setupResult = { effective: "ready", enabled: false };
+      this.setupError = false;
+      scene = <SetupFixture rules="loading" actions="loading" />;
     } else {
       const data = kind === "timeline-recovery" ? { agentId: "A", incidentId: "", phase: "paused", reason: raw, updatedAt: 1 }
         : { executionId: "run", state: "failed", step: raw, summary: raw, updatedAt: 1 };
@@ -111,5 +139,9 @@ export const host = {
     this.scene = scene;
     this.sequence++;
     this.setLanguage(locale);
+  },
+  updateSetupAvailability(rules, actions) {
+    this.scene = <SetupFixture rules={rules} actions={actions} />;
+    this.setLanguage(this.locale);
   },
 };

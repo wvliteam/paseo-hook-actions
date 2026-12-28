@@ -121,7 +121,8 @@ export function recoveryFromEvent(rule: HookRule, lists: ActionList[]) {
     return false;
   });
   if (rule.actionListId && (!list || actions.length !== source.length)) {
-    blocked.push(`共享动作链 ${rule.actionListId}${list ? " · 修订 " + list.revision : ""} 无法原样用于失败恢复。移除此引用后，适用步骤将独立保存在当前规则中。`);
+    const chain = list ? `${list.id} · 修订 ${list.revision}` : rule.actionListId;
+    blocked.push(`共享动作链 ${chain} 无法原样用于失败恢复。移除此引用后，适用步骤将独立保存在当前规则中。`);
   }
   const retainList = !!list && actions.length === source.length;
   return { rule: { ...failureScope(rule, groups), trigger: { errorCodes: [], messageContains: [] }, actionListId: retainList ? list.id : undefined,

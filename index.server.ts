@@ -12,10 +12,12 @@ import { observeRulesRpc } from "./shared/rule-observation";
 import { actionTemplates } from "./shared/action-templates";
 import { createSettingsCoordinator } from "./server/settings-state";
 import { registerSetupHealth } from "./server/setup-health";
+import { ruleVersions } from "./shared/rule-versions";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(preferences);
   const library = server.registerSettings(actionTemplates);
+  server.registerSettings(ruleVersions);
   const home = resolve(process.env.PASEO_HOME ?? join(homedir(), ".paseo"));
   const store = new Store(join(home, "plugin-data", PLUGIN_ID));
   const settingsState = createSettingsCoordinator(settings, library);

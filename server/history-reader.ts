@@ -6,7 +6,7 @@ import {
   historyFacets, historyFacetsSchema, matchesHistoryFacets, matchesHistoryFilter, matchesHistoryTime,
   type HistoryFacets, type HistoryFilter,
 } from "../shared/history-filter";
-import type { HistoryPage } from "../shared/contracts";
+import { MAX_HISTORY_PAGE_SIZE, type HistoryPage } from "../shared/contracts";
 import { hash, recoveryHistoryEntry, Store, terminal, writeAtomic } from "./store";
 import { readJson } from "./prompt-tracker";
 
@@ -16,7 +16,7 @@ const HISTORY_STAT_BATCH_SIZE = 32;
 const HISTORY_READ_BATCH_SIZE = 20;
 const MAX_CACHED_HISTORY_DIRS = 512;
 // One maximum page plus the lookahead row. Keep fingerprints and facets for all files.
-const MAX_RECORDS_PER_DIRECTORY = 201;
+const MAX_RECORDS_PER_DIRECTORY = MAX_HISTORY_PAGE_SIZE + 1;
 
 type FileFingerprint = {
   mtimeMs: number;
@@ -119,7 +119,7 @@ export class HistoryReader {
     private readRecordFile: (path: string) => Promise<unknown> = readJson) {}
   private clampHistoryLimit(limit = 20) {
     if (typeof limit !== "number" || !Number.isFinite(limit)) return 20;
-    return Math.min(200, Math.max(1, Math.trunc(limit)));
+    return Math.min(MAX_HISTORY_PAGE_SIZE, Math.max(1, Math.trunc(limit)));
   }
   historyIndexPath(directory: string) {
     return join(this.store.directory, HISTORY_INDEX_DIR, `${hash(directory)}.json`);

@@ -13,6 +13,7 @@ import type { Execution } from "../shared/hook-actions";
 import { CUSTOM_METADATA_PREFIX, CUSTOM_STATUS_KEY } from "../shared/plugin-id";
 import { PLUGIN_ID, STATUS_KEY, settingsSchema, type HistoryPage } from "../shared/contracts";
 import { actionTemplates } from "../shared/action-templates";
+import { exportRulesConfigJson } from "../client/rule-import-export";
 import { observeRulesRpc, type ObservationState } from "../shared/rule-observation";
 import { setupHealthRpc } from "../shared/setup-health";
 import { metadataNoteDelivered, stopOnClose } from "./smoke-helpers";
@@ -83,6 +84,25 @@ try {
   assert.equal(repeatedWindow.windowId, observationWindow.windowId);
 
   const saved = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string; values: unknown };
+  const readVersions = () => daemon.invokePluginRpc(PLUGIN_ID, "settings.rule-versions.read", {}) as Promise<{
+    revision: string;
+    values: unknown;
+  }>;
+  const initialVersions = await readVersions();
+  assert.deepEqual(initialVersions.values, { versions: [] });
+  const snapshot = {
+    name: "Initial recovery",
+    createdAt: Date.now(),
+    json: exportRulesConfigJson(settingsSchema.parse(saved.values)),
+  };
+  const archived = { versions: [snapshot] };
+  const archiveResult = await daemon.invokePluginRpc(PLUGIN_ID, "settings.rule-versions.write", {
+    revision: initialVersions.revision,
+    values: archived,
+  }) as { status: string };
+  assert.equal(archiveResult.status, "saved");
+  assert.deepEqual((await readVersions()).values, archived);
+  assert.deepEqual(await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}), saved);
   const library = await daemon.invokePluginRpc(PLUGIN_ID, "settings.action-templates.read", {}) as { revision: string; values: unknown };
   assert.deepEqual(library.values, { definitionVersion: 1, templates: [] });
   const templates = [

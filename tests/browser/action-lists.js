@@ -34,8 +34,10 @@ async page => {
     await button(manager, "＋ 添加动作").click();
     await button(manager.getByTestId("rule-select-options"), "内置 · 添加时间线备注").click();
     await button(manager, "应用动作链").click();
+    await manager.getByText("修订 1", { exact: true }).waitFor();
     await button(manager, "完成动作链管理").click();
     await save();
+    await page.getByText("修订 1", { exact: true }).waitFor();
     let stored = await saved();
     check(stored.actionLists[0].revision === 1 && stored.actionLists[0].actions.length === 2, "创建有序动作链未持久化");
     results.push({ name: "在真实表单创建两步共享动作链并通过规则保存边界持久化", status: "passed" });
@@ -44,7 +46,10 @@ async page => {
     await button(page, "编辑规则列表").click();
     await button(page, "编辑规则 browser-failure").click();
     const editFailure = dialog("编辑规则");
-    await pick(editFailure, "执行步骤来源", "共享链浏览器");
+    await button(editFailure, /^执行步骤来源[:：]/).click();
+    const options = editFailure.getByTestId("rule-select-options");
+    await options.getByText("browser-shared · 修订 1", { exact: true }).waitFor();
+    await button(options, "共享链浏览器").click();
     await button(editFailure, "更新草稿").click();
     await button(page, "编辑规则 browser-hook").click();
     const events = dialog("编辑事件规则");
