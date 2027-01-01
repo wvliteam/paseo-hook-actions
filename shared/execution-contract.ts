@@ -6,7 +6,7 @@ import { templateSpec, type ValueSpec } from "./value-spec";
 import type { HookAction, HookRule } from "./hook-actions";
 import { stepIdentity, type RecoveryRule } from "./rules";
 
-export const completionSchema = z.enum(["accepted", "turn_finished", "compaction_settled", "request_submitted", "acknowledged", "startup_returned"]);
+export const completionSchema = z.enum(["accepted", "turn_finished", "compaction_settled", "request_submitted", "decision_generated", "acknowledged", "startup_returned"]);
 export const contractSnapshotSchema = z.object({
   definitionVersion: z.number().int().positive(), hook: z.string(), agentId: z.string(), eventId: z.string().nullable(),
   provider: z.string().optional(), workspaceId: z.string().nullable().optional(),
@@ -17,7 +17,7 @@ export const contractSnapshotSchema = z.object({
     fieldInputs: z.array(z.string()) })),
 });
 
-function parameterFields(action: HookAction) {
+export function parameterFields(action: HookAction) {
   const specs: ValueSpec[] = Object.values(("params" in action && action.params) || {});
   if (action.type === "metadata.set") specs.push(...Object.values(action.patch));
   if ("substitute" in action && action.substitute) {

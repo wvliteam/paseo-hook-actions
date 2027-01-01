@@ -485,9 +485,10 @@ export function TargetConnectionEditor({ target, theme, change, rawFields }: {
               change={(body, text) => change({ body: body as Target["body"] }, { field: "body", text })} />}
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{bodyFormat === "text"
           ? tx("留空发送通知正文。")
-          : bodyFormat === "form"
-            ? tx("留空发送 text、event、agentId、deliveryId。表单填写扁平 JSON 对象；数组值发送为同名的多个字段。")
-            : tx("留空发送 text、event、agentId、deliveryId。")} {tx("自定义请求体的字符串值仅支持")}{"{{text}}、{{event}}、{{agentId}}、{{deliveryId}}"}{tx("；仅替换一次。事件字段请先在通知正文中组合。")}</Text>
+          : tx("留空发送 text、event、deliveryId，以及会话事件的 agentId 或工作区事件的 workspaceId。")}
+          {bodyFormat === "form" && " " + tx("表单填写扁平 JSON 对象，数组值发送为同名的多个字段。")}
+          {" "}{tx("自定义请求体的字符串值仅支持")}{"{{text}}、{{event}}、{{agentId}}、{{workspaceId}}、{{deliveryId}}"}{tx("；仅替换一次。事件字段请先在通知正文中组合。")}
+          {" "}{tx("自定义请求体须使用当前事件提供的 ID 占位符。")}</Text>
       </> : <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("GET 和 HEAD 不发送请求体；选择这两种方法时会清除自定义请求体。")}</Text>}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
         <RuleButton label={testing ? tx("测试发送中…") : tx("发送测试通知")} disabled={testing || !target.url?.trim()} theme={theme} onPress={() => void runWebhookTest()} />

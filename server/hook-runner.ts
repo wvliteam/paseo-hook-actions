@@ -12,10 +12,10 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { opendir } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
-import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import type { PluginAgentMessageBeforeRequest, PluginHookAgent, PluginHookRequests, PluginHookResult, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { createBuiltinTools } from "./builtin-tools";
-import { isCompactAction, stepIdentity, type RecoveryRule } from "../shared/rules";
-import { hasIndependentThresholds, isRequestLaneEvent, type HookEvent, type Facts } from "../shared/event-catalog";
+import { isCompactAction, ruleInScope, stepIdentity, type RecoveryRule } from "../shared/rules";
+import { eventSpecificKeys, fieldKeys, projectFields, hasIndependentThresholds, isRequestLaneEvent, type HookEvent, type Facts } from "../shared/event-catalog";
 import type { HookAction } from "../shared/hook-actions";
 import { executionSchema, isOrdinaryDeliveryExecution, eventFields, boundList, hookActions, selectHookRule, renderActions, type Execution, type PermissionResult } from "../shared/hook-actions";
 import type { RecoverySettings } from "../shared/contracts";
@@ -26,12 +26,23 @@ import type { Entry, Page, Session, TurnEvent } from "./types";
 
 import { isCompletePage, PromptTracker, messageIds, readJson, rememberAutomaticTurn } from "./prompt-tracker";
 import { ActionFailed, DeliveryUncertain } from "./types";
+import { applyInitialMetadata } from "./metadata";
 import { mcpConnection } from "./targets";
 import { startStepTimer } from "./step-duration";
 
+function withMcpTarget(servers: PluginSessionOpenRequest["mcpServers"] | undefined, settings: RecoverySettings, targetId: string) {
+  const target = settings.targets.find(entry => entry.id === targetId && entry.kind === "mcp");
+  if (!target) throw new Error("MCP 目标不存在");
+  return { ...servers, [target.id]: mcpConnection(target) };
+}
+
 type HookRuleIdentity = { id: string; actionListId?: string };
 type Perform = (action: HookAction, id: string, config: RecoverySettings, signal: AbortSignal,
-      beforePermission: (attempt: PermissionResult) => Promise<void>, startSubmissionTimer: () => () => void) => Promise<string | { state: Execution["state"]; reason: string }>;
+      beforePermission: (attempt: PermissionResult) => Promise<void>, startSubmissionTimer: () => () => void) => Promise<string | {
+        state: Execution["state"];
+        reason: string;
+        permissionDecision?: true;
+      }>;
 
 type Receipt = { user: true; turn?: string; issuedAt?: number } | { execution: string } | { recovery: true };
 const modelLane = (agent: string) => JSON.stringify(["success", agent]);
@@ -455,13 +466,14 @@ export class HookRunner {
         }, () => startStepTimer(step));
         quota = undefined;
         finishStep?.();
-        if (record.permission?.attempted && typeof result !== "string") {
+        const permissionDecision = typeof result !== "string" && result.permissionDecision;
+        if (record.permission?.attempted && typeof result !== "string" && !permissionDecision) {
           record.permission.submission = result.state === "pending" ? "accepted" : "not_sent";
         }
         record.reason = step.state = typeof result === "string" ? result : result.reason;
         record.state = typeof result === "string" ? "confirmed" : result.state;
         if (record.state === "failed") step.failed = true;
-        if (record.state === "confirmed" || record.permission?.submission === "accepted") step.submission = "accepted";
+        if (!permissionDecision && (record.state === "confirmed" || record.permission?.submission === "accepted")) step.submission = "accepted";
         if (record.state !== "confirmed") break;
         activeStep = undefined;
         if (index + 1 < actions.length) {
@@ -509,10 +521,11 @@ export class HookRunner {
     return !!await this.reserveNotificationAttempt(agent, rule, limit);
   }
 
-  reserveNotificationAttempt(agent: string, rule: string, limit: number): Promise<NotificationQuota | undefined> {
+  reserveNotificationAttempt(scope: string | { workspaceId: string }, rule: string, limit: number): Promise<NotificationQuota | undefined> {
     const file = "notify-" + hash(rule) + ".json";
-    const path = join(this.dir(agent), file);
-    const lane = notificationLane(hash(agent), file);
+    const scopeKey = typeof scope === "string" ? scope : JSON.stringify(["workspace", scope.workspaceId]);
+    const path = join(this.dir(scopeKey), file);
+    const lane = notificationLane(hash(scopeKey), file);
     return this.serial(lane, async () => {
       const now = Date.now();
       const times = ((await readJson(path) ?? []) as number[]).filter(at => now - at < NOTIFY_WINDOW_MS);
@@ -573,6 +586,58 @@ export class HookRunner {
     });
   }
 
+  async beforeCreate(request: PluginHookRequests["agent.create.before"]) {
+    if (request.config.internal || !request.workspaceId) return;
+    const settings = await this.settings();
+    if (!settings.enabled || this.abort.signal.aborted) return;
+    const facts = {
+      ...eventFields({ ...request.config, workspaceId: request.workspaceId, metadata: request.metadata }),
+      ...projectFields(request, eventSpecificKeys("creating"), "creating"),
+    };
+    const selection = selectHookRule(settings.hookRules, "creating", request.config.provider,
+      request.workspaceId, facts, settings.actionLists);
+    if (selection.status === "budget-exhausted") throw new Error(REGEX_BUDGET_REASON);
+    if (selection.status !== "matched") return;
+
+    const actions = hookActions(selection.rule, settings.actionLists);
+    const result = { ...request, config: { ...request.config } };
+    for (const action of renderActions(actions, facts, "creating")) {
+      switch (action.type) {
+        case "config":
+          result.config[action.key] = action.value;
+          break;
+        case "env":
+          result.env = { ...result.env, [action.key]: action.value };
+          break;
+        case "mcp":
+          result.config.mcpServers = withMcpTarget(result.config.mcpServers, settings, action.target);
+          break;
+        case "metadata.set":
+          result.metadata = applyInitialMetadata(result.metadata, action);
+          break;
+        default:
+          throw new Error("创建前的动作无效");
+      }
+    }
+    return result;
+  }
+
+  async beforeMessage(request: PluginAgentMessageBeforeRequest): Promise<PluginHookResult<"agent.message.before">> {
+    const settings = await this.settings();
+    if (!settings.enabled || this.abort.signal.aborted) return;
+    const facts = projectFields({ request }, fieldKeys("message"), "message");
+    const selection = selectHookRule(settings.hookRules, "message", request.agent.provider,
+      request.agent.workspaceId, facts, settings.actionLists);
+    if (selection.status === "budget-exhausted") throw new Error(REGEX_BUDGET_REASON);
+    if (selection.status !== "matched") return;
+
+    const actions = hookActions(selection.rule, settings.actionLists);
+    const [decision] = renderActions(actions, facts, "message");
+    if (decision.type !== "message") throw new Error("消息发送前需要放行或拒绝决策");
+    if (decision.decision === "allow") return { type: "allow" };
+    return { type: "deny", message: decision.reason || undefined };
+  }
+
   async open(request: PluginSessionOpenRequest, session?: Session) {
     if (request.background || request.reason === "import" || request.purpose !== "interactive" || this.abort.signal.aborted) return;
     const event = request.reason;
@@ -580,7 +645,17 @@ export class HookRunner {
     const facts = eventFields(request);
     if (!config.enabled) return;
     const selection = selectHookRule(config.hookRules, event, request.provider, request.workspaceId, facts, config.actionLists);
-    if (selection.status === "budget-exhausted") this.reportRuleBudget(session, event, request.agentId, null);
+    if (selection.status === "budget-exhausted") {
+      this.reportRuleBudget(session, event, request.agentId, null);
+      const stoppedAt = config.hookRules.findIndex(rule => rule.id === selection.ruleId);
+      const wrapPending = config.hookRules.slice(stoppedAt).some(rule => {
+        if (!rule.enabled || rule.event !== event) return false;
+        if (!ruleInScope(rule, request.provider, request.workspaceId)) return false;
+        return hookActions(rule, config.actionLists).some(action => action.type === "wrap");
+      });
+      if (wrapPending) throw new Error(REGEX_BUDGET_REASON);
+      return;
+    }
     if (selection.status !== "matched") return;
     const rule = selection.rule;
     const list = boundList(rule, config.actionLists);
@@ -605,15 +680,16 @@ export class HookRunner {
         switch (action.type) {
           case "instruction": result = { ...result, appendSystemPrompt: [...new Set([...(result.appendSystemPrompt ?? []), action.text])] }; break;
           case "env": result = { ...result, env: { ...result.env, [action.key]: action.value } }; break;
+          case "wrap":
+            result = { ...result, wrap: [action.executable, ...action.args] };
+            break;
           case "tool": {
             const tool = this.builtinTool(action.name);
             result = { ...result, tools: [...result.tools.filter(t => t.name !== tool.name), tool] };
             break;
           }
           case "mcp": {
-            const target = config.targets.find(t => t.id === action.target && t.kind === "mcp");
-            if (!target) throw new Error("MCP 目标不存在");
-            result = { ...result, mcpServers: { ...result.mcpServers, [target.id]: mcpConnection(target) } };
+            result = { ...result, mcpServers: withMcpTarget(result.mcpServers, config, action.target) };
             break;
           }
           default: throw new Error("启动事件的动作无效");
@@ -634,6 +710,9 @@ export class HookRunner {
       result = request;
     }
     await save();
+    if (record.state === "skipped" && actions.some(action => action.type === "wrap")) {
+      throw new Error("无法应用启动包装程序：" + record.reason);
+    }
     return result;
   }
 }

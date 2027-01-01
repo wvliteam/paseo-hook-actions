@@ -7,7 +7,7 @@ import { actionSchema, legacyActionOrderIssue } from "./rules";
 import { shortcutIdFor, shortcutIdSchema } from "./shortcut-id";
 export { shortcutIdFor, newShortcutId } from "./shortcut-id";
 import {
-  actionChainIssue, findActionTarget, hookActionSchema, hookActionSchemaFor, missingActionTargetId, supportsAction,
+  actionChainIssue, denyReasonIssue, findActionTarget, hookActionSchema, hookActionSchemaFor, missingActionTargetId, supportsAction,
   type HookAction, type HookConfig, type Target,
 } from "./hook-actions";
 import { targetConnectionIssue } from "./targets";
@@ -86,7 +86,7 @@ function blockedActionTarget(actions: HookAction[], targets: readonly Target[]) 
 
 /** A partial legacy template stays readable. It can be linked only after it passes the executable contract. */
 export function shortcutIssue(entry: ActionTemplate, targets: readonly Target[]) {
-  return shortcutDefinitionIssue(entry, targets) ?? blockedActionTarget([entry.action], targets)?.reason;
+  return shortcutDefinitionIssue(entry, targets) ?? denyReasonIssue(entry.action) ?? blockedActionTarget([entry.action], targets)?.reason;
 }
 
 export function bindShortcut(entry: ActionTemplate, stepId?: string): HookAction {

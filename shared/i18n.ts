@@ -30,6 +30,7 @@ const builtinTemplates = Object.entries(uiCatalog)
   .map(([source, english]) => ({ source, zh: messagePattern(source), en: messagePattern(english) }));
 const builtinSources = new Map(Object.entries(uiCatalog).map(([source, english]) => [english, source]));
 const builtinSlots: Readonly<Record<string, readonly string[]>> = {
+  "导入字段 {{field}}：{{message}}": ["message"],
   "条件组 {{p0}} 第 {{p1}} 项：{{p2}}": ["p2"],
   "步骤 {{p0}}：{{p1}}": ["p1"],
   "步骤 {{p0}} {{p1}}": ["p1"],

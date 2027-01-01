@@ -3,11 +3,11 @@ import { useI18n } from "./i18n";
 import { useContext, useState } from "react";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
-import { canAppendAction, canPlaceActions, canonicalType, completionFor } from "../shared/action-bindings";
+import { canAppendAction, canPlaceActions, canonicalType, mustEndChain } from "../shared/action-bindings";
 import { bindShortcut, shortcutIdFor, shortcutIssue, templateTimings, type ActionTemplate } from "../shared/action-templates";
 import { cloneJsonConfig } from "../shared/clone-json-config";
 import { builtinToolNames, builtinTools } from "../shared/builtin-tools";
-import { eventActions, eventNames, type ActionKind, type HookEvent } from "../shared/event-catalog";
+import { eventActions, eventNames, extraActionNames, type ActionKind, type HookEvent } from "../shared/event-catalog";
 import { newHookAction, supportsAction, type HookAction, type Target } from "../shared/hook-actions";
 import { isCompactAction, newAction, newStepId, stepIdentity } from "../shared/rules";
 import { ActionParameters, actionLabels } from "./action-parameters";
@@ -50,13 +50,23 @@ function systemActions(event: Timing, targets: Target[], locale?: string): Choic
     { value: "system:env", label: tx("自定义 · 设置环境变量"), action: newHookAction("env"), openInline: true },
     ...toolChoices,
     { value: "system:mcp", label: tx("自定义 · 添加 MCP 服务"), action: newHookAction("mcp", targets), openInline: true },
-    { value: "system:deny", label: tx("内置 · 拒绝工具权限"), action: newHookAction("permission") },
+    { value: "system:permission", label: tx("内置 · 拒绝工具权限"), action: newHookAction("permission") },
+    { value: "system:config", label: tx("自定义 · 设置会话配置"), action: newHookAction("config"), openInline: true },
+    { value: "system:message", label: tx("内置 · 应答消息"), action: newHookAction("message"), openInline: true },
+    { value: "system:workspaceTitle", label: tx("自定义 · 设置工作区标题"), action: newHookAction("workspaceTitle"), openInline: true },
+    { value: "system:workspaceWarning", label: tx("自定义 · 显示归档警告"), action: newHookAction("workspaceWarning"), openInline: true },
+    ...(["worktreeSet", "deny", "requirePath", "wrap"] as const).map(type => ({
+      value: `system:${type}`,
+      label: tx("自定义 · ") + tx(extraActionNames[type]),
+      action: newHookAction(type),
+      openInline: true,
+    })),
   ];
   return items
     .filter(item => allowed.has(canonicalType(item.action) as ActionKind))
     .map(({ toolDescription, ...choice }) => ({
       ...choice,
-      description: toolDescription ?? ((choice.value === "system:deny" ? tx("以拒绝应答当前工具权限请求。") : "") + actionChoice(choice.action.type, locale).description),
+      description: toolDescription ?? ((choice.action.type === "permission" ? tx("以拒绝应答当前工具权限请求。") : "") + actionChoice(choice.action.type, locale, event).description),
     }));
 }
 
@@ -98,13 +108,13 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
     return incompatible ?? (!step.shortcutId ? shortcutIssue({ name: "当前配置", action: step }, targets) : undefined);
   });
   const choices: Choice[] = [
-    ...templates.filter(entry => !shortcutIssue(entry, targets)).map(template => ({
+    ...templates.filter(entry => !shortcutIssue(entry, targets) && !stepIssue(event, entry.action)).map(template => ({
       value: "user:" + shortcutIdFor(template), label: template.name, action: template.action, template,
-      description: tx("已保存动作 · ") + actionChoice(template.action.type, locale).label + "。" + actionChoice(template.action.type, locale).description +
+      description: tx("已保存动作 · ") + actionChoice(template.action.type, locale, event).label + "。" + actionChoice(template.action.type, locale, event).description +
         tx(" 适用时机：") + templateTimings.filter(timing => supportsAction(timing, template.action)).map(timing => tx(eventNames[timing])).join("、") + "。",
     })),
     ...systems,
-  ].filter(choice => !stepIssue(event, choice.action));
+  ];
   const materialize = (choice: Choice, stepId: string) => choice.template
     ? bindShortcut(choice.template, stepId) : { ...cloneJsonConfig(choice.action), stepId };
   const appendChoices = choices.filter(choice => canAppendAction(event, steps, choice.action));
@@ -118,7 +128,7 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
     if (canPlaceActions(event, next)) return true;
     // A hook switch can invalidate multiple steps together. Permit one repair at
     // a time while checking the other valid steps and the terminal-step guard.
-    const terminal = ["accepted", "request_submitted"].includes(completionFor(choice.action));
+    const terminal = mustEndChain(choice.action);
     return !!issues[index] && (!terminal || index === steps.length - 1) &&
       canPlaceActions(event, next.filter((_, i) => i === index || !issues[i]));
   });
@@ -144,7 +154,7 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>{i + 1}</Text>
           </View>
           <View style={{ flex: 1, minWidth: 150 }}>
-            <RuleSelect label={tx("执行动作")} value={selected} displayValue={display} description={actionChoice(action.type, locale).description} options={options} disabled={disabled || !options.length} theme={theme}
+            <RuleSelect label={tx("执行动作")} value={selected} displayValue={display} description={actionChoice(action.type, locale, event).description} options={options} disabled={disabled || !options.length} theme={theme}
               onSelect={id => {
                 if (id === selected) return;
                 const choice = options.find(item => item.value === id);
@@ -183,7 +193,7 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
           borderTopWidth: 1,
           borderColor: theme.colors.border,
         }}>
-          <ActionParameters scope={inputScope} action={action} targets={targets} theme={theme}
+          <ActionParameters scope={inputScope} action={action} event={event} targets={targets} theme={theme}
             metadataKeyDraft={pendingInputs && action.type === "metadata.set" ? {
               value: pendingInputs.values.get(metadataKeyId(step.stepId)) ?? initialMetadataKey(action.patch),
               onChange: value => setMetadataKey(step.stepId, value === initialMetadataKey(action.patch) ? undefined : value),
@@ -191,7 +201,7 @@ export function RuleActions({ actions, event, targets, templates, theme, disable
             } : undefined}
             change={updated => change(stored.map((old, n) => n === i ? { ...updated, stepId: step.stepId } : old))} />
         </View>}
-        {!isExpanded && !invalidMetadata && (!step.shortcutId || entry) && <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>{shortcutSummary(action, locale)}</Text>}
+        {!isExpanded && !invalidMetadata && (!step.shortcutId || entry) && <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 19 }}>{shortcutSummary(action, locale, event)}</Text>}
       </RuleCard>;
     })}
     {appendChoices.length > 0 && <ActionMenuButton label={tx("添加动作")} accessibilityLabel={tx("＋ 添加动作")} options={appendChoices} theme={theme} disabled={disabled}

@@ -172,10 +172,10 @@ export type RuleSample = { provider: string; workspaceId?: string | null; title?
 
 export function ruleScopeSkipReason(
   rule: { providers: readonly string[]; workspaceIds?: readonly string[] },
-  provider: string,
+  provider: string | undefined,
   workspaceId?: string | null,
 ): string | undefined {
-  if (!rule.providers.includes("*") && !rule.providers.includes(provider)) return "Provider 不匹配";
+  if (!rule.providers.includes("*") && (provider === undefined || !rule.providers.includes(provider))) return "Provider 不匹配";
   if (rule.workspaceIds && !rule.workspaceIds.includes(workspaceId ?? "")) return "工作区不匹配";
 }
 

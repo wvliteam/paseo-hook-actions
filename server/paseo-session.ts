@@ -36,6 +36,7 @@ function stepLabel(type: string): string {
   if (type === "notify") return "通知";
   if (type === "metadata.set") return "会话状态更新";
   if (type === "instruction") return "启动提示";
+  if (type === "wrap") return "启动包装程序";
   if (type === "env") return "环境变量";
   if (type === "tool") return "工具";
   if (type === "mcp") return "MCP 工具";

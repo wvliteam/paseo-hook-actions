@@ -5,10 +5,10 @@ import { Text, View } from "react-native";
 import { builtinToolNames, builtinTools, type BuiltinToolName } from "../shared/builtin-tools";
 import { commandOptions, isCompactAction } from "../shared/rules";
 import { templateTimings } from "../shared/action-templates";
-import { eventActions, eventNames, fieldKeys } from "../shared/event-catalog";
-import { customFieldKeysFromActions, supportsAction } from "../shared/hook-actions";
+import { eventActions, eventNames, fieldDefinition, fieldKeys, hasProviderScope, isWorkspaceEvent, type HookEvent } from "../shared/event-catalog";
+import { creationConfigKeys, customFieldKeysFromActions, MAX_DENY_REASON_LENGTH, supportsAction, worktreeConfigKeys } from "../shared/hook-actions";
 import type { HookAction, Target } from "../shared/hook-actions";
-import { RuleButton, RuleInput } from "./rule-form";
+import { RuleButton, RuleInput, RuleStringListInput } from "./rule-form";
 import { RuleSelect, type SelectOption } from "./rule-select";
 import { MetadataEditor } from "./metadata-editor";
 import { RadioGroup } from "./ui-primitives";
@@ -16,17 +16,27 @@ import { ValueSourceEditor } from "./value-source";
 import type { PendingFieldScope } from "./modal-dirty-guard";
 import type { TargetRegistration } from "./target-editor-state";
 import { templateSpec, type ValueSpec, type ValueType } from "../shared/value-spec";
-import { connectionChoice, targetChoice } from "./select-copy";
+import { connectionChoice, environmentActionDescription, targetChoice } from "./select-copy";
 export { actionLabels } from "./select-copy";
 
 type Theme = PluginSurfaceProps["theme"];
 
 export const RegisterDraftTarget = createContext<((request: TargetRegistration) => void) | null>(null);
 
-export function Field({ label, value, onChange, theme, multi = false }: { label: string; value: string; onChange(v: string): void; theme: Theme; multi?: boolean }) {
+const textLabels = {
+  note: "备注文本",
+  notify: "通知正文",
+  instruction: "启动说明",
+  workspaceTitle: "标题文本",
+  workspaceWarning: "警告文本",
+};
+
+export function Field({ label, value, onChange, theme, multi = false, maxLength }: {
+  label: string; value: string; onChange(v: string): void; theme: Theme; multi?: boolean; maxLength?: number;
+}) {
   return <View style={{ gap: 4 }}>
     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{label}</Text>
-    <RuleInput theme={theme} label={label} value={value} onChange={onChange} multiline={multi} />
+    <RuleInput theme={theme} label={label} value={value} onChange={onChange} multiline={multi} maxLength={maxLength} />
   </View>;
 }
 
@@ -44,19 +54,23 @@ function ReadOnlyField({ label, value, theme }: { label: string; value: string; 
   </View>;
 }
 
-export function ActionParameters({ action, theme, targets, change, metadataKeyDraft, scope }: {
+export function ActionParameters({ action, event, theme, targets, change, metadataKeyDraft, scope }: {
   action: HookAction; theme: Theme; targets: Target[]; change(a: HookAction): void; scope: PendingFieldScope;
+  event?: HookEvent | "failed";
   metadataKeyDraft?: { value: string; onChange(value: string): void; onAdded?(): void };
 }) {
   const { tx, locale } = useI18n();
   const registerTarget = useContext(RegisterDraftTarget);
   const input = (label: string, value: string, edit: (s: string) => void, multi = false) =>
     <Field label={label} value={value} theme={theme} onChange={edit} multi={multi} />;
+  const workspaceEvent = event && isWorkspaceEvent(event);
+  const fieldEvent = event && event !== "failed" && !hasProviderScope(event) ? event : undefined;
+  const timingsForFields = fieldEvent ? [fieldEvent] : templateTimings;
   const keys = [...new Set([
-    ...templateTimings
+    ...timingsForFields
       .filter(timing => (eventActions[timing] as readonly string[]).includes(action.type))
       .flatMap(timing => fieldKeys(timing, "parameter")),
-    ...customFieldKeysFromActions([action]),
+    ...customFieldKeysFromActions([action]).filter(key => !fieldEvent || fieldDefinition(fieldEvent, key, "parameter")),
   ])];
   function source(label: string, key: "prompt" | "text" | "reason" | "value" | "maxPerHour", raw: string | number | undefined, type: ValueType, multi = false) {
     const parameters = "params" in action ? action.params : undefined;
@@ -78,10 +92,11 @@ export function ActionParameters({ action, theme, targets, change, metadataKeyDr
       const scalar = type === "number" ? s.trim() ? Number(s) : undefined : s;
       update(undefined, scalar);
     };
-    return <ValueSourceEditor scope={[...scope, key]} label={label} value={spec} expectedType={type} fieldIds={keys} theme={theme}
+    return <ValueSourceEditor scope={[...scope, key]} label={label} value={spec} expectedType={type} fieldIds={keys} event={fieldEvent} theme={theme}
       change={next => next.kind === "literal" ? update(undefined, typeof next.value === "number" ? next.value : String(next.value ?? "")) :
         update(next, key === "text" || key === "prompt" || key === "value" ? "" : undefined)}
-      literalControl={<RuleInput label={label} value={String(spec.kind === "literal" ? spec.value ?? "" : raw ?? "")} theme={theme} onChange={edit} multiline={multi} />} />;
+      literalControl={<RuleInput label={label} value={String(spec.kind === "literal" ? spec.value ?? "" : raw ?? "")} theme={theme}
+        onChange={edit} multiline={multi} maxLength={key === "reason" ? MAX_DENY_REASON_LENGTH : undefined} />} />;
   }
   const targetOptions = targets.filter(t => t.kind === (action.type === "notify" ? "webhook" : "mcp")).map(target => targetChoice(target, locale));
   const targetIds = targetOptions.map(target => target.value);
@@ -89,7 +104,7 @@ export function ActionParameters({ action, theme, targets, change, metadataKeyDr
     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
       {tx("适用时机：")}{templateTimings.filter(event => supportsAction(event, action)).map(event => tx(eventNames[event])).join("、") || tx("当前字段组合没有共同适用的触发时机，请调整值来源。")}
     </Text>
-    {"text" in action && source(action.type === "note" ? tx("备注文本") : action.type === "notify" ? tx("通知正文") : tx("启动说明"), "text", action.text, "string", true)}
+    {"text" in action && action.type !== "deny" && source(tx(textLabels[action.type]), "text", action.text, "string", true)}
     {"prompt" in action && source(action.type === "continue" ? tx("接续提示内容") : tx("提示内容"), "prompt", action.prompt, "string", true)}
     {(action.type === "prompt" || action.type === "continue") && <RadioGroup label={tx("此步何时完成")} value={action.completion ?? "turn_finished"}
       options={[
@@ -97,7 +112,7 @@ export function ActionParameters({ action, theme, targets, change, metadataKeyDr
         { value: "accepted" as const, label: tx("宿主接收消息后结束（仅末步）"), description: tx("仅等待消息接收回执，不等待执行结果；不能追加后续步骤。") },
       ]}
       theme={theme} onValueChange={completion => change({ ...action, completion })} />}
-    {action.type === "metadata.set" && <MetadataEditor scope={[...scope, "metadata"]} patch={action.patch} fieldIds={keys} theme={theme} keyDraft={metadataKeyDraft} change={patch => change({ ...action, patch })} />}
+    {action.type === "metadata.set" && <MetadataEditor scope={[...scope, "metadata"]} patch={action.patch} fieldIds={keys} event={fieldEvent} theme={theme} keyDraft={metadataKeyDraft} change={patch => change({ ...action, patch })} />}
     {"target" in action && <>
       <RuleSelect label={action.type === "notify" ? tx("通知目标") : tx("MCP 服务")} value={action.target}
         options={targetOptions} disabled={!targetIds.length}
@@ -118,10 +133,36 @@ export function ActionParameters({ action, theme, targets, change, metadataKeyDr
       </Text>}
     </>}
     {action.type === "notify" && source(tx("每小时通知上限（可选）"), "maxPerHour", action.maxPerHour, "number")}
-    {action.type === "notify" && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{tx("每条规则、每个会话独立计数，同规则的通知步骤共用额度。提交前预留次数，失败也可能计数；留空不设此上限。")}</Text>}
-    {["instruction", "env", "tool", "mcp"].includes(action.type) && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{tx("仅用于本次前台交互式启动，规则必须指定工作区。")}</Text>}
+    {action.type === "notify" && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{tx(workspaceEvent
+      ? "每条规则、每个工作区独立计数，同规则的通知步骤共用额度。提交前预留次数，失败也可能计数；留空不设此上限。"
+      : "每条规则、每个会话独立计数，同规则的通知步骤共用额度。提交前预留次数，失败也可能计数；留空不设此上限。")}</Text>}
+    {(action.type === "instruction" || action.type === "tool") && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{tx("仅用于本次前台交互式启动，规则必须指定工作区。")}</Text>}
+    {(action.type === "env" || action.type === "mcp") && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{tx(action.type === "env"
+      ? environmentActionDescription(event)
+      : "作用于本次会话创建或启动，规则必须指定工作区。")}</Text>}
     {action.type === "permission" && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{tx("仅应答当前工具权限请求，必须放在最后一步；选项 ID 使用该请求提供的允许或拒绝行为。")}</Text>}
     {action.type === "env" && <>{input(tx("变量名"), action.key, key => change({ ...action, key }))}{source(tx("变量值"), "value", action.value, "string")}</>}
+    {action.type === "config" && <>
+      <RuleSelect label={tx("会话配置项")} value={action.key}
+        options={creationConfigKeys.map(value => connectionChoice("creationConfig", value, locale))}
+        theme={theme} onSelect={key => change({ ...action, key })} />
+      {input(tx("配置值 ID"), action.value, value => change({ ...action, value }))}
+    </>}
+    {action.type === "worktreeSet" && <>
+      <RuleSelect label={tx("Worktree 配置项")} value={action.key}
+        options={worktreeConfigKeys.map(value => connectionChoice("worktreeConfig", value, locale))}
+        theme={theme} onSelect={key => change({ ...action, key })} />
+      {source(tx("Worktree 配置值"), "value", action.value, "string")}
+    </>}
+    {action.type === "deny" && <Field label={tx("拒绝理由")} value={action.text} theme={theme} multi maxLength={MAX_DENY_REASON_LENGTH}
+      onChange={text => change({ ...action, text })} />}
+    {action.type === "requirePath" && input(tx("Worktree 内相对路径"), action.path, path => change({ ...action, path }))}
+    {action.type === "wrap" && <>
+      {input(tx("启动包装程序绝对路径"), action.executable, executable => change({ ...action, executable }))}
+      <RuleStringListInput label={tx("包装参数")} values={action.args} theme={theme} allowEmpty monospace maxItems={Infinity}
+        addLabel={tx("添加包装参数")} hint={tx("每项作为原样参数传入，Paseo 在其后追加原程序及参数。")}
+        onChange={args => change({ ...action, args })} />
+    </>}
     {action.type === "tool" && <Picker label={tx("内置工具")} theme={theme} value={action.name} choices={builtinToolNames}
       choice={value => {
         const tool = builtinTools[value as BuiltinToolName];
@@ -136,5 +177,14 @@ export function ActionParameters({ action, theme, targets, change, metadataKeyDr
       {action.decision === "option" && action.optionDenyReason !== undefined && input(tx("兼容配置：选项拒绝说明"), action.optionDenyReason, optionDenyReason => change({ ...action, optionDenyReason }))}
       {action.decision === "deny" && source(tx("拒绝理由（可选）"), "reason", action.reason, "string")}
     </>}
+    {action.type === "message" && <>
+      <RuleSelect label={tx("处理方式")} value={action.decision}
+        options={(["allow", "deny"] as const).map(value => connectionChoice("messageDecision", value, locale))}
+        theme={theme} onSelect={decision => change({ ...action, decision, reason: decision === "deny" ? action.reason : undefined })} />
+      {action.decision === "deny" && <Field label={tx("拒绝理由（可选）")} value={action.reason ?? ""}
+        theme={theme} maxLength={MAX_DENY_REASON_LENGTH} onChange={reason => change({ ...action, reason: reason || undefined })} />}
+    </>}
+    {(action.type === "permission" || action.type === "message") && action.decision === "deny" &&
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("拒绝理由最多 {{limit}} 字符。", { limit: MAX_DENY_REASON_LENGTH })}</Text>}
   </View>;
 }

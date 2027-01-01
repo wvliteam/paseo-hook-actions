@@ -3,6 +3,8 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { EventRuntime } from "./server/event-runtime";
 import type { PaseoApi } from "./server/sdk-types";
+import { LaunchHooks } from "./server/launch-hooks";
+import { WorkspaceHooks } from "./server/workspace-hooks";
 import { Controller } from "./server/controller";
 import { testWebhookTarget } from "./server/feedback";
 import { sessionFor } from "./server/paseo-session";
@@ -25,6 +27,8 @@ export default function contribute(server: PluginServerContext) {
   const readSettings = settingsState.readSettings;
   const controller = new Controller(store, readSettings);
   const hooks = controller.hooks;
+  const launches = new LaunchHooks(controller);
+  const workspaces = new WorkspaceHooks(controller);
   const runtime = new EventRuntime(join(store.directory, "events"), hooks, controller, readSettings);
   const sessionWithEvents = (paseo: PaseoApi, id: string) => {
     runtime.connect(paseo);
@@ -62,10 +66,36 @@ export default function contribute(server: PluginServerContext) {
     if (signal?.aborted) return;
     runtime.connect(paseo);
     if (request.purpose === "interactive") await runtime.opened(request.agentId);
-    try { return await hooks.open(request, sessionFor(paseo, request.agentId)); }
-    catch { console.error("Skipped startup instructions", { agentId: request.agentId }); }
+    return hooks.open(request, sessionFor(paseo, request.agentId));
   });
   const subscriptions = [
+    server.addHook("worktree.create.before", ({ request }, { signal }) =>
+      launches.beforeWorktree(request, signal)),
+    server.addHook("worktree.create.after", ({ worktree }, { signal }) =>
+      launches.afterWorktree(worktree, signal)),
+    server.addHook("terminal.create.before", ({ request }, { signal }) =>
+      launches.beforeLaunch("terminalCreating", request, signal)),
+    server.addHook("command.run.before", ({ request }, { signal }) =>
+      launches.beforeLaunch("commandRunning", request, signal)),
+    server.addHook("workspace.create.before", ({ request }, { signal }) =>
+      workspaces.beforeCreate(request, signal)),
+    server.addHook("workspace.create.after", ({ workspace }, { signal }) =>
+      workspaces.notify("workspaceCreated", workspace, signal)),
+    server.addHook("workspace.archive.before", ({ workspace }, { paseo, signal }) =>
+      workspaces.beforeArchive(workspace, paseo, signal)),
+    server.addHook("workspace.archive.after", ({ workspace }, { signal }) =>
+      workspaces.notify("workspaceArchived", workspace, signal)),
+    server.addHook("agent.create.before", async ({ request }, { signal }) => {
+      if (!signal?.aborted) return hooks.beforeCreate(request);
+    }),
+    server.addHook("agent.create.after", async ({ agent }, { paseo, signal }) => {
+      if (signal?.aborted) return;
+      runtime.connect(paseo);
+      await runtime.created(agent);
+    }),
+    server.addHook("agent.message.before", async ({ request }, { signal }) => {
+      if (!signal?.aborted) return hooks.beforeMessage(request);
+    }),
     server.addHook("agent.turn.before", async (event, { paseo, signal }) => {
       if (signal?.aborted) return;
       runtime.connect(paseo);
@@ -74,7 +104,7 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.permission.before", async (event, { paseo, signal }) => {
       if (signal?.aborted) return;
       runtime.connect(paseo);
-      void runtime.permission(event).catch(() => {});
+      return runtime.permission(event, signal);
     }),
     server.addHook("agent.permission.after", async (event, { paseo, signal }) => {
       if (signal?.aborted) return;

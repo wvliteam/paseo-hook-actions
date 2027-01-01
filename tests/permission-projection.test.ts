@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { PaseoApi, PaseoAgent } from "@getpaseo/client";
 import type { PluginHookAgent } from "@getpaseo/plugin/server";
 import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
@@ -14,16 +15,21 @@ import { projectFields, readField, requestFieldKeys, testPredicate, type Predica
 import { PERMISSION_FIELDS_VERSION } from "../shared/event-projection";
 
 const agent: PluginHookAgent = { id: "a", workspaceId: "w", provider: "codex", title: "task", cwd: "/", background: false, metadata: {}, parentAgentId: null };
-const request = (patch: object = {}) => ({ id: "req", kind: "tool", name: "shell", provider: "codex", ...patch }) as AgentPermissionRequest;
+const options = [{ id: "once", label: "Allow once", behavior: "allow" as const }];
+const request = (patch: object = {}) => ({ id: "req", kind: "tool", name: "shell", provider: "codex", actions: options, ...patch }) as AgentPermissionRequest;
 const commandEquals: Predicate[][] = [[{ field: "request.command", op: "equal", value: "git status" }]];
 async function dispatch(t: TestContext, input: AgentPermissionRequest, tests: Predicate[][] = commandEquals, onRefresh?: () => AgentPermissionRequest, inspect?: (dir: string) => Promise<void>, transformRefresh?: (result: { agent: PaseoAgent }) => unknown) {
-  const settings = settingsSchema.parse({ rules: [], hookRules: [{ id: "approval", event: "permission", enabled: true, providers: ["*"], tests, actions: [{ type: "permission", decision: "allow" }] }] });
+  const needsPendingOption = Boolean(onRefresh || transformRefresh);
+  const action = needsPendingOption ? { type: "permission", decision: "option", option: "once" } : { type: "permission", decision: "allow" };
+  const settings = settingsSchema.parse({ rules: [], hookRules: [{ id: "approval", event: "permission", enabled: true, providers: ["*"], tests, actions: [action] }] });
   const dir = await mkdtemp(join(tmpdir(), "permission-projection-"));
   const controller = new Controller(new Store(dir), async () => settings);
   const runtime = new EventRuntime(join(dir, "events"), controller.hooks, controller, async () => settings);
   const responses: unknown[] = [];
+  let refreshed = false;
   const handle = {
     refresh: async () => {
+      refreshed = true;
       const result = { agent: { ...agent, pendingPermissions: [onRefresh?.() ?? input], status: "idle", archivedAt: null, activeTurn: null } as unknown as PaseoAgent };
       return transformRefresh ? transformRefresh(result) : result;
     },
@@ -32,7 +38,20 @@ async function dispatch(t: TestContext, input: AgentPermissionRequest, tests: Pr
   };
   runtime.connect({ agents: { ref: () => handle, list: async () => ({ entries: [], pageInfo: {} }) } } as unknown as PaseoApi);
   t.after(async () => { await runtime.stop(); await controller.dispose(); await rm(dir, { recursive: true, force: true }); });
-  await runtime.permission({ agent, request: input });
+  const decision = await runtime.permission({ agent, request: input });
+  if (needsPendingOption) {
+    assert.equal(decision, undefined);
+    const deadline = Date.now() + 3000;
+    while (true) {
+      const [record] = await controller.hooks.history(agent.id);
+      if (record && (record.state !== "pending" || record.permission?.submission === "accepted")) break;
+      if (Date.now() >= deadline) assert.fail("Timed out waiting for the provider option result");
+      await delay(10);
+    }
+    assert.ok(refreshed, "The provider option must reach pending request validation");
+  } else if (decision) {
+    responses.push(decision);
+  }
   await inspect?.(dir);
   return responses;
 }
@@ -78,7 +97,7 @@ for (const key of ["id", "kind", "actions"] as const) {
 for (const position of ["root", "detail", "input", "actions", "option"] as const) {
   for (const stage of ["initial", "first refresh", "final refresh"] as const) {
     test(`permission rejects ${position} Proxy at ${stage} without traps`, async t => {
-      const initial = request({ detail: { type: "shell", command: "git status" }, input: { extra: "first" }, actions: [{ id: "yes", label: "Allow", behavior: "allow" }] });
+      const initial = request({ detail: { type: "shell", command: "git status" }, input: { extra: "first" } });
       let traps = 0;
       const wrap = <T extends object>(value: T): T => new Proxy(value, {
         get(target, key, receiver) { traps++; return Reflect.get(target, key, receiver); },
@@ -92,10 +111,15 @@ for (const position of ["root", "detail", "input", "actions", "option"] as const
         actions: position === "actions" ? wrap(initial.actions!) : position === "option" ? [wrap(initial.actions![0])] : initial.actions,
       });
       let refreshes = 0;
-      assert.deepEqual(await dispatch(t, stage === "initial" ? bad : initial, commandEquals, () => {
-        refreshes++;
-        return stage === "final refresh" && refreshes === 1 ? initial : bad;
-      }), []);
+      if (stage === "initial") {
+        assert.deepEqual(await dispatch(t, bad), []);
+      } else {
+        assert.deepEqual(await dispatch(t, initial, commandEquals, () => {
+          refreshes++;
+          return stage === "final refresh" && refreshes === 1 ? initial : bad;
+        }), []);
+        assert.equal(refreshes, stage === "first refresh" ? 1 : 2);
+      }
       assert.equal(traps, 0);
     });
   }
@@ -137,7 +161,7 @@ test("invalid permission data also blocks broad automatic approval rules", async
 });
 test("genuinely absent canonical fields still allow valid input fallback", async t => {
   const responses = await dispatch(t, request({ detail: { type: "unknown" }, input: { command: "git status" } }));
-  assert.deepEqual(responses, [{ requestId: "req", response: { behavior: "allow" } }]);
+  assert.deepEqual(responses, [{ type: "allow" }]);
 });
 test("a valid canonical value cannot be replaced by a conflicting lower-priority value", async t => {
   assert.deepEqual(await dispatch(t, request({ detail: { type: "shell", command: "git diff" }, input: { command: "git status" } })), []);
@@ -160,6 +184,7 @@ test("final approval revalidation never evaluates an accessor on a refreshed req
   const changed = request({ detail });
   let refreshes = 0;
   assert.deepEqual(await dispatch(t, initial, commandEquals, () => ++refreshes === 1 ? initial : changed), []);
+  assert.equal(refreshes, 2);
   assert.equal(getterReads, 0);
 });
 for (const key of ["id", "kind", "actions"] as const) {
@@ -186,13 +211,25 @@ test("approval revalidation detects changes outside the projected fields", async
   const changed = request({ detail: initial.detail, input: { arguments: ["second"] } });
   let refreshes = 0;
   assert.deepEqual(await dispatch(t, initial, commandEquals, () => ++refreshes === 1 ? initial : changed), []);
+  assert.equal(refreshes, 2);
 });
 test("approval snapshots tolerate equivalent plain requests with reordered properties", async t => {
   const initial = request({ detail: { type: "shell", command: "git status" }, input: { arguments: ["first"] } });
-  const reordered = { input: { arguments: ["first"] }, detail: { command: "git status", type: "shell" }, provider: "codex", name: "shell", kind: "tool", id: "req" } as AgentPermissionRequest;
+  const reordered = { input: { arguments: ["first"] }, detail: { command: "git status", type: "shell" }, actions: options, provider: "codex", name: "shell", kind: "tool", id: "req" } as AgentPermissionRequest;
   let refreshes = 0;
-  assert.deepEqual(await dispatch(t, initial, commandEquals, () => ++refreshes === 1 ? initial : reordered), [{ requestId: "req", response: { behavior: "allow" } }]);
+  assert.deepEqual(await dispatch(t, initial, commandEquals, () => ++refreshes === 1 ? initial : reordered), [{ requestId: "req", response: { behavior: "allow", selectedActionId: "once" } }]);
+  assert.equal(refreshes, 2);
 });
+test("a pending ACP shell option survives JSON omission of undefined output fields", async t => {
+  const detail = { type: "shell", command: "git status", cwd: "/workspace" };
+  const initial = request({ detail: { ...detail, output: undefined, exitCode: undefined } });
+  const pending = request({ detail });
+  assert.deepEqual(await dispatch(t, initial, commandEquals, () => pending), [
+    { requestId: "req", response: { behavior: "allow", selectedActionId: "once" } },
+  ]);
+  assert.deepEqual(await dispatch(t, pending, commandEquals, () => initial), []);
+});
+
 test("approval snapshots reject structures that cannot be compared safely", async t => {
   const initial = request({ detail: { type: "shell", command: "git status" } });
   const cyclic: Record<string, unknown> = {};
@@ -201,6 +238,7 @@ test("approval snapshots reject structures that cannot be compared safely", asyn
     const changed = request({ detail: initial.detail, input: { extra: value } });
     let refreshes = 0;
     assert.deepEqual(await dispatch(t, initial, commandEquals, () => ++refreshes === 1 ? initial : changed), []);
+    assert.equal(refreshes, 2);
   }
 });
 for (const [field, patch] of Object.entries({

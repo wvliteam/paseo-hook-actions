@@ -37,7 +37,7 @@ jobs:
         run: npm run pack:release -- "$RELEASE_TAG"
       - name: Check clean package and isolated daemon
         run: |
-          npm install --prefix "$RUNNER_TEMP/paseo" --no-audit --no-fund @getpaseo/cli@0.20.3
+          npm install --prefix "$RUNNER_TEMP/paseo" --no-audit --no-fund @getpaseo/cli@0.23.2
           export PATH="$RUNNER_TEMP/paseo/node_modules/.bin:$PATH"
           paseo --version
           npm run test:package

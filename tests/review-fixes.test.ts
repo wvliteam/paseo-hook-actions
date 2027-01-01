@@ -173,6 +173,7 @@ test("P3 & Q2: hook_notify uses per-session budget across targets and sends tool
   const context = {
     agent: { id: "agent-1", provider: "codex", workspaceId: "w1", parentAgentId: null, cwd: "/tmp", title: "t", background: false, metadata: {} },
     paseo: {} as never,
+    notifications: {} as never,
     signal: new AbortController().signal,
   };
 

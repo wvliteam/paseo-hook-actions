@@ -1,6 +1,6 @@
 import { resolveShortcutSettings, templateTimings, type ActionTemplate } from "../shared/action-templates";
 import { cloneJsonConfig } from "../shared/clone-json-config";
-import { actionChainIssue, actionListSchema, type ActionList, type HookAction, type HookConfig, type HookRule, type Target } from "../shared/hook-actions";
+import { actionChainIssue, actionListSchema, denyReasonIssue, type ActionList, type HookAction, type HookConfig, type HookRule, type Target } from "../shared/hook-actions";
 import { actionSchema, legacyActionOrderIssue, newStepId, type RecoveryRule } from "../shared/rules";
 import { uniqueRuleId } from "../shared/rule-presets";
 
@@ -94,6 +94,10 @@ export function saveActionListDraft(config: HookConfig, templates: ActionTemplat
   const resolved = resolvedList(next, templates, config.targets ?? []);
   if (!resolved.values) return { error: resolved.error ?? actionListCopy.missing };
   const { actions } = resolved.values;
+  for (const action of actions) {
+    const issue = denyReasonIssue(action);
+    if (issue) return { error: issue };
+  }
   const canUse = templateTimings.some(event =>
     !actionChainIssue(event, actions, ["editor-preview"], config.targets ?? [], { resolved: true }));
   if (!canUse) return { error: actionListCopy.unsupported };

@@ -238,7 +238,7 @@ export function RuleForm({ id, idError, displayName, description, onDetails, ena
   id: string; idError?: string; enabled: boolean; workspaceIds?: string[]; theme: Theme; disabled?: boolean;
   displayName?: string; description?: string;
   onDetails(value: { displayName?: string; description?: string }): void;
-  onId(id: string): void; onEnabled(enabled: boolean): void; onScope(ids?: string[]): void;
+  onId(id: string): void; onEnabled(enabled: boolean): void; onScope?(ids?: string[]): void;
   providerScope?: ReactNode; conditions: ReactNode; actionTitle: string; actions: ReactNode; expression: string;
   scopeRequired?: boolean;
 }) {
@@ -317,7 +317,7 @@ export function RuleForm({ id, idError, displayName, description, onDetails, ena
       {heading(tx("匹配条件"))}
       {conditions}
     </View>
-    <WorkspaceScope theme={theme} ids={workspaceIds} change={onScope} />
+    {onScope && <WorkspaceScope theme={theme} ids={workspaceIds} change={onScope} />}
     {scopeRequired && <Text accessibilityRole={!workspaceIds?.length ? "alert" : undefined} style={{ color: !workspaceIds?.length ? colors.statusDanger : colors.foregroundMuted, fontSize: 12 }}>{tx("此规则必须指定至少一个工作区。")}</Text>}
     <View style={{ gap: 10 }}>
       {heading(actionTitle)}

@@ -3,9 +3,11 @@ import test from "node:test";
 import { exportRulesConfigJson, parseImportedRulesConfig, importChanges } from "../client/rule-import-export";
 import { settingsSchema } from "../shared/contracts";
 import { validateRuleSettings } from "../client/shortcut-settings";
+import { bindShortcut, newShortcutId, templateLibrarySchema } from "../shared/action-templates";
 import type { ActionList, HookRule } from "../shared/hook-actions";
 import { builtinMessage } from "../shared/i18n";
 import type { RecoveryRule } from "../shared/rules";
+import { templateSpec } from "../shared/value-spec";
 
 const sampleRule = (id: string): RecoveryRule => ({
   id,
@@ -43,6 +45,91 @@ test("exportRulesConfigJson exports rules and actionLists without targets or cre
   assert.equal(parsed.hookRules.length, 1);
   assert.equal(parsed.actionLists.length, 1);
   assert.equal("targets" in parsed, false);
+});
+
+test("creation and message rules round-trip with their conditions and decisions", () => {
+  const creating: HookRule = {
+    ...sampleHook("creation"), event: "creating", workspaceIds: ["project"],
+    tests: [[{ field: "config.model", op: "not_exists", value: "" }]],
+    actions: [{ type: "config", key: "model", value: "configured-model" }],
+  };
+  const created: HookRule = { ...sampleHook("created"), event: "created" };
+  const message: HookRule = {
+    ...sampleHook("message"), event: "message",
+    tests: [[{ field: "message.source", op: "equal", value: "queue" }]],
+    actions: [{ type: "message", decision: "deny", reason: "Submit a new message" }],
+  };
+  const hookRules = [creating, created, message];
+  const exported = exportRulesConfigJson({ rules: [], hookRules, actionLists: [] });
+  const base = settingsSchema.parse({ rules: [] });
+  const result = parseImportedRulesConfig(exported, {
+    currentRules: [], currentHookRules: [], currentActionLists: [], mode: "replace",
+    validation: { baseSettings: base, savedSettings: base, templates: [], targets: [] },
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.hookRules, hookRules);
+});
+
+test("workspace rules round-trip text bindings, multiple warnings and notification limits", () => {
+  const create: HookRule = {
+    ...sampleHook("workspace-create"), event: "workspaceCreating",
+    actions: [{ type: "workspaceTitle", text: "", params: { text: templateSpec("Release from {{workspace.sourceKind}}") } }],
+  };
+  const notify = { type: "notify", text: "Workspace changed", target: "change-alert", maxPerHour: 1 } as const;
+  const hookRules: HookRule[] = [create,
+    { ...sampleHook("workspace-created"), event: "workspaceCreated", actions: [notify] },
+    { ...sampleHook("workspace-archive"), event: "workspaceArchiving", workspaceIds: ["release"], actions: [
+      { type: "workspaceWarning", text: "Check pending requests" }, { type: "workspaceWarning", text: "Check recovery" },
+    ] },
+    { ...sampleHook("workspace-archived"), event: "workspaceArchived", actions: [notify] },
+  ];
+  const targets = [{ id: "change-alert", kind: "webhook" as const, url: "https://example.com/" }];
+  const base = settingsSchema.parse({ rules: [], targets });
+  const options = {
+    currentRules: [], currentHookRules: [], currentActionLists: [], mode: "replace" as const,
+    validation: { baseSettings: base, savedSettings: base, templates: [], targets: base.targets },
+  };
+  const exported = exportRulesConfigJson({ rules: [], hookRules, actionLists: [] });
+  const result = parseImportedRulesConfig(exported, options);
+  assert.ok(result.ok);
+  assert.deepEqual(result.hookRules, hookRules);
+
+  const invalid = exportRulesConfigJson({ rules: [], hookRules: [{ ...create, workspaceIds: ["release"] }], actionLists: [] });
+  assert.equal(parseImportedRulesConfig(invalid, options).ok, false);
+});
+
+test("launch rules retain named action field bindings and separate wrapper arguments on import", () => {
+  const catalog = templateLibrarySchema.parse({ templates: [{
+    id: newShortcutId(), name: "Set placement", action: {
+      type: "worktreeSet", key: "path", params: { value: templateSpec("/worktrees/{{request.slug}}") },
+    },
+  }] });
+  const hookRules: HookRule[] = [
+    {
+      ...sampleHook("worktree-create"), event: "worktreeCreating",
+      tests: [[{ field: "request.kind", op: "in", value: ["branch-off", "checkout-branch"] }]],
+      actions: [bindShortcut(catalog.templates[0], "placement")],
+    },
+    {
+      ...sampleHook("command-launch"), event: "commandRunning",
+      tests: [[{ field: "workspace.id", op: "is_null", value: null }]],
+      actions: [{ type: "wrap", executable: "/opt/bin/launcher", args: ["--profile", "read only", ""] }],
+    },
+  ];
+  const base = settingsSchema.parse({ rules: [] });
+  const options = {
+    currentRules: [], currentHookRules: [], currentActionLists: [], mode: "replace" as const,
+    validation: { baseSettings: base, savedSettings: base, templates: catalog.templates, targets: [] },
+  };
+  const bundle = { rules: [], hookRules, actionLists: [] };
+  const exported = exportRulesConfigJson(bundle);
+  const imported = parseImportedRulesConfig(exported, options);
+  assert.ok(imported.ok);
+  assert.deepEqual(imported.hookRules, hookRules);
+
+  const [worktreeRule, commandRule] = hookRules;
+  const incompatible = exportRulesConfigJson({ ...bundle, hookRules: [{ ...worktreeRule, event: commandRule.event }] });
+  assert.equal(parseImportedRulesConfig(incompatible, options).ok, false);
 });
 
 test("replace accepts only complete v1 bundles, including explicit empty exports", () => {

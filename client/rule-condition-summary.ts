@@ -1,5 +1,5 @@
 import { isModelAction } from "../shared/action-bindings";
-import { comparisons, eventNames, fieldForKey, isPresence, type HookEvent, type Predicate } from "../shared/event-catalog";
+import { comparisons, eventNames, fieldForKey, isPresence, isStartup, type HookEvent, type Predicate } from "../shared/event-catalog";
 import { hookActions, type ActionList, type HookRule } from "../shared/hook-actions";
 import { uiLocale, uiText, type UiLocale } from "../shared/i18n";
 import { initialConditions, ruleExpression, ruleProviderSummary, type RecoveryRule } from "../shared/rules";
@@ -7,10 +7,8 @@ import { fieldChoice } from "./select-copy";
 
 export type RuleTimingCategory = "all" | "failed" | "events" | "startup";
 
-const startupEvents = new Set<HookEvent>(["create", "resume", "refresh"]);
-
 export function hookTimingCategory(event: HookEvent): "events" | "startup" {
-  return startupEvents.has(event) ? "startup" : "events";
+  return event === "creating" || isStartup(event) ? "startup" : "events";
 }
 
 export type FailureConditionSummary = {

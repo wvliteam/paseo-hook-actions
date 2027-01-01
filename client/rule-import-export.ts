@@ -6,7 +6,8 @@ import { z } from "zod";
 import { canonicalType } from "../shared/action-bindings";
 import { shortcutIdFor, type ActionTemplate } from "../shared/action-templates";
 import type { RecoverySettings } from "../shared/contracts";
-import { actionListSchema, actionTargetKind, hookRuleSchema, type ActionList, type HookAction, type HookRule, type Target } from "../shared/hook-actions";
+import { uiText } from "../shared/i18n";
+import { actionListSchema, actionTargetKind, denyReasonIssue, hookRuleSchema, type ActionList, type HookAction, type HookRule, type Target } from "../shared/hook-actions";
 import { MAX_RECOVERY_RULES, recoveryRuleSchema, type RecoveryRule } from "../shared/rules";
 import { MAX_HOOK_RULES } from "./hook-editor-state";
 import { validateRuleSettings } from "./shortcut-settings";
@@ -246,7 +247,10 @@ export function parseImportedRulesConfig(
   }
   const parsed = importBundleSchema.safeParse(rawJson);
   if (!parsed.success) {
-    const details = parsed.error.issues.map(issue => `${issue.path.join(".") || "json"}: ${issue.message}`).join("\n");
+    const details = parsed.error.issues.map(issue => uiText("导入字段 {{field}}：{{message}}", undefined, {
+      field: issue.path.join(".") || "json",
+      message: issue.message,
+    })).join("\n");
     return { ok: false, error: details };
   }
 
@@ -259,6 +263,13 @@ export function parseImportedRulesConfig(
   ]) {
     const issue = ruleRegexIssue(groups);
     if (issue) return { ok: false, error: id + " · " + issue };
+  }
+  for (const row of [...incoming.hookRules, ...incoming.actionLists]) {
+    for (const action of row.actions) {
+      if (action.shortcutId) continue;
+      const issue = denyReasonIssue(action);
+      if (issue) return { ok: false, error: row.id + " · " + issue };
+    }
   }
   if (options.mode === "merge" && !incoming.rules.length && !incoming.hookRules.length && !incoming.actionLists.length) {
     return { ok: false, error: "导入内容中未包含任何规则或共享动作链。" };

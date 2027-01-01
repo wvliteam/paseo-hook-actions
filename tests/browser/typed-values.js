@@ -33,7 +33,7 @@ async page => {
     if(rule.tests[0][0].value !== false || !rule.actions[0].shortcutId || rule.actions[0].params?.text?.fieldId !== "tool.name") throw new Error("typed values lost during save");
     await page.setViewportSize({width:375,height:820});
     await button("预览匹配").click();
-    await choose("预览时机","请求待处理时");
+    await choose("预览时机","展示请求前");
     await choose("请求种类","工具权限");
     await choose("请求提供选项.*","无选项");
     await page.getByRole("textbox",{name:"工具名",exact:true}).fill("fixture-tool");

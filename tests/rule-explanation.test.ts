@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { templateLibrarySchema } from "../shared/action-templates";
 import type { ActionTemplate } from "../shared/action-templates";
 import { builtinMessage } from "../shared/i18n";
 import { permissionBinding } from "../shared/event-catalog";
@@ -9,6 +10,7 @@ import { explainRuleSample } from "../shared/rule-explanation";
 import { checkDraftRules } from "../client/rule-checks";
 import { editableFailureConditions } from "../client/rule-legacy-edit";
 import { evaluateRecoveryRule, type RecoveryRule, type RuleSample } from "../shared/rules";
+import { templateSpec } from "../shared/value-spec";
 
 const sample: RuleSample = { provider: "codex", workspaceId: "sample-workspace", error: { message: "Timeout UPSTREAM_CODE." } };
 const hook = (id: string, patch: Partial<HookRule> = {}): HookRule => ({
@@ -19,6 +21,30 @@ const failure = (id: string, patch: Partial<RecoveryRule> = {}): RecoveryRule =>
   actions: [{ type: "note", text: id }], ...patch,
 });
 const config = (patch: Partial<HookConfig> = {}): HookConfig => ({ rules: [], hookRules: [], actionLists: [], ...patch });
+
+test("launch previews use the sampled workspace only for terminal and command rules", () => {
+  for (const event of ["terminalCreating", "commandRunning"] as const) {
+    const first = hook("scoped", {
+      event, workspaceIds: ["sample-workspace"],
+      tests: [[{ field: "workspace.id", op: "equal", value: "sample-workspace" }]],
+      actions: [{ type: "env", key: "REVIEW", value: "yes" }],
+    });
+    const settings = config({ hookRules: [first] });
+    const matching = explainRuleSample(settings, [], event, sample);
+    assert.equal(matching.rows[0].status, "first");
+    assert.deepEqual(matching.facts, { "workspace.id": sample.workspaceId });
+    const different = explainRuleSample(settings, [], event, { ...sample, workspaceId: "elsewhere" });
+    assert.equal(different.rows[0].status, "skipped");
+  }
+
+  const worktree = hook("placement", {
+    event: "worktreeCreating", tests: [[{ field: "request.kind", op: "equal", value: "branch-off" }]],
+    actions: [{ type: "worktreeSet", key: "branch", value: "feature/docs" }],
+  });
+  const preview = explainRuleSample(config({ hookRules: [worktree] }), [], worktree.event, sample, { "request.kind": "branch-off" });
+  assert.equal(preview.rows[0].status, "first");
+  assert.deepEqual(preview.facts, { "request.kind": "branch-off" });
+});
 
 test("draft checks use enabled rules, event, workspace and effective provider scope", () => {
   const grouped = failure("grouped", {
@@ -202,6 +228,22 @@ test("normal event previews select one matching rule and explain failed comparis
   ]);
 });
 
+test("a message preview reports the same decision as matching the supplied message facts", () => {
+  const rejectQueued = hook("reject-queued", {
+    event: "message",
+    tests: [[{ field: "message.source", op: "equal", value: "queue" }, { field: "message.text", op: "contains", value: "draft" }]],
+    actions: [{ type: "message", decision: "deny", reason: "Send the final version" }],
+  });
+  const allow = hook("allow", { event: "message", actions: [{ type: "message", decision: "allow" }] });
+  const document = config({ hookRules: [rejectQueued, allow] });
+  const pending = explainRuleSample(document, [], "message", sample, { "message.text": "Submit draft", "message.source": "queue" });
+  assert.deepEqual(pending.rows.map(row => row.status), ["first", "shadowed"]);
+  assert.deepEqual(renderActions(pending.firing[0].actions, pending.facts, "message"), rejectQueued.actions);
+
+  const final = explainRuleSample(document, [], "message", sample, { "message.text": "Submit final", "message.source": "queue" });
+  assert.deepEqual(final.firing.map(row => row.id), [allow.id]);
+});
+
 for (const event of ["slowRequest", "slowTurn"] as const) {
   test(`${event} previews evaluate each escalation independently`, () => {
     const hookRules = [3, 7, 20].map(minutes => hook(`due-${minutes}`, {
@@ -278,6 +320,33 @@ test("bound actions and their parameter fields come from the latest named action
   assert.equal(rendered[0].type === "note" && rendered[0].text, "from sample");
   assert.equal(document.actionLists[0].actions[0], action);
   assert.equal(action.text, "old message");
+});
+
+test("workspace preview matches the selected workspace and renders bound warnings from its fields", () => {
+  const templates = templateLibrarySchema.parse({ templates: [{
+    id: "archive-warning", name: "Archive warning",
+    action: { type: "workspaceWarning", params: { text: templateSpec("Check {{workspace.name}}. Recovery is pending: {{workspace.hasUncertainRecovery}}.") } },
+  }] }).templates;
+  const event = "workspaceArchiving";
+  const rule = hook("confirm-archive", {
+    event, workspaceIds: ["sample-workspace"],
+    tests: [[{ field: "workspace.hasUncertainRecovery", op: "equal", value: true }]],
+    actions: [{ type: "workspaceWarning", text: "Old warning", shortcutId: "archive-warning" }],
+  });
+  const document = config({ hookRules: [rule] });
+  const result = explainRuleSample(document, templates, event, sample, {
+    "workspace.name": "Release", "workspace.hasUncertainRecovery": true,
+  });
+  assert.equal(result.rows[0].status, "first");
+  assert.equal(result.facts.provider, undefined);
+  assert.equal(result.facts["workspace.id"], "sample-workspace");
+  const warnings = renderActions(result.firing[0].actions, result.facts, event);
+  assert.equal(warnings[0].type === "workspaceWarning" && warnings[0].text, "Check Release. Recovery is pending: true.");
+
+  const creation = hook("rename", { event: "workspaceCreating", actions: [{ type: "workspaceTitle", text: "New release" }] });
+  const preview = explainRuleSample(config({ hookRules: [creation] }), [], "workspaceCreating", sample);
+  assert.equal(preview.facts["workspace.id"], undefined);
+  assert.equal(preview.rows[0].status, "first");
 });
 
 test("permission matching sees the resolved action and respects request guard failures", () => {

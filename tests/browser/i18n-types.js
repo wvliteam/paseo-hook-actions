@@ -28,12 +28,16 @@ async page => {
     await typeButton.click();
     let menu=dialog.getByTestId('rule-select-options');
     await menu.waitFor();
-    await observe('英文动作类型11项及说明均使用英文',async()=>{
-      check(await menu.getByRole('button').count()===11,'wrong action type count');
+    await observe('所有动作类型及说明均使用英文', async () => {
+      const options = await menu.getByRole('button').all();
+      const expectedLabels = ['Set worktree option', 'Require path', 'Deny operation', 'Set launch wrapper'];
+      for (const label of expectedLabels) {
+        await button(menu, label).waitFor();
+      }
       check(!/[㐀-鿿]/u.test(await menu.innerText()),'action type menu still contains Chinese');
       check((await typeButton.textContent()).includes('Send prompt'),'selected label stayed Chinese');
-      for(let i=0;i<11;i++) {
-        await menu.getByRole('button').nth(i).focus();
+      for (const option of options) {
+        await option.focus();
         await page.getByTestId('rule-select-hint').waitFor();
         check(!/[㐀-鿿]/u.test(await page.getByTestId('rule-select-hint').innerText()),'action type description stayed Chinese');
       }

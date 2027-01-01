@@ -3,6 +3,7 @@ import test, { type TestContext } from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { PaseoApi, PaseoAgent, PaseoAgentUpdate } from "@getpaseo/client";
 import type { PluginHookAgent } from "@getpaseo/plugin/server";
 import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
@@ -47,6 +48,15 @@ async function fixture(t: TestContext, input: object) {
     sample: () => update?.({ kind: "upsert", agent: snapshot } as PaseoAgentUpdate) };
 }
 
+async function waitForPermissionRecord(runner: HookRunner, ready: (record: Awaited<ReturnType<HookRunner["history"]>>[number]) => boolean) {
+  for (let count = 0; count < 100; count++) {
+    const [record] = await runner.history(agent.id);
+    if (record && ready(record)) return record;
+    await delay(10);
+  }
+  assert.fail("permission action timed out");
+}
+
 for (const change of ["disable and re-enable", "unrelated rule"] as const) {
   test("permission guard handles a settings notification during the final settings read: " + change, async t => {
     const f = await fixture(t, { hookRules: [rule("permission", { type: "permission", decision: "allow" })] });
@@ -65,12 +75,12 @@ for (const change of ["disable and re-enable", "unrelated rule"] as const) {
           f.runtime.settingsChanged(f.config);
         });
       }, startSubmissionTimer));
-    await f.runtime.permission({ agent, request: f.request });
+    const decision = await f.runtime.permission({ agent, request: f.request });
     const [record] = await f.runner.history(agent.id);
-    assert.equal(f.responses.length, change === "unrelated rule" ? 1 : 0);
-    assert.equal(record.permission?.submission, change === "unrelated rule" ? "accepted" : "not_sent");
-    if (change === "unrelated rule") assert.ok(Number.isInteger(record.steps[0].durationMs));
-    else assert.equal(record.steps[0].durationMs, undefined);
+    assert.deepEqual(decision, change === "unrelated rule" ? { type: "allow" } : undefined);
+    assert.equal(f.responses.length, 0);
+    assert.equal(record.permission?.submission, change === "unrelated rule" ? "unknown" : "not_sent");
+    assert.equal(record.steps[0].durationMs, undefined);
   });
 }
 
@@ -85,7 +95,7 @@ test("a final resolution arriving during permission checks stops the automatic r
         resolution = f.runtime.resolved({ agent, requestId: identity, resolution: { behavior: "deny" } });
       });
     }, startSubmissionTimer));
-  await f.runtime.permission({ agent, request: f.request });
+  assert.equal(await f.runtime.permission({ agent, request: f.request }), undefined);
   await resolution;
   assert.deepEqual(f.responses, []);
   const [record] = await f.runner.history(agent.id);
@@ -93,6 +103,51 @@ test("a final resolution arriving during permission checks stops the automatic r
   assert.equal(record.permission?.final?.behavior, "deny");
   assert.equal(record.steps[0].durationMs, undefined);
   assert.equal(record.steps[0].failed, undefined);
+});
+
+test("a direct deny resolves from the hook payload without a pending request or response RPC", async t => {
+  const f = await fixture(t, {
+    hookRules: [rule("permission", { type: "permission", decision: "deny", reason: "Project policy" })],
+  });
+  f.snapshot.pendingPermissions = [];
+  const event = { agent, request: f.request };
+  assert.deepEqual(await f.runtime.permission(event), { type: "deny", message: "Project policy" });
+  assert.deepEqual(f.responses, []);
+  const [record] = await f.runner.history(agent.id);
+  assert.equal(record.state, "confirmed");
+  assert.equal(record.reason, "已生成权限决定");
+  assert.deepEqual(record.permission, {
+    decision: "deny", requestId: f.request.id, attempted: { behavior: "deny" }, submission: "unknown",
+  });
+  assert.equal(record.steps[0].completion, "decision_generated");
+  assert.equal(record.steps[0].submission, undefined);
+});
+
+test("option passthrough releases the hook before the daemon publishes a request", async t => {
+  const f = await fixture(t, {
+    hookRules: [rule("permission", { type: "permission", decision: "option", option: "once" })],
+  });
+  f.snapshot.pendingPermissions = [];
+  assert.equal(await f.runtime.permission({ agent, request: f.request }), undefined);
+  assert.deepEqual(f.responses, []);
+  f.snapshot.pendingPermissions = [f.request];
+  await waitForPermissionRecord(f.runner, record => record.permission?.submission === "accepted");
+  assert.deepEqual(f.responses, [{ requestId: f.request.id, response: { behavior: "allow", selectedActionId: "once" } }]);
+});
+
+test("an aborted blocking hook returns no decision", async t => {
+  const f = await fixture(t, { hookRules: [rule("permission", { type: "permission", decision: "allow" })] });
+  const abort = new AbortController();
+  const dispatch = f.runner.dispatch.bind(f.runner);
+  f.runner.dispatch = (event, target, identity, facts, perform) => dispatch(event, target, identity, facts,
+    (action, delivery, config, signal, beforePermission, startSubmissionTimer) => perform(action, delivery, config, signal, async attempt => {
+      await beforePermission(attempt);
+      abort.abort();
+    }, startSubmissionTimer));
+  assert.equal(await f.runtime.permission({ agent, request: f.request }, abort.signal), undefined);
+  assert.deepEqual(f.responses, []);
+  const [record] = await f.runner.history(agent.id);
+  assert.equal(record.permission?.submission, "not_sent");
 });
 
 test("compact alias waits for an idle workflow before consuming a context crossing", async t => {
@@ -125,9 +180,9 @@ for (const change of ["rule", "global", "request", "workspace", "option"] as con
         if (change === "workspace") f.snapshot.workspaceId = "other";
         if (change === "option") f.snapshot.pendingPermissions = [{ ...f.request, actions: [] }];
       }, startSubmissionTimer));
-    await f.runtime.permission({ agent, request: f.request });
+    assert.equal(await f.runtime.permission({ agent, request: f.request }), undefined);
+    const record = await waitForPermissionRecord(f.runner, entry => entry.state !== "pending");
     assert.equal(f.responses.length, 0, "changed request or configuration must not submit approval");
-    const [record] = await f.runner.history(agent.id);
     assert.equal(record.state, "skipped");
     assert.equal(record.permission?.submission, "not_sent");
     assert.equal(record.steps[0].durationMs, undefined);

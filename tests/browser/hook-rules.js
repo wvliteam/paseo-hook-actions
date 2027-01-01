@@ -133,7 +133,7 @@ async page => {
     await selectAction(dialog, 0, "工作区说明");
     await button("添加到草稿").click();
     await button("新增规则").click();
-    await choose("触发时机", "请求待处理时");
+    await choose("触发时机", "展示请求前");
     await button("添加匹配条件").click();
     await choose("字段", "请求种类");
     await choose("条件值", "工具权限");
@@ -142,7 +142,7 @@ async page => {
     await dialog.getByText(/agent\.permission\.before AND \$request\.kind equal "tool" AND/).waitFor();
     await choose("触发时机", "轮次失败后");
     await choose("触发时机", "轮次开始时");
-    await choose("触发时机", "请求待处理时");
+    await choose("触发时机", "展示请求前");
     await dialog.getByRole("button", { name: "执行动作: 拒绝并人工复查", exact: true }).waitFor();
     await button("条件值: 工具权限").waitFor();
     await button("添加到草稿").click();
@@ -181,7 +181,7 @@ async page => {
     await page.reload();
     await button("预览匹配").click();
     const previewDialog = page.getByRole("dialog", { name: "预览规则匹配" });
-    await choose("预览时机", "请求待处理时");
+    await choose("预览时机", "展示请求前");
     await choose("请求种类", "提问");
     await previewDialog.getByText("other-note", { exact: true }).waitFor();
     await previewDialog.getByText("首条命中", { exact: true }).waitFor();

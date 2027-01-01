@@ -2,7 +2,7 @@ import { useI18n } from "./i18n";
 import { useContext, type ReactNode } from "react";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
-import { fieldForKey } from "../shared/event-catalog";
+import { fieldForKey, supportsCustomMetadata, type HookEvent } from "../shared/event-catalog";
 import { parameterFieldMatches, templateSpec, templateText, type ValueSpec, type ValueType } from "../shared/value-spec";
 import { RuleInput } from "./rule-form";
 import { ActionMenuButton } from "./rule-select";
@@ -12,8 +12,9 @@ import { PendingRuleInputContext, pendingFieldId, type PendingFieldScope } from 
 import { fieldChoice } from "./select-copy";
 
 type Theme = PluginSurfaceProps["theme"];
-export function ValueSourceEditor({ label, value, expectedType, fieldIds, theme, change, literalControl, scope }: {
+export function ValueSourceEditor({ label, value, expectedType, fieldIds, event, theme, change, literalControl, scope }: {
   label: string; value: ValueSpec; expectedType: ValueType; fieldIds: string[]; theme: Theme;
+  event?: HookEvent;
   change(value: ValueSpec): void; literalControl?: ReactNode; scope: PendingFieldScope;
 }) {
   const { tx, locale } = useI18n();
@@ -25,7 +26,7 @@ export function ValueSourceEditor({ label, value, expectedType, fieldIds, theme,
     return { kind: "literal" as const, value: expectedType === "number" ? 1 : expectedType === "boolean" ? false : "" };
   };
   const options: { value: ValueSpec["kind"]; label: string }[] = [{ value: "literal", label: tx("固定值") }];
-  if (compatible.length || value.kind === "field") options.push({ value: "field", label: tx("事件字段") });
+  if (compatible.length || value.kind === "field" || (event && supportsCustomMetadata(event))) options.push({ value: "field", label: tx("事件字段") });
   if (expectedType === "string" || expectedType === "json") options.push({ value: "template", label: tx("文本模板") });
   return <View style={{ gap: 6 }}>
     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{label}</Text>
@@ -41,13 +42,13 @@ export function ValueSourceEditor({ label, value, expectedType, fieldIds, theme,
       }} />
     </View>}
     {value.kind === "literal" && literalControl}
-    {value.kind === "field" && <EventFieldPicker scope={scope} label={tx("选择字段")} value={value.fieldId} expectedType={expectedType}
+    {value.kind === "field" && <EventFieldPicker scope={scope} label={tx("选择字段")} value={value.fieldId} expectedType={expectedType} event={event}
       options={compatible.map(id => ({ value: id, label: fieldForKey(id)?.label ?? id }))}
       theme={theme}
       onSelect={fieldId => change({ kind: "field", fieldId })} />}
     {value.kind === "template" && <>
       <RuleInput label={label} value={templateText(value)} multiline theme={theme} onChange={text => change(templateSpec(text))} />
-      <ActionMenuButton label={tx("追加字段")} options={fieldIds.map(id => fieldChoice(id, undefined, locale))} theme={theme}
+      <ActionMenuButton label={tx("追加字段")} options={fieldIds.map(id => fieldChoice(id, event, locale))} theme={theme}
         onSelect={fieldId => change({ ...value, parts: [...value.parts, { kind: "field", fieldId }] })} />
     </>}
   </View>;

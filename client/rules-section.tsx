@@ -5,7 +5,7 @@ import { RuleTools, RuleSelector, type ManagementProps } from "./rule-tools";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
 import { Platform, Pressable, Text, TextInput, View } from "react-native";
-import { eventNames, hasIndependentThresholds } from "../shared/event-catalog";
+import { eventNames, hasIndependentThresholds, hasProviderScope } from "../shared/event-catalog";
 import type { HookRule } from "../shared/hook-actions";
 import { ruleProviderSummary, type RecoveryRule } from "../shared/rules";
 import { MAX_HOOK_RULES } from "./hook-editor-state";
@@ -262,11 +262,12 @@ export function RulesSection({
     <View pointerEvents="none" style={{ position: "absolute", left: 0, right: 0, height: 2, opacity: 0.9, backgroundColor: theme.colors.accent, ...(drag.drag.after ? { bottom: 0 } : { top: 0 }) }} />
   ) : null;
 
-  const hookProviderText = (rule: HookRule) => !rule.providers?.length
-    ? providerLabels.unconfigured
-    : rule.providers.includes("*")
-      ? providerLabels.all
-      : rule.providers.join(", ");
+  const hookProvider = (rule: HookRule) => {
+    if (!hasProviderScope(rule.event)) return null;
+    const label = !rule.providers?.length ? providerLabels.unconfigured
+      : rule.providers.includes("*") ? providerLabels.all : rule.providers.join(", ");
+    return <Text numberOfLines={1} style={{ color: mutedOnSurface0, fontSize: 12 }}>{tx("会话引擎：")}{label}</Text>;
+  };
 
   const dangerActionStyle = (state: Parameters<typeof table.action>[0]) => [
     table.action(state),
@@ -660,7 +661,7 @@ export function RulesSection({
                       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                         {secondaryId(rule)}
                         {timingBadge(hookTiming(rule), !rule.enabled)}
-                        <Text numberOfLines={1} style={{ color: mutedOnSurface0, fontSize: 12 }}>{tx("会话引擎：")}{hookProviderText(rule)}</Text>
+                        {hookProvider(rule)}
                       </View>
                     </View>
                     <View style={{ paddingHorizontal: 10, paddingVertical: 8, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1, gap: 3 }}>
@@ -715,7 +716,7 @@ export function RulesSection({
                       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                         {secondaryId(rule)}
                         {timingBadge(hookTiming(rule), !rule.enabled)}
-                        <Text numberOfLines={1} style={{ color: mutedOnSurface0, fontSize: 12 }}>{tx("会话引擎：")}{hookProviderText(rule)}</Text>
+                        {hookProvider(rule)}
                       </View>
                     </View>
                     <View style={{ flex: 1.55, minWidth: 0, gap: 2 }}>

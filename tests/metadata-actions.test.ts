@@ -62,21 +62,20 @@ test("permission result persists a custom status that a later turn rule reads, w
   assert.equal((await f.controller.hooks.history(agent.id)).find(r => r.ruleId === "remember")?.steps[0].completion, "acknowledged");
 });
 
-test("a permission response can terminate a note chain and attributes the final outcome to the response step", async t => {
+test("a direct permission decision can terminate a note chain", async t => {
   const rule = { id: "rules", providers: ["*"], workspaceIds: ["w"], event: "permission" as const, enabled: true, actions: [note, respond] };
   assert.equal(hookMatches(rule as HookRule, "permission", "codex", "w", { "request.kind": "question" }), false);
   assert.ok(canPlaceActions("permission", rule.actions));
   assert.ok(!canPlaceActions("permission", [respond, note]));
   assert.deepEqual(choicesForStep("permission", [respond], 1), []);
   const f = await setup(t, [rule]);
-  await f.runtime.permission({ agent, request: f.request });
-  await f.runtime.resolved({ agent, requestId: "req", resolution: { behavior: "deny" } });
+  assert.deepEqual(await f.runtime.permission({ agent, request: f.request }), { type: "deny" });
   const [row] = await f.controller.hooks.history(agent.id);
-  assert.deepEqual(f.decisions, ["deny"]);
-  assert.equal(row.state, "settled");
+  assert.deepEqual(f.decisions, []);
+  assert.equal(row.state, "confirmed");
   assert.match(row.steps[0].state, /备注已写入/);
-  assert.doesNotMatch(row.steps[0].state, /请求最终/);
-  assert.match(row.steps[1].state, /请求最终 deny/);
+  assert.equal(row.steps[1].state, "已生成权限决定");
+  assert.deepEqual(row.permission?.attempted, { behavior: "deny" });
 });
 
 test("metadata actions validate the namespace and distinguish literal deletion from a nullable field", () => {

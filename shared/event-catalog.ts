@@ -4,27 +4,45 @@ import { errorCodes } from "./error";
 import { CUSTOM_STATUS_KEY, CUSTOM_METADATA_PREFIX } from "./plugin-id";
 import { permissionDetails, PERMISSION_FIELDS_VERSION } from "./event-projection";
 
-export const hookEvents = ["completed", "create", "resume", "refresh", "started", "canceled", "permission",
-  "resolved", "tripped", "uncertain", "slowTurn", "slowRequest", "toolFailed", "contextHigh", "closed", "archived"] as const;
+const workspaceEvents = ["workspaceCreating", "workspaceCreated", "workspaceArchiving", "workspaceArchived"] as const;
+const launchEvents = ["worktreeCreating", "worktreeCreated", "terminalCreating", "commandRunning"] as const;
+export const hookEvents = ["completed", "creating", "created", "create", "resume", "refresh", "message", "started", "canceled", "permission",
+  "resolved", "tripped", "uncertain", "slowTurn", "slowRequest", "toolFailed", "contextHigh", "closed", "archived", ...workspaceEvents, ...launchEvents] as const;
 export type HookEvent = typeof hookEvents[number];
+export type WorkspaceEvent = typeof workspaceEvents[number];
+export type LaunchEvent = typeof launchEvents[number];
 export const eventNames: Record<HookEvent | "failed", string> = {
   failed: "轮次失败后", completed: "轮次成功后", create: "新会话启动前", resume: "恢复启动前",
-  refresh: "刷新启动前", started: "轮次开始时", canceled: "轮次取消后", permission: "请求待处理时",
+  creating: "会话创建前", created: "会话创建后", message: "发送消息前",
+  refresh: "刷新启动前", started: "轮次开始时", canceled: "轮次取消后", permission: "展示请求前",
   resolved: "请求处理后", uncertain: "恢复结果待确认", tripped: "自动恢复停止", slowTurn: "轮次耗时达阈值", slowRequest: "请求等待达阈值",
   toolFailed: "工具调用失败", contextHigh: "上下文达阈值", closed: "运行实例关闭后", archived: "会话归档后",
+  workspaceCreating: "工作区创建前", workspaceCreated: "工作区创建后", workspaceArchiving: "工作区归档前", workspaceArchived: "工作区归档后",
+  worktreeCreating: "Worktree 创建前", worktreeCreated: "Worktree 创建后", terminalCreating: "终端启动前", commandRunning: "命令运行前",
 };
 export const timings: Record<HookEvent | "failed", { label: string; description: string }> = {
   failed: { label: "agent.turn.after · failed", description: "实时轮次因错误结束，可记录、通知或执行恢复动作。" },
   completed: { label: "agent.turn.after · completed", description: "实时轮次成功结束。普通输入可触发备注、通知或元数据更新；提示、接续提示或压缩需用 /hook-input 发起任务并指定工作区。" },
   canceled: { label: "agent.turn.after · canceled", description: "实时轮次被取消，可按取消原因匹配规则。" },
   started: { label: "agent.turn.before", description: "实时轮次开始时触发，回放历史记录时会跳过。" },
+  creating: { label: "agent.create.before", description: "指定工作区后可设置会话配置和元数据。环境变量和 MCP 凭据会随会话保存，临时凭据请用启动规则。" },
+  created: { label: "agent.create.after", description: "会话记录创建完成后触发，可添加备注、发送通知或更新元数据。" },
   create: { label: "agent.open.before · create", description: "新建会话首次交互式启动前触发，动作仅作用于本次启动。" },
   resume: { label: "agent.open.before · resume", description: "已有会话恢复交互式运行前触发，动作仅作用于本次启动。" },
   refresh: { label: "agent.open.before · refresh", description: "已有会话刷新并重新交互式启动前触发，动作仅作用于本次启动。" },
-  permission: { label: "agent.permission.before", description: "权限、提问、计划或模式请求进入待处理状态时触发；自动应答仅支持工具权限。" },
+  message: { label: "agent.message.before", description: "提示消息发送或排队前触发，可允许或拒绝本次消息。" },
+  permission: { label: "agent.permission.before", description: "向用户展示请求前触发。只有工具权限支持自动应答。" },
   resolved: { label: "agent.permission.after", description: "请求被回答或清除后触发，可按结果匹配；不代表由本插件应答。" },
   closed: { label: "agent.close.after", description: "运行中的会话实例已关闭，会话记录仍然保留。" },
   archived: { label: "agent.archive.after", description: "会话的归档状态已保存，此时运行时清理可能仍在进行。" },
+  workspaceCreating: { label: "workspace.create.before", description: "创建工作区前可设置标题和插件自定义元数据。" },
+  workspaceCreated: { label: "workspace.create.after", description: "创建工作区后可发送通知。" },
+  workspaceArchiving: { label: "workspace.archive.before", description: "预览归档或进行普通归档时可显示警告。出现警告后需强制归档。" },
+  workspaceArchived: { label: "workspace.archive.after", description: "工作区归档后可发送通知。" },
+  worktreeCreating: { label: "worktree.create.before", description: "创建 Worktree 前可设置分支、名称和路径，或拒绝创建。" },
+  worktreeCreated: { label: "worktree.create.after", description: "创建 Worktree 后、注册工作区前，可检查 Worktree 中的路径或拒绝创建。" },
+  terminalCreating: { label: "terminal.create.before", description: "启动终端前可设置环境变量、指定启动包装程序或拒绝启动。" },
+  commandRunning: { label: "command.run.before", description: "运行 Worktree 的 setup、teardown 或服务端口命令前，可设置环境变量、指定启动包装程序或拒绝运行。" },
   uncertain: { label: "uncertain · 插件派生", description: "自动恢复的结果无法确认时触发，按故障标识提醒人工核对。" },
   tripped: { label: "tripped · 插件派生", description: "自动恢复进入熔断状态，插件停止该会话的自动恢复。" },
   slowTurn: { label: "slowTurn · 插件派生", description: "达到设定分钟数且轮次仍运行时提醒，不会终止轮次。" },
@@ -34,20 +52,31 @@ export const timings: Record<HookEvent | "failed", { label: string; description:
 };
 
 export const extraActionNames = { note: "添加时间线备注", notify: "发送通知", permission: "应答工具权限", "metadata.set": "更新元数据",
-  instruction: "追加启动说明", env: "设置环境变量", tool: "添加会话信息工具", mcp: "添加 MCP 服务" } as const;
+  instruction: "追加启动说明", env: "设置环境变量", tool: "添加会话信息工具", mcp: "添加 MCP 服务",
+  config: "设置会话配置", message: "决定是否放行消息", workspaceTitle: "设置工作区标题", workspaceWarning: "显示归档警告",
+  worktreeSet: "设置 Worktree 选项", deny: "拒绝操作", requirePath: "检查必需路径", wrap: "指定启动包装程序" } as const;
 export const extraActionParameters: Record<keyof typeof extraActionNames, string> = {
   note: "备注文本、替换事件字段", notify: "通知目标、正文、可选的每小时上限",
   "metadata.set": "自定义键、JSON 值或显式删除", permission: "回应方式、选项 ID 或拒绝理由", instruction: "说明文本、替换事件字段",
   env: "变量名、变量值", tool: "工具", mcp: "已登记的 MCP 服务",
+  config: "配置项、配置值", message: "允许或拒绝、可选的拒绝理由",
+  workspaceTitle: "标题文本、替换事件字段", workspaceWarning: "警告文本、替换事件字段",
+  worktreeSet: "选项、固定值或事件字段", deny: "固定拒绝理由", requirePath: "Worktree 内的固定相对路径", wrap: "包装程序的绝对路径、参数列表",
 };
 const feedback = ["note", "notify"] as const;
 const sessionUpdates = [...feedback, "metadata.set"] as const;
-const startup = ["instruction", "env", "tool", "mcp"] as const;
+const startup = ["instruction", "env", "tool", "mcp", "wrap"] as const;
+const launch = ["env", "deny", "wrap"] as const;
 export const eventActions = {
   failed: ["command", "prompt", "continue", ...sessionUpdates], completed: [...sessionUpdates, "prompt", "continue", "command"],
+  creating: ["config", "env", "mcp", "metadata.set"], created: sessionUpdates, message: ["message"],
   create: startup, resume: startup, refresh: startup, started: sessionUpdates, canceled: sessionUpdates,
   permission: [...sessionUpdates, "permission"], resolved: sessionUpdates, tripped: feedback, uncertain: feedback, slowTurn: feedback,
   slowRequest: feedback, toolFailed: feedback, contextHigh: [...feedback, "command"], closed: feedback, archived: feedback,
+  workspaceCreating: ["workspaceTitle", "metadata.set"], workspaceCreated: ["notify"],
+  workspaceArchiving: ["workspaceWarning"], workspaceArchived: ["notify"],
+  worktreeCreating: ["worktreeSet", "deny"], worktreeCreated: ["requirePath", "deny"],
+  terminalCreating: launch, commandRunning: launch,
 } as const;
 export type ActionKind = typeof eventActions[keyof typeof eventActions][number];
 export type Facts = Record<string, z.infer<ReturnType<typeof z.json>> | undefined | { readonly invalid: true }>;
@@ -79,12 +108,54 @@ function derived(label: string, resolverId: string, options: FieldOptions = {}):
 const bool = { boolean: true, values: ["true", "false"] } as const;
 const joined = { fromRequest: true } as const;
 export const requestKinds = ["tool", "plan", "question", "mode", "other"] as const;
+export const workspaceSourceKinds = ["directory", "managed_directory", "worktree"] as const;
+const worktreeRequestKinds = ["branch-off", "checkout-branch", "checkout-change-request", "checkout-github-pr"] as const;
 export const fields: Record<string, Field> = {
   provider: raw("会话引擎", ["agent", "provider"]), "workspace.id": raw("工作区 ID", ["agent", "workspaceId"], { nullable: true }),
+  "workspace.name": raw("工作区名称", ["workspace", "name"], { nullable: true }),
+  "workspace.cwd": raw("工作区目录", ["workspace", "cwd"]),
+  "workspace.projectId": raw("工作区项目 ID", ["workspace", "projectId"], { nullable: true }),
+  "workspace.archivedAt": raw("工作区归档时间", ["workspace", "archivedAt"], { nullable: true }),
+  "workspace.untrusted": raw("工作区来源不受信任", ["workspace", "untrusted"], bool),
+  "workspace.sourceKind": raw("工作区创建来源", ["workspace", "sourceKind"], { values: workspaceSourceKinds }),
+  "workspace.hasRunningAgents": raw("有运行中的会话", ["workspace", "hasRunningAgents"], bool),
+  "workspace.hasPendingPermissions": raw("有待处理的请求", ["workspace", "hasPendingPermissions"], bool),
+  "workspace.hasActiveRecovery": raw("有进行中的自动恢复", ["workspace", "hasActiveRecovery"], bool),
+  "workspace.hasUncertainRecovery": raw("有结果待确认的自动恢复", ["workspace", "hasUncertainRecovery"], bool),
+  "worktree.path": raw("Worktree 路径", ["worktree", "path"]),
+  "worktree.branch": raw("Worktree 分支", ["worktree", "branch"]),
+  "worktree.sourceCheckout": raw("源检出目录", ["worktree", "sourceCheckout"]),
+  "worktree.untrusted": raw("Worktree 来源不受信任", ["worktree", "untrusted"], bool),
+  "request.branch": raw("请求分支", ["request", "branch"]),
+  "request.slug": raw("请求 Worktree 名称", ["request", "slug"]),
+  "request.repoRoot": raw("仓库根目录", ["request", "repoRoot"]),
+  "request.sourceCheckout": raw("源检出目录", ["request", "sourceCheckout"]),
+  "request.baseRef": raw("起始引用", ["request", "baseRef"], { optional: true }),
+  "request.startPoint": raw("分支起点", ["request", "startPoint"], { optional: true }),
+  "request.forge": raw("代码托管平台", ["request", "forge"], { optional: true }),
+  "request.changeRequestNumber": raw("变更请求编号", ["request", "changeRequestNumber"], { optional: true, numeric: true }),
+  "request.githubPrNumber": raw("GitHub PR 编号", ["request", "githubPrNumber"], { optional: true, numeric: true }),
+  "request.headRef": raw("源分支引用", ["request", "headRef"], { optional: true }),
+  "request.headRepositoryOwner": raw("源仓库所有者", ["request", "headRepositoryOwner"], { optional: true }),
+  "request.headRepository": raw("源仓库", ["request", "headRepository"], { optional: true }),
+  "request.checkoutRefs": raw("检出引用", ["request", "checkoutRefs"], { optional: true, json: true }),
+  "request.pushRemoteUrl": raw("推送远端地址", ["request", "pushRemoteUrl"], { optional: true }),
+  "request.trackOriginHead": raw("跟踪源分支", ["request", "trackOriginHead"], { optional: true, ...bool }),
+  "request.source": raw("终端创建来源", ["request", "source"], { values: ["client", "agent", "script", "worktree"] }),
+  "request.input": raw("终端输入", ["request", "input"], { nullable: true }),
+  "request.args": raw("命令参数", ["request", "args"], { json: true }),
+  "request.purpose": raw("命令用途", ["request", "purpose"], { values: ["setup", "teardown", "port"] }),
   "agent.title": raw("会话标题", ["agent", "title"], { nullable: true }), "agent.id": raw("会话标识", ["agent", "id"]),
   "agent.cwd": raw("工作目录", ["agent", "cwd"]), "agent.parentAgentId": raw("父会话标识", ["agent", "parentAgentId"], { nullable: true }),
   "agent.background": raw("后台会话", ["agent", "background"], { ...bool, allowParameterBinding: false }),
   "metadata.customStatus": raw("插件自定义状态", ["agent", "metadata", CUSTOM_STATUS_KEY], { optional: true }),
+  "config.model": raw("会话模型", ["config", "model"], { optional: true }),
+  "config.modeId": raw("会话模式 ID", ["config", "modeId"], { optional: true }),
+  "config.thinkingOptionId": raw("思考选项 ID", ["config", "thinkingOptionId"], { optional: true }),
+  "message.text": raw("消息文本", ["request", "text"]),
+  "message.source": raw("消息来源", ["request", "source"], { values: ["user", "agent", "queue"] }),
+  "message.activeTurnBehavior": raw("活跃轮次处理方式", ["request", "activeTurnBehavior"], { optional: true }),
+  "message.messageId": raw("消息 ID", ["request", "messageId"], { optional: true }),
   "outcome.kind": raw("轮次结果", ["outcome", "kind"], { values: ["completed", "failed", "canceled"] }),
   "error.code": derived("错误码", "normalizedErrorCode", { optional: true }),
   "outcome.error.code": raw("原始错误码", ["outcome", "error", "code"], { optional: true }),
@@ -117,26 +188,53 @@ export const fields: Record<string, Field> = {
   "archive.time": raw("归档时间", ["archivedAt"]),
 };
 export const agentFieldKeys = ["provider", "workspace.id", "agent.title", "agent.id", "agent.cwd", "agent.parentAgentId", "agent.background", "metadata.customStatus"];
+const creatingAgentFieldKeys = ["provider", "workspace.id", "agent.title", "agent.cwd", "metadata.customStatus"];
+const messageAgentFieldKeys = ["provider", "workspace.id", "agent.title", "agent.id", "agent.cwd"];
 export const requestFieldKeys = ["request.kind", "request.id", "tool.name", "request.hasOptions", "request.provider", "request.name", "request.title", "request.description", "request.firstActionId",
   "request.firstActionLabel", "request.firstActionBehavior", "request.command", "request.cwd", "request.path", "request.url", "request.domain", "request.optionIds", "request.optionLabels", "request.optionBehaviors", "request.optionCount"];
-export const eventMeta: Record<EventTiming, { lane: "request" | "agent"; observer?: true }> = {
+export const eventMeta: Record<EventTiming, { lane: "request" | "agent" | "workspace" | "launch"; observer?: true }> = {
   failed: { lane: "agent" }, completed: { lane: "agent" }, create: { lane: "agent" }, resume: { lane: "agent" },
+  creating: { lane: "agent" }, created: { lane: "agent" }, message: { lane: "agent" },
   refresh: { lane: "agent" }, started: { lane: "agent" }, canceled: { lane: "agent" },
   permission: { lane: "request" }, resolved: { lane: "request" }, slowRequest: { lane: "request" },
   uncertain: { lane: "agent" }, tripped: { lane: "agent" }, slowTurn: { lane: "agent" },
   toolFailed: { lane: "agent", observer: true }, contextHigh: { lane: "agent", observer: true },
   closed: { lane: "agent" }, archived: { lane: "agent" },
+  workspaceCreating: { lane: "workspace" }, workspaceCreated: { lane: "workspace" },
+  workspaceArchiving: { lane: "workspace" }, workspaceArchived: { lane: "workspace" },
+  worktreeCreating: { lane: "launch" }, worktreeCreated: { lane: "launch" },
+  terminalCreating: { lane: "launch" }, commandRunning: { lane: "launch" },
 };
 export function isRequestLaneEvent(event: EventTiming): boolean { return eventMeta[event].lane === "request"; }
 export function isObserverEvent(event: EventTiming): boolean { return eventMeta[event].observer === true; }
+export function isWorkspaceEvent(event: EventTiming): event is WorkspaceEvent { return eventMeta[event].lane === "workspace"; }
+export function isLaunchEvent(event: EventTiming): event is LaunchEvent { return eventMeta[event].lane === "launch"; }
+export function hasProviderScope(event: EventTiming) { return !isWorkspaceEvent(event) && !isLaunchEvent(event); }
+export function hasWorkspaceScope(event: EventTiming) {
+  return event !== "workspaceCreating" && event !== "worktreeCreating" && event !== "worktreeCreated";
+}
+const workspaceIdentityFields = ["workspace.name", "workspace.cwd", "workspace.projectId"];
+const existingWorkspaceFields = ["workspace.id", ...workspaceIdentityFields, "workspace.archivedAt", "workspace.untrusted", "metadata.customStatus"];
 const specific: Record<EventTiming, readonly string[]> = {
   failed: ["turn.id", "outcome.kind", "error.code", "error.message", "outcome.error.code"],
   completed: ["turn.id", "outcome.kind"], create: [], resume: [], refresh: [], started: ["turn.id"],
+  creating: ["config.model", "config.modeId", "config.thinkingOptionId"], created: [],
+  message: ["message.text", "message.source", "message.activeTurnBehavior", "message.messageId"],
   canceled: ["turn.id", "cancel.reason", "outcome.kind"], permission: requestFieldKeys,
   resolved: [...requestFieldKeys, "resolution", "resolution.selectedActionId", "resolution.message", "resolution.interrupt"],
   uncertain: ["incident.id", "rule.id", "recovery.reason"], tripped: ["incident.id", "rule.id", "recovery.reason"],
   slowTurn: ["turn.id", "wait.minutes"], slowRequest: [...requestFieldKeys, "wait.minutes"],
-  toolFailed: ["turn.id", "tool.name", "tool.failures", "tool.callId", "tool.error.message", "tool.error.code", "tool.command", "tool.cwd", "tool.path", "tool.url", "tool.inputSummary", "tool.exitCode"], contextHigh: ["context.percent"], closed: [], archived: ["archive.time"] };
+  toolFailed: ["turn.id", "tool.name", "tool.failures", "tool.callId", "tool.error.message", "tool.error.code", "tool.command", "tool.cwd", "tool.path", "tool.url", "tool.inputSummary", "tool.exitCode"], contextHigh: ["context.percent"], closed: [], archived: ["archive.time"],
+  workspaceCreating: [...workspaceIdentityFields, "workspace.sourceKind", "metadata.customStatus"],
+  workspaceCreated: existingWorkspaceFields, workspaceArchived: existingWorkspaceFields,
+  workspaceArchiving: [...existingWorkspaceFields, "workspace.hasRunningAgents", "workspace.hasPendingPermissions", "workspace.hasActiveRecovery", "workspace.hasUncertainRecovery"],
+  worktreeCreating: ["request.kind", "request.branch", "request.slug", "request.path", "request.repoRoot", "request.sourceCheckout", "request.baseRef", "request.startPoint",
+    "request.forge", "request.changeRequestNumber", "request.githubPrNumber", "request.headRef", "request.headRepositoryOwner", "request.headRepository",
+    "request.checkoutRefs", "request.pushRemoteUrl", "request.trackOriginHead"],
+  worktreeCreated: ["worktree.path", "worktree.branch", "worktree.sourceCheckout", "worktree.untrusted"],
+  terminalCreating: ["workspace.id", "request.cwd", "request.source", "request.name", "request.command", "request.args", "request.input"],
+  commandRunning: ["workspace.id", "request.cwd", "request.purpose", "request.command"],
+};
 export function eventSpecificKeys(event: EventTiming): readonly string[] { return specific[event]; }
 export type FieldDefinition = Field & { id: string; displayPath: string };
 function displayPath(segments: readonly (string | number)[]) {
@@ -146,19 +244,61 @@ function displayPath(segments: readonly (string | number)[]) {
     return path ? path + "." + part : part;
   }, "");
 }
-// SDK open, joined permission and timeline events have different payload shapes.
+const launchCwd = raw("请求工作目录", ["request", "cwd"]);
+const launchFields: Partial<Record<LaunchEvent, Record<string, Field>>> = {
+  worktreeCreating: {
+    "request.kind": raw("Worktree 创建种类", ["request", "kind"], { values: worktreeRequestKinds }),
+    "request.path": raw("请求路径", ["request", "path"]),
+  },
+  terminalCreating: {
+    "workspace.id": raw("工作区 ID", ["request", "workspaceId"]),
+    "request.cwd": launchCwd,
+    "request.name": raw("终端名称", ["request", "name"], { nullable: true }),
+    "request.command": raw("请求命令", ["request", "command"], { nullable: true }),
+  },
+  commandRunning: {
+    "workspace.id": raw("工作区 ID", ["request", "workspaceId"], { nullable: true }),
+    "request.cwd": launchCwd,
+    "request.command": raw("请求命令", ["request", "command"]),
+  },
+};
+
+// SDK events expose some common fields at different paths.
 function definitionFor(event: EventTiming, id: string, base: Field = fields[id]): FieldDefinition {
-  const { source, pathSegments, resolverId, ...properties } = base;
+  const field = isLaunchEvent(event) ? launchFields[event]?.[id] ?? base : base;
+  const { source, pathSegments, resolverId, ...properties } = field;
   if (event === "resolved" && properties.fromRequest) return { ...properties, id, displayPath: id, source: "derived", resolverId: "joinedRequest" };
   if (event === "toolFailed" && id === "tool.name") return { ...properties, id, displayPath: id, source: "derived", resolverId: "failedToolName" };
   if (source === "derived") return { ...properties, id, displayPath: id, source, resolverId };
-  const path = event === "resolved" && id === "request.id" ? ["requestId"] :
-    isStartup(event) && pathSegments[0] === "agent" ? ["request", ...(id === "agent.id" ? ["agentId"] : pathSegments.slice(1))] : pathSegments;
+  let path = pathSegments;
+  if (event === "resolved" && id === "request.id") path = ["requestId"];
+  if (pathSegments[0] === "agent") {
+    if (isWorkspaceEvent(event)) {
+      if (id === "workspace.id") {
+        path = ["workspace", "id"];
+        properties.nullable = false;
+      } else if (pathSegments[1] === "metadata") {
+        path = ["workspace", ...pathSegments.slice(1)];
+      }
+    }
+    if (isStartup(event)) path = ["request", ...(id === "agent.id" ? ["agentId"] : pathSegments.slice(1))];
+    if (event === "message") path = ["request", ...pathSegments];
+    if (event === "creating") {
+      if (id === "workspace.id" || pathSegments[1] === "metadata") path = pathSegments.slice(1);
+      else path = ["config", ...pathSegments.slice(1)];
+      if (id === "agent.title") properties.optional = true;
+    }
+  }
+  if (event === "workspaceCreating" && workspaceIdentityFields.includes(id)) properties.optional = true;
   return { ...properties, id, source, pathSegments: path, displayPath: displayPath(path) };
 }
 const registeredFields = new Map<EventTiming, ReadonlyMap<string, FieldDefinition>>();
 for (const event of ["failed", ...hookEvents] as const) {
-  const keys = [...agentFieldKeys, ...specific[event]].filter(key => !(key === "agent.parentAgentId" &&
+  let agents = agentFieldKeys;
+  if (!hasProviderScope(event)) agents = [];
+  if (event === "creating") agents = creatingAgentFieldKeys;
+  if (event === "message") agents = messageAgentFieldKeys;
+  const keys = [...agents, ...specific[event]].filter(key => !(key === "agent.parentAgentId" &&
     (isStartup(event) || ["tripped", "uncertain", "toolFailed", "contextHigh", "slowRequest", "slowTurn"].includes(event))));
   registeredFields.set(event, new Map(keys.map(id => [id, definitionFor(event, id)])));
 }
@@ -177,8 +317,12 @@ export function fieldForKey(key: string): Field | undefined {
   const typeLabel = { string: "文本", number: "数值", boolean: "是/否", json: "JSON 值" }[type];
   return raw("自定义 " + name + " · " + typeLabel, ["agent", "metadata", CUSTOM_METADATA_PREFIX + name], { optional: true, nullable: type === "json", ...(type === "json" ? { json: true as const } : type === "number" ? { numeric: true as const } : type === "boolean" ? bool : {}) });
 }
+export function supportsCustomMetadata(event?: EventTiming) {
+  return event === undefined || (event !== "message" && !isLaunchEvent(event));
+}
+
 export function fieldDefinition(event: EventTiming, key: string, usage: FieldUsage = "condition") {
-  const custom = key.startsWith("metadata.custom.") ? fieldForKey(key) : undefined;
+  const custom = supportsCustomMetadata(event) && key.startsWith("metadata.custom.") ? fieldForKey(key) : undefined;
   const field = custom ? definitionFor(event, key, custom) : registeredFields.get(event)?.get(key);
   return field && allows(field, usage) ? field : undefined;
 }
@@ -239,10 +383,10 @@ function suppliedValue(payload: object, key: string, field: Field): unknown {
 }
 
 // Only registered values are projected. Requests expose selected scalars, never their whole input.
-export function projectFields(payload: object, keys: readonly string[]): Facts {
+export function projectFields(payload: object, keys: readonly string[], event?: EventTiming): Facts {
   const facts: Facts = {};
   for (const key of keys) {
-    const field = fieldForKey(key);
+    const field = event === undefined ? fieldForKey(key) : fieldDefinition(event, key);
     if (!field) continue;
     const result = classify(field, suppliedValue(payload, key, field), key);
     if (result.status === "value") facts[key] = result.value;
@@ -296,17 +440,17 @@ export function canonicalPredicate(test: Predicate): Predicate {
   if (field?.numeric && test.value.trim() && Number.isFinite(Number(test.value))) return { ...test, value: Number(test.value) };
   return test;
 }
-export function operators(key: string): Predicate["op"][] {
-  const field = fieldForKey(key);
+export function operators(key: string, event?: EventTiming): Predicate["op"][] {
+  const field = event === undefined ? fieldForKey(key) : fieldDefinition(event, key);
   if (field?.json) return ["exists", "not_exists", "is_null", "not_null"];
   const base: Predicate["op"][] = field?.numeric ? ["gte", "lte", "gt", "lt", "equal", "not_equal"] :
     field?.boolean ? ["equal", "not_equal"] : field?.values ? ["equal", "not_equal", "in"] :
       ["equal", "not_equal", "contains", "wildcard", "regex"];
   return [...base, "exists", "not_exists", ...(field?.nullable ? ["is_null", "not_null"] as const : [])];
 }
-export function conditionValueIssue(test: Predicate, mode: "strict" | "stored" = "strict") {
-  const field = fieldForKey(test.field);
-  if (!field || !operators(test.field).includes(test.op)) return "字段与运算符不兼容";
+export function conditionValueIssue(test: Predicate, mode: "strict" | "stored" = "strict", event?: EventTiming) {
+  const field = event === undefined ? fieldForKey(test.field) : fieldDefinition(event, test.field);
+  if (!field || !operators(test.field, event).includes(test.op)) return "字段与运算符不兼容";
   if (isPresence(test.op)) return;
   const { value } = canonicalPredicate(test);
   if (field.numeric) {
@@ -324,7 +468,7 @@ export function conditionValueIssue(test: Predicate, mode: "strict" | "stored" =
   }
 }
 export function testPredicate(test: Predicate, facts: Facts, event: EventTiming, budget?: RegexWorkBudget) {
-  if (conditionValueIssue(test)) return false;
+  if (conditionValueIssue(test, "strict", event)) return false;
   const result = readField(event, test.field, facts);
   if (test.op === "not_exists") return result.status === "missing";
   if (result.status !== "value") return false;

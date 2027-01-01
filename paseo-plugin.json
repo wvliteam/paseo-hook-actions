@@ -8,7 +8,7 @@
     "assets/screenshot-match-preview.png"
   ],
   "requirements": {
-    "paseo": ">=0.17.4"
+    "paseo": ">=0.23.2"
   },
   "translations": {
     "zh-CN": {

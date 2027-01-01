@@ -2,7 +2,7 @@ import { useI18n } from "./i18n";
 import { useContext, useState } from "react";
 import { View, Text } from "react-native";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { fieldForKey, type HookEvent } from "../shared/event-catalog";
+import { fieldForKey, isWorkspaceEvent, supportsCustomMetadata, type HookEvent } from "../shared/event-catalog";
 import type { ValueType } from "../shared/value-spec";
 import { PendingRuleInputContext, pendingFieldId, type PendingFieldScope } from "./modal-dirty-guard";
 import { RuleSelect } from "./rule-select";
@@ -27,7 +27,7 @@ export function EventFieldPicker({ label: suppliedLabel, value, options, theme, 
   const draft = raw === undefined ? undefined : JSON.parse(raw) as { type: ValueType; name: string };
   const type = draft?.type ?? defaultType;
   const name = draft?.name ?? match?.[2] ?? "";
-  const custom = !!match || !!draft || openEditorKey === editorKey;
+  const custom = supportsCustomMetadata(event) && (!!match || !!draft || openEditorKey === editorKey);
   const write = (next?: string) => {
     if (pendingInputs) pendingInputs.set(pendingId, next);
     else setLocal(next === undefined ? undefined : { key: editorKey, raw: next });
@@ -46,8 +46,18 @@ export function EventFieldPicker({ label: suppliedLabel, value, options, theme, 
     !name.trim().split(".").some(p => ["__proto__", "constructor", "prototype"].includes(p)) &&
     (!expectedType || expectedType === "json" || type === expectedType);
   const all = options.some(option => option.value === value) || !fieldForKey(value) ? options : [...options, { value, label: value }];
+  const choices = all.map(option => fieldChoice(option.value, event, locale));
+  if (supportsCustomMetadata(event)) {
+    choices.push({
+      value: "$custom",
+      label: tx("自定义元数据字段…"),
+      description: tx(event && isWorkspaceEvent(event)
+        ? "按类型和键名读取工作区自定义元数据，类型须与保存值一致。"
+        : "按类型和键名读取会话自定义元数据，类型须与保存值一致；字段路径保持原值。"),
+    });
+  }
   return <View style={{ gap: 6 }}>
-    <RuleSelect label={label} value={value} options={[...all.map(option => fieldChoice(option.value, event, locale)), { value: "$custom", label: tx("自定义元数据字段…"), description: tx("按类型和键名读取会话自定义元数据，类型须与保存值一致；字段路径保持原值。") }]} disabled={disabled} theme={theme}
+    <RuleSelect label={label} value={value} options={choices} disabled={disabled} theme={theme}
       wrapSelectedValue={wrapSelectedValue}
       onSelect={next => { if (next === "$custom") setOpenEditorKey(editorKey); else apply(next); }} />
     {custom && <>

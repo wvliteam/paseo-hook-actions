@@ -1,6 +1,6 @@
 # Hooks、Actions 与可配置参数参考
 
-本文介绍设置界面中可直接选择、填写或引用的 **17 个 Hook 时机、11 种 Action 类型**及其参数。`failed` 单独保存为失败规则，其余 16 个时机保存为事件规则。
+本文介绍设置界面中可直接选择、填写或引用的 **28 个 Hook 时机、19 种 Action 类型**及其参数。`failed` 单独保存为失败规则，其余 27 个时机保存为事件规则。
 
 ## 1. 配置入口与组织方式
 
@@ -13,7 +13,7 @@
 | 动作管理 | 命名动作、选择内置类型、配置完整参数、编辑或删除 | 保存动作；引用规则使用最新参数 |
 | 共享动作链 | 创建、编辑、删除有序步骤；失败规则与事件规则可绑定同一链 | 应用动作链到草稿后保存规则；修改增加修订号 |
 | 管理通知目标和 MCP 服务 | 登记目标标识、种类及连接参数。Webhook 可发送草稿测试通知 | 浏览时直接保存。编辑规则时仅可暂存新增目标，点击「保存规则」后一并生效。测试会直接发送当前草稿，不保存目标 |
-| 其他事件规则 | 编辑、复制、搜索与筛选其余 16 个 Hook 时机的事件规则；只读展示成功后提示次数上限 | 应用到草稿后保存 |
+| 其他事件规则 | 编辑、复制、搜索与筛选其余 27 个 Hook 时机的事件规则；只读展示成功后提示次数上限 | 应用到草稿后保存 |
 | 预览匹配 | 按样例解释匹配、前序遮挡和独立到期，也可用观察样本单条或批量对比已保存规则与草稿 | 仅预览，不发送动作 |
 | 导入 / 导出 | 复制依赖清单，映射本地动作和目标，手动保存并比较命名版本 | 版本单独保存。导入或恢复到草稿后需保存规则才会生效 |
 | 规则执行状态 | 在「规则统计」搜索规则标识，查看执行次数、失败率和失败分类，按失败次数或平均步骤耗时排序。查看记录后可返回原统计列表 | 查询当前会话符合已应用筛选条件的保留历史，不执行动作 |
@@ -56,10 +56,21 @@
 | completed | agent.turn.after · completed | 实时轮次成功结束 | note、notify、metadata.set、prompt、continue、command | turn.id、outcome.kind |
 | canceled | agent.turn.after · canceled | 实时轮次取消 | note、notify、metadata.set | turn.id、outcome.kind、cancel.reason |
 | started | agent.turn.before | 实时轮次开始 | note、notify、metadata.set | turn.id |
-| create | agent.open.before · create | 新建会话交互式启动前 | instruction、env、tool、mcp | 无 |
-| resume | agent.open.before · resume | 已有会话交互式恢复前 | instruction、env、tool、mcp | 无 |
-| refresh | agent.open.before · refresh | 已有会话交互式刷新前 | instruction、env、tool、mcp | 无 |
-| permission | agent.permission.before | 权限请求或提问进入待处理状态 | note、notify、metadata.set、permission | 请求字段 |
+| worktreeCreating | worktree.create.before | 获取 Git 引用和创建目录前 | worktreeSet、deny | 创建请求 |
+| worktreeCreated | worktree.create.after | 工作树已创建，工作区尚未注册 | requirePath、deny | 实际工作树 |
+| terminalCreating | terminal.create.before | 在工作区新建终端前 | env、wrap、deny | 终端请求 |
+| commandRunning | command.run.before | 执行 setup、teardown 或端口脚本前 | env、wrap、deny | 命令请求 |
+| workspaceCreating | workspace.create.before | 显式创建工作区前 | workspaceTitle、metadata.set | 创建请求字段 |
+| workspaceCreated | workspace.create.after | 工作区记录已创建且目录可用 | notify | 工作区字段 |
+| workspaceArchiving | workspace.archive.before | 预览归档或普通归档前 | workspaceWarning | 工作区字段、活动状态 |
+| workspaceArchived | workspace.archive.after | 工作区归档成功后 | notify | 工作区字段 |
+| creating | agent.create.before | 创建会话并保存配置前 | config、env、mcp、metadata.set | config.model、config.modeId、config.thinkingOptionId |
+| created | agent.create.after | 普通会话创建完成，不含导入或恢复 | note、notify、metadata.set | 无 |
+| message | agent.message.before | 发送消息或排队前 | message | message.text、message.source、message.activeTurnBehavior、message.messageId |
+| create | agent.open.before · create | 新建会话交互式启动前 | instruction、env、tool、mcp、wrap | 无 |
+| resume | agent.open.before · resume | 已有会话交互式恢复前 | instruction、env、tool、mcp、wrap | 无 |
+| refresh | agent.open.before · refresh | 已有会话交互式刷新前 | instruction、env、tool、mcp、wrap | 无 |
+| permission | agent.permission.before | 向用户展示权限请求或提问前 | note、notify、metadata.set、permission | 请求字段 |
 | resolved | agent.permission.after | 请求已处理 | note、notify、metadata.set | 请求字段、处理结果字段 |
 | closed | agent.close.after | 运行实例关闭，会话记录保留 | note、notify | 无 |
 | archived | agent.archive.after | 归档状态已保存 | note、notify | archive.time |
@@ -72,7 +83,14 @@
 
 ### 2.1 使用前提
 
-- 自动规则执行入口会跳过后台 agent。条件选择器虽提供 agent.background，不能据此让后台自动规则执行。
+- 工作区规则不依赖 Agent 或 Provider。创建前可按来源和请求参数筛选，其余三个时机还可指定已有工作区。查找或导入已有目录不会执行创建前规则。
+- 归档预览和普通归档都会检查警告，不发送通知或改动数据。首条命中规则的每个警告动作会生成一条警告。出现警告时普通归档停止，用户可以强制归档。强制归档跳过检查，归档成功后仍会触发通知。检查抛错或超过宿主的 30 秒时限时，Paseo 会返回检查失败警告。
+- 工作区事件不写入某个会话的执行记录。通知发送失败可查看插件日志。
+
+- 带有后台标识的会话事件跳过后台 Agent。creating 跳过内部任务。message 的请求没有后台标识。
+- creating 必须选择工作区。会话配置、元数据和 MCP 服务会随会话保存，禁用插件后仍然保留。MCP 目标中引用的环境变量会解析为实际值，包含凭据时建议改用启动规则。Paseo 0.23.2 会保存创建时的 env 并在恢复和刷新时复用。临时变量请用启动规则。创建前动作报错会导致创建失败。
+- message 只接受一个决策。来源 user 表示普通输入，queue 表示用户选择排队发送，agent 表示代 Agent 发送。正文不含附件或图片。新会话的首条消息可能在会话创建前就被检查。creating 和 message 直接返回结果，不写入会话执行历史。
+- 消息或工具权限决策中，任何插件拒绝都优先。Hook 抛错、超时或返回无效结果时，Paseo 忽略普通插件的决定，对必需插件则按拒绝处理。权限规则内部跳过或前序动作失败时，插件可能正常返回空决定，此时仍由其他插件和宿主决定。
 - create/resume/refresh 只修改本次交互式启动请求；导入和非交互式打开跳过。启动规则必须选择至少一个工作区。
 - completed 的备注、通知、元数据更新可由普通输入触发，要求稳定的轮次标识；模型动作（command、prompt、continue）还需要通过 /hook-input 任务内容 确认用户输入来源，并指定至少一个工作区。插件自动轮次不会递归触发成功链。
 - permission 中只要含应答动作，整条规则隐含要求 request.kind equal tool；其他请求可继续匹配后面的反馈规则。
@@ -87,10 +105,10 @@
 | 界面配置 | 数据含义 | 约束或行为 |
 | --- | --- | --- |
 | 规则 ID | id | 1–64 字符；首字符为字母或数字，其余可含字母、数字、点、下划线、连字符；跨失败/事件规则也不能重复 |
-| 启用规则 | enabled | 从空白表单新建失败规则或事件规则时均默认停用。场景预设采用各自的启用配置；切换新规则的时机时保留启用状态、标识、工作区和引擎范围。执行还受插件总开关控制 |
+| 启用规则 | enabled | 从空白表单新建失败规则或事件规则时均默认停用。场景预设采用各自的启用配置；切换新规则的时机时保留启用状态、标识和目标时机支持的工作区及引擎范围。执行还受插件总开关控制 |
 | Hook 时机 | event；失败规则单独保存 | 决定可选字段、操作符和动作 |
-| 工作区范围 | workspaceIds | 不限定表示全部；使用稳定 ID；启动规则和成功事件模型动作必须限定 |
-| Provider 条件 | 条件中的 provider | 新配置可通过条件限制；事件规则还提供会话引擎范围多选，可选择全部引擎（*）或具体引擎。自定义引擎可用逗号分隔，点击「添加引擎」后才会纳入所选范围；未添加的输入须先应用或清空才能提交 |
+| 工作区范围 | workspaceIds | 工作区创建前及 Worktree 创建前后不可指定。其他时机不限定表示全部。使用稳定 ID。会话创建前规则、启动规则和成功事件模型动作必须限定 |
+| Provider 条件 | 条件中的 provider | 工作区、Worktree、终端和命令事件不可选。会话事件可通过条件限制；事件规则还提供会话引擎范围多选，可选择全部引擎（*）或具体引擎。自定义引擎可用逗号分隔，点击「添加引擎」后才会纳入所选范围；未添加的输入须先应用或清空才能提交 |
 | 条件组 | failed 为 conditions，其他为 tests | 组内 AND、组间 OR；失败规则 1–256 组，事件规则最多 32 组，每组 1–16 条；普通事件可不设条件 |
 | 执行步骤 | actions | 每条规则 1–8 步，按顺序执行；快捷动作参数到动作管理修改 |
 | 匹配优先级 | 列表顺序 | 数字越小越优先；普通事件取首条匹配规则，超时升级继续检查尚未触发的到期规则 |
@@ -120,16 +138,18 @@ equal/not_equal 区分大小写；contains 忽略大小写；wildcard 仅把 * �
 
 ### 4.1 通用会话字段
 
+下表适用于会话事件。其他事件的字段见 4.7 和 4.8。
+
 | 字段 | 类型 | 范围与说明 |
 | --- | --- | --- |
 | provider | string | 所有时机，provider ID |
 | workspace.id | string / null | 所有时机，工作区 ID |
 | agent.title | string / null | 所有时机，会话标题 |
-| agent.id | string | 所有时机，当前 Agent ID |
+| agent.id | string | 除 creating 外，当前 Agent ID |
 | agent.cwd | string | 所有时机，工作目录 |
-| agent.parentAgentId | string / null | failed、completed、started、canceled、permission、resolved、closed、archived；其他时机未登记 |
-| agent.background | boolean | 所有时机可作条件，不能绑定参数；后台执行仍会跳过 |
-| metadata.customStatus | string，可缺失 | 所有时机；读取 paseo-turn-limit-recovery.custom.status |
+| agent.parentAgentId | string / null | failed、completed、started、canceled、created、permission、resolved、closed、archived；其他时机未登记 |
+| agent.background | boolean | 除 creating、message 外可作条件，不能绑定参数；后台执行仍会跳过 |
+| metadata.customStatus | string，可缺失 | 除 message 外；读取 paseo-turn-limit-recovery.custom.status |
 
 ### 4.2 轮次、错误及派生状态
 
@@ -210,7 +230,7 @@ equal/not_equal 区分大小写；contains 忽略大小写；wildcard 仅把 * �
 
 ### 4.6 自定义元数据
 
-所有时机可在字段选择器选择“自定义元数据字段…”，填写类型和键名。
+除 message 外，会话事件和工作区事件可在字段选择器选择“自定义元数据字段…”，填写类型和键名。
 
 格式为 metadata.custom.<类型>.<键名>，读取 paseo-turn-limit-recovery.custom.<键名>。
 
@@ -225,6 +245,28 @@ equal/not_equal 区分大小写；contains 忽略大小写；wildcard 仅把 * �
 
 metadata.set 写入键校验仅要求 custom 前缀及非空后缀，比读取选择器更宽；需要跨 Hook 读取时应遵守上述较严格命名规则。
 
+### 4.7 工作区字段
+
+工作区的 metadata.customStatus 和 metadata.custom.* 读取工作区自身的元数据，与会话分别存储。配置创建前的多个步骤时，每个字段引用都读取原始请求。
+
+| 字段 | 可用时机与含义 |
+| --- | --- |
+| workspace.name | 创建前为请求中的可选标题，其他时机为工作区名称，可为空 |
+| workspace.cwd | 创建前为 directory 的 path 或 worktree 的 cwd，可能缺失。其他时机为实际目录 |
+| workspace.projectId | 创建前取来源中的可选项目 ID。已创建的工作区可为 null |
+| workspace.sourceKind | 仅创建前，取 directory、managed_directory 或 worktree |
+| workspace.id、workspace.untrusted、workspace.archivedAt | 创建后、归档前和归档后可用，分别为工作区 ID、来源是否不受信任和归档时间。未归档时归档时间为 null |
+| workspace.hasRunningAgents、workspace.hasPendingPermissions | 仅归档前，分别表示工作区内是否有运行中的会话、待处理请求，包括后台会话 |
+| workspace.hasActiveRecovery、workspace.hasUncertainRecovery | 仅归档前，分别表示工作区内是否有进行中的自动恢复或接续任务、结果待确认的任务 |
+
+### 4.8 Worktree、终端和命令字段
+
+- Worktree 创建前可按 `request.kind`、`request.repoRoot`、`request.sourceCheckout`、`request.branch`、`request.slug`、`request.path` 筛选。不同来源还可提供 request 下的 baseRef、startPoint、forge、changeRequestNumber、githubPrNumber、headRef、headRepositoryOwner、headRepository、checkoutRefs、pushRemoteUrl 和 trackOriginHead。Git 仍可能调整最终分支名。目录由 Paseo 创建，指定的绝对路径必须尚不存在。
+- 创建后读取 `worktree.path`、`worktree.branch`、`worktree.sourceCheckout`、`worktree.untrusted`。若拒绝或必需路径检查失败，Paseo 中止创建并清理新工作树。恢复已归档的工作树不会触发这两个时机。
+- 终端请求提供 `request.cwd`、`request.source`（client、agent、script、worktree）、`request.name`、`request.command`、`request.args` 和 `request.input`。默认 Shell 的 command 为 null。脚本和工作树终端在 Shell 启动后输入的内容见 input。Daemon 重启后接管已有终端不会再次触发。
+- 命令请求提供 `request.cwd`、`request.purpose`（setup、teardown、port）和 `request.command`。仅覆盖 paseo.json 的工作树初始化、清理命令以及项目或 Daemon 配置的 servicePorts.portScript。拒绝 teardown 会保留工作树目录。终端内手动输入的命令不会触发。
+- 终端和命令可限制工作区。按路径归档且工作区记录已不存在时，命令的工作区 ID 为 null。
+
 ## 5. Action 类型及参数
 
 “可绑定”表示可选择固定值、事件字段、文本模板；数字参数仅支持固定值或数字字段。
@@ -236,16 +278,26 @@ metadata.set 写入键校验仅要求 custom 前缀及非空后缀，比读取�
 | continue | prompt：可绑定字符串；completion：完成条件 | 执行同 prompt，提供可修改的接续默认文本，不是独立 provider 恢复命令 |
 | note | text：可绑定字符串 | 非空、最多 4000 字符；追加插件时间线备注，不消耗模型轮次 |
 | notify | text：可绑定字符串；target：Webhook 目标；maxPerHour：可选、可绑定数字 | 正文非空、最多 4000 字符；次数为正整数；目标须已登记为 webhook |
-| metadata.set | patch：一个或多个自定义键及各自值来源；每键可选写入/替换或删除 | 支持 JSON、字段引用、文本模板；只写当前会话 custom 命名空间，不消耗模型轮次 |
+| metadata.set | patch：一个或多个自定义键及各自值来源；每键可选写入/替换或删除 | 支持 JSON、字段引用、文本模板；写入当前会话或新工作区的 custom 命名空间，不消耗模型轮次 |
 | instruction | text：可绑定字符串 | 非空、最多 4000 字符；追加本次启动系统说明，同文去重，不消耗模型轮次 |
-| env | key：变量名；value：可绑定字符串 | key 满足 [A-Za-z_][A-Za-z0-9_]*；value 最多 4000 字符，可为空；只修改本次启动环境 |
+| env | key：变量名；value：可绑定字符串 | key 满足 [A-Za-z_][A-Za-z0-9_]*；value 最多 4000 字符，可为空；creating 保存到会话，启动规则仅修改本次环境 |
 | tool | name 可选 5 个内置工具之一 | 附加受限内置 Agent 工具：`session_context`（当前会话/工作区/provider ID）、`hook_metadata_get`/`hook_metadata_set`（读写本会话 `paseo-turn-limit-recovery.custom.*` 元数据；注意该命名空间与规则读取的 `metadata.customStatus`/`metadata.custom.*` 共用，勿将其用于自动批准权限或敏感启动注入的信任判断）、`hook_notify`（向已登记 Webhook 发通知，按会话计 20 次/小时，不暴露 URL/凭据，信封 `event` 为 `tool.hook_notify`）、`hook_status`（只读恢复与近期执行摘要） |
-| mcp | target：已登记 MCP 服务 | 将服务加入本次启动请求，不在 Hook 触发时直接调用 MCP 工具 |
-| permission | decision：allow/deny/option；option：选项 ID；reason：可绑定拒绝理由 | 仅工具请求；option 模式必填当前选项 ID，最多 256 字符；deny 才能填 reason，最多 1000 字符；只可放末步 |
+| worktreeSet | key 选 branch、slug 或 path，value 为目标值 | 只修改所选字段。修改 slug 不会重算目标路径 |
+| requirePath | path 为工作树内的相对路径 | 要求文件或目录存在，符号链接解析后仍须位于工作树内 |
+| deny | text 为固定拒绝理由 | 中止当前操作，向 Paseo 返回错误 |
+| wrap | executable 为 Daemon 上的绝对路径，args 为字符串数组 | 只作用于本次启动，路径和参数均为固定值 |
+| workspaceTitle | text，可绑定字符串 | 创建前设置非空标题，同一条规则只能设置一次 |
+| workspaceWarning | text，可绑定字符串 | 归档前向用户展示警告，建议说明要先处理的事项 |
+| config | key 选 model、modeId 或 thinkingOptionId，value 填 Provider 支持的非空标识 | 保存到新会话，同一个配置项只能设置一次 |
+| message | decision 选 allow 或 deny | 仅 deny 可填写固定理由，最多 400 字符 |
+| mcp | target：已登记 MCP 服务 | creating 保存到会话配置，启动规则只加入本次启动请求，不在 Hook 触发时直接调用 MCP 工具 |
+| permission | decision：allow/deny/option；option：选项 ID；reason：可绑定拒绝理由 | 仅工具请求；option 模式必填当前选项 ID，最多 256 字符；deny 才能填 reason，最多 400 字符；只可放末步 |
 
-通知次数按**规则 + 会话**共用最近一小时的记录，不是快捷动作全局预算或各步骤独立预算。同规则多个 notify 会消耗同份记录，达到上限会停止后继步骤；未填时不施加此动作的显式通知次数限制。
+例如，设置 `{"type":"wrap","executable":"/opt/bin/sandbox-run","args":["--profile","local dev"]}` 后，Paseo 会在这三个参数后追加原程序和参数。`local dev` 是一个参数。只使用可信的包装程序。Windows 的 .cmd 和 .bat 会经过 cmd.exe。其他插件已指定不同包装程序时启动失败。Agent 的 Provider 需要支持 `launchWrap`。包装终端会关闭 Paseo Shell 集成，脚本无法上报完成状态。setup 和 teardown 包装的是 Shell，port 包装的是端口脚本本身。
 
-权限 allow/deny 直接提交对应行为，option 采用指定选项的实际 allow/deny 行为。提交前重查完整请求快照、选项、工作区及规则；请求已处理或变化时不继续应答。
+通知次数按**规则 + 会话**或**规则 + 工作区**共用最近一小时的记录，不是快捷动作全局预算或各步骤独立预算。同规则多个 notify 会消耗同份记录，达到上限会停止后继步骤；未填时不施加此动作的显式通知次数限制。
+
+权限 allow/deny 在展示前直接返回。Paseo 采用直接决策后不会触发 resolved，记录表示本插件作出的决定。option 需要等待请求进入待处理列表，再核对完整请求、选项、工作区及规则，提交指定选项。已被宿主工具策略处理的请求不会进入权限 Hook。
 
 ### 5.1 值来源
 
@@ -255,7 +307,7 @@ metadata.set 写入键校验仅要求 custom 前缀及非空后缀，比读取�
 | 事件字段 | 选择当前 Hook 登记且类型兼容的字段 | 保留原类型；缺失、不可用、无效时停止 |
 | 文本模板 | 固定文本与字段组合，如 会话 {{agent.id}} 等待 {{wait.minutes}} 分钟 | 替换一次；结果为字符串；数字/布尔转文本，JSON 序列化，null 不可插入 |
 
-可设值来源的参数：prompt.prompt、continue.prompt、note.text、notify.text、notify.maxPerHour、instruction.text、env.value、permission.reason，以及 metadata.set.patch 每个键的值。
+可设值来源的参数：workspaceTitle.text、workspaceWarning.text、prompt.prompt、continue.prompt、note.text、notify.text、notify.maxPerHour、instruction.text、env.value、permission.reason，以及 metadata.set.patch 每个键的值。
 
 command、tool.name、target、环境变量名、权限 decision/option、completion 不支持事件字段绑定。maxPerHour 不接受文本模板。元数据模板结果是 JSON 字符串，不会再解析成对象。
 
@@ -289,11 +341,13 @@ command、tool.name、target、环境变量名、权限 decision/option、comple
 
 Webhook 默认拒绝环回、私有、链路本地和基准测试网段（`198.18.0.0/15`）等受限 IP 字面量，以及 `localhost`、`*.localhost`、`*.local`、`*.internal`。校验只检查 URL，不查询 DNS，其他域名仍可能解析到内网地址。勾选「允许访问本机与私有网络地址」也不能在 URL 中使用用户名或密码。已有配置的处理方式见 [旧 Webhook 目标升级](RULES.md#旧-webhook-目标升级)。
 
-默认信封含 text、event、agentId、deliveryId。留空请求体与填写 JSON `null` 不同：前者使用默认信封，后者发送 JSON `null`。自定义 body 字符串值只支持 {{text}}、{{event}}、{{agentId}}、{{deliveryId}}，递归处理对象/数组的值，只替换一次；这不是完整 Hook 字段模板。
+默认信封含 text、event、deliveryId，以及会话事件的 agentId 或工作区事件的 workspaceId。留空请求体与填写 JSON `null` 不同：前者使用默认信封，后者发送 JSON `null`。自定义 body 字符串值只支持 {{text}}、{{event}}、{{agentId}}、{{workspaceId}}、{{deliveryId}}，递归处理对象/数组的值，只替换一次；这不是完整 Hook 字段模板。
 
-例如 body 可填 {"content":"{{text}}","source":{"agent":"{{agentId}}"}}。
+工作区事件引用 {{agentId}} 或会话事件引用 {{workspaceId}} 会在发送前报错。测试发送时两种 ID 占位符都可使用，值为 test。
 
-JSON 默认 Content-Type 为 application/json，文本为 text/plain; charset=utf-8，表单为 application/x-www-form-urlencoded；可用自定义 Content-Type 覆盖。表单填写扁平 JSON 对象，数组编码为同名重复键，默认信封含 text、event、agentId、deliveryId。GET/HEAD 不生成默认正文。省略 bodyFormat 保持旧 JSON 语义，文本中的四个固定占位符也只替换一次。自动附加 idempotency-key；Header 名称须有效，不允许大小写重复，不能覆盖 Host、Content-Length、Connection、Idempotency-Key，值不能换行。不跟随 HTTP 重定向，非 2xx 视为失败；正式动作网络/超时造成送达不明时记录待确认，不自动重发。
+例如会话通知的 body 可填 {"content":"{{text}}","source":{"agent":"{{agentId}}"}}。
+
+JSON 默认 Content-Type 为 application/json，文本为 text/plain; charset=utf-8，表单为 application/x-www-form-urlencoded；可用自定义 Content-Type 覆盖。表单填写扁平 JSON 对象，数组编码为同名重复键，默认信封含 text、event、deliveryId，以及会话事件的 agentId 或工作区事件的 workspaceId。GET/HEAD 不生成默认正文。省略 bodyFormat 保持旧 JSON 语义，文本中的固定占位符也只替换一次。自动附加 idempotency-key；Header 名称须有效，不允许大小写重复，不能覆盖 Host、Content-Length、Connection、Idempotency-Key，值不能换行。不跟随 HTTP 重定向，非 2xx 视为失败；网络错误或超时造成送达不明时，会话通知记录待确认，工作区通知在插件日志报告错误。两者均不自动重发。
 
 目标编辑器的「发送测试通知」会使用当前未保存草稿，从 daemon 发起真实请求，不执行规则链或保存目标。测试信封的 text 为固定连通性通知，event 和 agentId 为 `test`，deliveryId 与幂等键使用独立的 `test-` ID；方法、请求体模板、Header、环境变量与超时解析同正式发送。界面显示 HTTP 状态码、耗时或 DNS、TLS、连接、超时等错误分类，不回显连接凭据。修改配置会清除旧结果，迟到响应不会覆盖当前结果；测试失败不会自动重试。
 
@@ -325,7 +379,7 @@ headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。�
 
 - 每步确认后才执行下一步。失败、取消、限频、结果不明、规则变更或外部输入导致停止时不继续；已提交动作仍可能在宿主运行。
 - prompt/continue 的 completion 默认 turn_finished，等待对应轮次成功结束；可选 accepted，SDK 接收即结束，只能放末步。
-- command 固定等待压缩结算；permission 以应答提交为完成边界且只可放末步。其他类型完成条件固定，不提供任意完成策略配置。
+- command 固定等待压缩结算；permission 只可放末步。allow 和 deny 在插件生成返回给宿主的决定时完成，option 在提交所选应答时完成。其他类型完成条件固定，不提供任意完成策略配置。
 - contextHigh 含 command 时必须单步；纯 note/notify 可组合最多 8 步。
 - 同启动规则内 env.key、tool.name 和 MCP target 分别不能重复；任何启动参数或目标解析失败，整组修改不应用。
 - “成功后提示次数上限”统一在「插件设置 → 高级执行保护」设置，事件规则编辑中仅只读展示：1–20，默认每条规则、每个会话每小时 3 次；每条 prompt/continue 模型消息计一次。
@@ -354,6 +408,18 @@ headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。�
 
 规则选 completed、指定工作区，步骤先选系统压缩动作，再选保存好的 continue 动作，completion 保持 turn_finished。使用 /hook-input 任务内容 发起任务，对应用户轮次成功后才有资格执行；仍需通过预算、空闲等检查。
 
+### 8.5 归档前提醒核对恢复任务
+
+选择「工作区归档前」，将 workspace.hasActiveRecovery 等于 true 和 workspace.hasUncertainRecovery 等于 true 分别放进两个条件组，任意一组命中即可。添加「显示归档警告」，填写“工作区仍有恢复任务进行中或结果待确认，请先检查会话执行状态。”如需归档成功后通知团队，另建「工作区归档后」规则，选择已登记的 Webhook 目标。
+
+### 8.6 检查新 Worktree 的项目配置
+
+选择「Worktree 创建后」，将 worktree.sourceCheckout 设为目标仓库的检出目录，添加「检查必需路径」，填入 `paseo.json`。该文件必须已经存在于检出的版本中，稍后执行的 setup 来不及生成它。
+
+### 8.7 只给 setup 设置环境变量
+
+选择「命令运行前」，限定目标工作区，设置条件 request.purpose 等于 setup。添加环境变量 PROJECT_MODE，填入固定值 review。teardown、端口脚本和终端不会应用这条规则。
+
 ## 9. 排除范围
 
 以下实现内容不作为可直接配置能力展开：
@@ -362,13 +428,15 @@ headers/env 固定字符串最多 8192 字符，header 键最多 256 字符。�
 - definitionVersion、stepId、shortcutId、revision、快照、delivery/message ID、历史状态和内部 RPC 参数。
 - 历史保留条数、保留时间与维护周期：由执行器管理，当前不提供界面编辑；策略见 [架构设计第 3.1 节](DESIGN.md#31-历史保留与去重账本)。压缩等待与高级执行保护的可编辑参数见第 1.1 节。
 - optionDenyReason：仅兼容旧 option 动作，旧值存在时可能显示，不是新建动作常规参数。
-- 未登记原始 payload、完整工具输入输出、Hook 动作直接执行任意命令/脚本（`command` 仅支持 `/compact`；stdio MCP 进程启动由目标管理单独登记，见 §6.2 安全提示）、任意工具定义、跨会话元数据写入。
+- 未登记原始 payload、完整工具输入输出、独立执行任意脚本的动作（`command` 仅支持 `/compact`，`wrap` 会在启动时执行配置的程序，stdio MCP 在目标管理中登记）、任意工具定义、跨会话元数据写入。
 
 ## 10. 实现依据
 
 | 核对内容 | 主要代码 |
 | --- | --- |
 | Hook 注册及路由 | index.server.ts |
+| Worktree 创建、终端和命令启动 | server/launch-hooks.ts |
+| 工作区创建、归档检查和通知 | server/workspace-hooks.ts |
 | 时机、兼容动作、字段、操作符 | shared/event-catalog.ts |
 | Action/Hook schema、绑定校验及参数解析 | shared/hook-actions.ts、shared/rules.ts |
 | 失败条件差异 | shared/conditions.ts |

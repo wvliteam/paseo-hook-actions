@@ -66,6 +66,8 @@ Run `npm run test:browser -- --list` for the current suite names and counts.
 | `rule-management` | 12 | Full-capacity searches, filtered batch operations, narrow-screen rule IDs and touch targets, export and file import, renamed IDs, dependency mapping, searchable notes, English labels, revision conflicts, timing changes, concurrent edits and live action filters |
 | `rule-versions` | 2 | Named snapshots, persistence across reloads, differences, restore to draft, connection isolation and confirmed deletion |
 | `rule-explanations` | 5 | Draft warnings, priority conflicts, invalid references, condition failures, independent reminders and English preview labels |
+| `lifecycle-rules` | 3 | Workspace-scoped session configuration, post-creation notes, and single message decisions with English and Chinese previews |
+| `workspace-rules` | 4 | Workspace rules, field and template previews, scope changes, archive warnings, import validation and Webhook body help |
 | `rule-observation` | 3 | Session-scoped observation, stop during a pending read, transient-read retry, event grouping, and single or batch comparison with automatic rules off |
 | `settings-setup` | 3 | Effective settings and visible connection, synthetic example, first-rule highlight, and a saved rule that remains disabled |
 

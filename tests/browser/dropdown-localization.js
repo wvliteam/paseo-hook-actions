@@ -131,7 +131,7 @@ async page => {
 
     await button(page, "预览匹配").click();
     const previewDialog = page.getByRole("dialog", { name: "预览规则匹配" });
-    await pick(page, "预览时机", "请求待处理时");
+    await pick(page, "预览时机", "展示请求前");
     await pick(page, "请求种类", "提问");
     await previewDialog.getByText("localized-request", { exact: true }).waitFor();
     await previewDialog.getByText("条件未命中", { exact: true }).waitFor();

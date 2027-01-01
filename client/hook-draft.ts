@@ -1,23 +1,32 @@
 import { conditionSchema, type RuleCondition } from "../shared/conditions";
 import { initialConditions, type RecoveryAction, type RecoveryRule } from "../shared/rules";
-import { canonicalType, chainIssue } from "../shared/action-bindings";
-import { actionParameterIssue, type HookAction, type HookRule, type ActionList } from "../shared/hook-actions";
-import { canonicalPredicate, conditionValueIssue, defaultTests, eventActions, fieldDefinition, operators, timings, type HookEvent, type Predicate } from "../shared/event-catalog";
+import { canonicalType, chainIssue, needsWorkspace } from "../shared/action-bindings";
+import { actionParameterIssue, denyReasonIssue, type HookAction, type HookRule, type ActionList } from "../shared/hook-actions";
+import { canonicalPredicate, conditionValueIssue, defaultTests, eventActions, fieldDefinition, hasProviderScope, hasWorkspaceScope, operators, timings, type HookEvent, type Predicate } from "../shared/event-catalog";
 import { ruleIdCollisionError } from "./hook-editor-state";
 
 export function conditionIssue(event: HookEvent, test: Predicate) {
   if (!fieldDefinition(event, test.field)) return `此时机不提供字段 ${test.field}，请选择其他字段或删除条件。`;
-  if (!operators(test.field).includes(test.op)) return `字段 ${test.field} 不支持运算符 ${test.op}，请选择其他运算符。`;
+  if (!operators(test.field, event).includes(test.op)) return `字段 ${test.field} 不支持运算符 ${test.op}，请选择其他运算符。`;
 }
 
 export function stepIssue(event: HookEvent | "failed", action: HookAction) {
   const type = canonicalType(action);
   if (!(eventActions[event] as readonly string[]).includes(type)) return `${timings[event].label} 不支持动作 ${type}，请更换或删除此步骤。`;
-  return actionParameterIssue(action, event);
+  return denyReasonIssue(action) ?? actionParameterIssue(action, event);
 }
 
 export function draftActions(rule: HookRule, lists: ActionList[]) {
   return (rule.actionListId ? lists.find(list => list.id === rule.actionListId)?.actions : rule.actions) ?? [];
+}
+
+export function withHookTiming(rule: HookRule, event: HookEvent): HookRule {
+  return {
+    ...rule,
+    event,
+    providers: hasProviderScope(event) ? rule.providers : ["*"],
+    workspaceIds: hasWorkspaceScope(event) ? rule.workspaceIds : undefined,
+  };
 }
 
 export function missingThreshold(group: Predicate[], required: Predicate) {
@@ -41,10 +50,12 @@ export function hookDraftIssues(rule: HookRule, lists: ActionList[], idScope?: H
       })
     : undefined;
   const conditions = (rule.tests ?? []).flatMap((group, i) => group.flatMap((test, j) => {
-    const issue = conditionIssue(rule.event, test) ?? conditionValueIssue(test);
+    const issue = conditionIssue(rule.event, test) ?? conditionValueIssue(test, "strict", rule.event);
     return issue ? [`条件组 ${i + 1} 第 ${j + 1} 项：${issue}`] : [];
   }));
   const actions = draftActions(rule, lists);
+  const scopeIssue = !rule.workspaceIds?.length && actions.some(action => needsWorkspace(rule.event, action))
+    ? "请指定适用工作区" : undefined;
   const steps = actions.flatMap((action, i) => {
     const issue = stepIssue(rule.event, action);
     return issue ? [`步骤 ${i + 1}：${issue}`] : [];
@@ -65,7 +76,7 @@ export function hookDraftIssues(rule: HookRule, lists: ActionList[], idScope?: H
     if (order) form.push(order);
   }
   return {
-    all: [...(idIssue ? [idIssue] : []), ...conditions, ...steps, ...form],
+    all: [...(idIssue ? [idIssue] : []), ...(scopeIssue ? [scopeIssue] : []), ...conditions, ...steps, ...form],
     form,
     idIssue,
   };

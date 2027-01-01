@@ -5,6 +5,15 @@ export const connectionValue = z.union([z.string().max(8192), z.strictObject({ e
 const values = z.record(z.string().min(1).max(256), connectionValue);
 export const webhookMethods = ["POST", "PUT", "PATCH", "GET", "HEAD", "DELETE", "OPTIONS"] as const;
 export const webhookBodyFormats = ["json", "text", "form"] as const;
+export const webhookBodyPlaceholders = ["text", "event", "agentId", "workspaceId", "deliveryId"] as const;
+
+export type WebhookEnvelope = {
+  text: string;
+  event: string;
+  agentId?: string;
+  workspaceId?: string;
+  deliveryId: string;
+};
 
 export function webhookAllowsBody(method = "POST") {
   return method !== "GET" && method !== "HEAD";

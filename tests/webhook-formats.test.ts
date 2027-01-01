@@ -5,7 +5,7 @@ import test, { type TestContext } from "node:test";
 import { settingsSchema } from "../shared/contracts";
 import { targetSchema, type Target } from "../shared/hook-actions";
 import { webhookMethods } from "../shared/targets";
-import { deliverFeedback, testWebhookTarget } from "../server/feedback";
+import { deliverFeedback, deliverWorkspaceNotification, NotificationNotSent, testWebhookTarget } from "../server/feedback";
 import { webhookRequest } from "../server/targets";
 import { createWebhookTestController, webhookConfigSignature } from "../client/webhook-test-guard";
 
@@ -77,6 +77,94 @@ test("old webhook targets still default to POST and the unchanged JSON envelope"
     text: "你好 & + {{event}}", event: "completed", agentId: "agent-real", deliveryId: "delivery-real",
   }));
   assert.equal(fixture.requests[0].headers["content-type"], "application/json");
+  const testRequest = fixture.requests[1];
+  assert.deepEqual(JSON.parse(testRequest.body.toString("utf8")), {
+    text: "Paseo Hook Actions Webhook 连通性测试通知",
+    event: "test",
+    agentId: "test",
+    deliveryId: testRequest.headers["idempotency-key"],
+  });
+});
+
+test("workspace creation and archival send the workspace ID in the default webhook envelope", async t => {
+  const { localWebhook, requests } = await receiver(t);
+  const target = targetSchema.parse({ ...localWebhook, id: "workspace" });
+  const config = settingsSchema.parse({ targets: [target] });
+  const signal = new AbortController().signal;
+  const text = "Repository workspace updated";
+  const workspaceId = "workspace-real";
+  const events = ["workspaceCreated", "workspaceArchived"] as const;
+
+  for (const event of events) {
+    const deliveryId = `delivery-${event}`;
+    await deliverWorkspaceNotification({
+      action: { type: "notify", target: target.id, text },
+      config, signal, event, workspaceId, deliveryId,
+    });
+    const request = requests.at(-1);
+    assert.ok(request);
+    assert.equal(request.headers["idempotency-key"], deliveryId);
+    assert.deepEqual(JSON.parse(request.body.toString("utf8")), { text, event, workspaceId, deliveryId });
+  }
+  assert.equal(requests.length, events.length);
+});
+
+test("a custom webhook body can interpolate the real workspace ID and can be tested", async t => {
+  const { localWebhook, requests } = await receiver(t);
+  const target = targetSchema.parse({
+    ...localWebhook,
+    id: "workspace-template",
+    body: { source: { workspace: "{{workspaceId}}" }, content: "{{text}}" },
+  });
+  const text = "Archived {{event}}";
+  await deliverWorkspaceNotification({
+    action: { type: "notify", target: target.id, text },
+    config: settingsSchema.parse({ targets: [target] }),
+    signal: new AbortController().signal,
+    event: "workspaceArchived",
+    workspaceId: "workspace-real",
+    deliveryId: "delivery-archive",
+  });
+  assert.equal((await testWebhookTarget(target)).ok, true);
+
+  assert.deepEqual(requests.map(request => JSON.parse(request.body.toString("utf8"))), [
+    { source: { workspace: "workspace-real" }, content: text },
+    { source: { workspace: "test" }, content: "Paseo Hook Actions Webhook 连通性测试通知" },
+  ]);
+});
+
+test("notifications with an ID placeholder unavailable for their event fail before HTTP", async t => {
+  const { localWebhook, requests } = await receiver(t);
+  const agentTarget = targetSchema.parse({ ...localWebhook, id: "agent", body: { workspace: "{{workspaceId}}" } });
+  const workspaceTarget = targetSchema.parse({ ...localWebhook, id: "workspace", body: { agent: "{{agentId}}" } });
+  const signal = new AbortController().signal;
+
+  await assert.rejects(deliverFeedback(
+    { type: "notify", target: agentTarget.id, text: "Agent finished" },
+    "delivery-agent",
+    settingsSchema.parse({ targets: [agentTarget] }),
+    signal,
+    "completed",
+    "agent-real",
+    async () => {},
+  ), error => {
+    assert.ok(error instanceof NotificationNotSent);
+    assert.match(error.message, /workspaceId/);
+    return true;
+  });
+  await assert.rejects(deliverWorkspaceNotification({
+    action: { type: "notify", target: workspaceTarget.id, text: "Workspace created" },
+    config: settingsSchema.parse({ targets: [workspaceTarget] }),
+    signal,
+    event: "workspaceCreated",
+    workspaceId: "workspace-real",
+    deliveryId: "delivery-workspace",
+  }), error => {
+    assert.ok(error instanceof NotificationNotSent);
+    assert.match(error.message, /agentId/);
+    return true;
+  });
+  assert.deepEqual(requests, []);
 });
 
 test("plain text sends UTF-8 bytes once and never JSON-quotes substitutions", async t => {

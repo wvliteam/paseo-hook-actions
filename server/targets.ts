@@ -1,6 +1,6 @@
 import type { McpServerConfig } from "./sdk-types";
 import type { Target } from "../shared/hook-actions";
-import { stdioLaunchIssue, webhookAllowsBody, webhookBodyIssue, webhookUrlIssue } from "../shared/targets";
+import { stdioLaunchIssue, webhookAllowsBody, webhookBodyIssue, webhookBodyPlaceholders, webhookUrlIssue, type WebhookEnvelope } from "../shared/targets";
 export function connectionValues(values: Target["headers"], header = false): Record<string, string> {
   return Object.fromEntries(Object.entries(values ?? {}).map(([key, value]) => {
     const resolved = typeof value === "string" ? value : process.env[value.env];
@@ -20,11 +20,18 @@ export function mcpConnection(target: Target): McpServerConfig {
   if (!target.url) throw new Error("MCP 缺少 URL");
   return { type: target.transport ?? "http", url: target.url, ...(target.headers && { headers: connectionValues(target.headers, true) }), ...alwaysLoad };
 }
-const envelopeKeys = new Set(["text", "event", "agentId", "deliveryId"]);
-export function webhookBody(body: unknown, envelope: Record<string, string>): unknown {
+function isWebhookBodyPlaceholder(key: string): key is typeof webhookBodyPlaceholders[number] {
+  return webhookBodyPlaceholders.some(placeholder => placeholder === key);
+}
+
+export function webhookBody(body: unknown, envelope: WebhookEnvelope): unknown {
   if (typeof body === "string") return body.replace(/\{\{([^{}]+)\}\}/g, (_match, key: string) => {
-    if (!envelopeKeys.has(key)) throw new Error("请求体包含不支持的占位符，仅支持 text、event、agentId、deliveryId");
-    return envelope[key];
+    if (!isWebhookBodyPlaceholder(key)) {
+      throw new Error(`请求体包含不支持的占位符，仅支持 ${webhookBodyPlaceholders.join("、")}`);
+    }
+    const value = envelope[key];
+    if (value === undefined) throw new Error(`请求体占位符 ${key} 在当前通知中不可用`);
+    return value;
   });
   if (Array.isArray(body)) return body.map(value => webhookBody(value, envelope));
   if (body && typeof body === "object") return Object.fromEntries(Object.entries(body).map(([key, value]) => [key, webhookBody(value, envelope)]));
@@ -32,7 +39,7 @@ export function webhookBody(body: unknown, envelope: Record<string, string>): un
 }
 
 /** Builds the same method, bytes and headers for test and normal notifications. */
-export function webhookRequest(target: Target, envelope: Record<string, string>): { method: string; headers: Record<string, string>; body?: string } {
+export function webhookRequest(target: Target, envelope: WebhookEnvelope): { method: string; headers: Record<string, string>; body?: string } {
   const urlIssue = webhookUrlIssue(target);
   if (urlIssue) throw new Error(urlIssue);
   const issue = webhookBodyIssue(target);

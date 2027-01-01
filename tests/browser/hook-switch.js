@@ -45,7 +45,7 @@ async page => {
       await dialog.getByText(/共享动作链 review-reply/).waitFor();
       await dialog.getByRole("alert").filter({ hasText: "request.id" }).first().waitFor();
       await dialog.getByRole("alert").filter({ hasText: "permission" }).first().waitFor();
-      await choose(dialog, "触发时机", "请求待处理时");
+      await choose(dialog, "触发时机", "展示请求前");
       assert(await button("更新草稿", dialog).isEnabled(), "切回原 Hook 未恢复共享链与条件");
       await choose(dialog, "触发时机", "轮次开始时");
       await button("取消", dialog).click();
@@ -140,7 +140,7 @@ async page => {
     await create.getByRole("button", { name: /^执行动作:/ }).first().click();
     assert(!await button("接收即结束", create.getByTestId("rule-select-options")).count(), "中间步骤可替换为仅等待接收的消息");
     await button("等待本轮", create.getByTestId("rule-select-options")).click();
-    await choose(create, "触发时机", "请求待处理时");
+    await choose(create, "触发时机", "展示请求前");
     assert(await button("添加到草稿", create).isDisabled(), "多个失效步骤未拦住保存");
     const replaceStep = async (i, type) => {
       await create.getByRole("button", { name: /^执行动作:/ }).nth(i).click();

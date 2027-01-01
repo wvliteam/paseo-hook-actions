@@ -10,7 +10,7 @@ import { isCompactAction, newStepId, type RuleSample } from "../shared/rules";
 import { renderActions, newHookAction, type Target, type HookAction, type HookConfig, type HookRule } from "../shared/hook-actions";
 import { parseProviderScope } from "./hook-editor-state";
 
-import { isPresence, permissionBinding, timings, hookEvents, eventActions, defaultTests, fieldForKey, fieldKeys, operators, type Predicate, type HookEvent, type Facts } from "../shared/event-catalog";
+import { isPresence, hasProviderScope, hasWorkspaceScope, isLaunchEvent, permissionBinding, timings, hookEvents, eventActions, defaultTests, fieldDefinition, fieldKeys, operators, type Predicate, type HookEvent, type Facts } from "../shared/event-catalog";
 
 import { conditionIssue, draftActions, hookDraftIssues, missingThreshold } from "./hook-draft";
 import { PredicateInput } from "./predicate-input";
@@ -28,6 +28,7 @@ import { canonicalType, needsWorkspace, isModelAction } from "../shared/action-b
 import { enumChoice, fieldChoice, operatorChoice, timingChoice } from "./select-copy";
 import { explainRuleSample } from "../shared/rule-explanation";
 import { RulePreviewResults } from "./rule-explanation";
+import { shortcutSummary } from "./shortcut-summary";
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -61,6 +62,8 @@ function displaySample(value: Facts[string], nullable?: boolean) {
 const PRIMARY_DRY_RUN_FIELDS = new Set([
   "request.kind", "tool.name", "request.command", "resolution",
   "wait.minutes", "context.percent", "tool.failures", "cancel.reason", "recovery.reason", "archive.time",
+  "config.model", "config.modeId", "config.thinkingOptionId",
+  "message.text", "message.source", "message.activeTurnBehavior", "message.messageId",
 ]);
 
 function SampleValueField({
@@ -159,11 +162,22 @@ export function DryRun({ config, templates = [], sample, change, fields, changeF
   // A wide page may still open a narrow modal in the host.
   const split = !compact && contentWidth >= 680;
   const workspaces = useWorkspaces();
+  const facts = { ...extra };
+  const invalidJsonFields = new Set<string>();
+  for (const [key, raw] of Object.entries(extra)) {
+    if (!fieldDefinition(event, key)?.json || typeof raw !== "string") continue;
+    try {
+      facts[key] = JSON.parse(raw);
+    } catch {
+      invalidJsonFields.add(key);
+    }
+  }
   const setFact = (key: string, input: string) => {
-    const field = fieldForKey(key);
+    const field = fieldDefinition(event, key);
     if (!field) return;
     const next = { ...extra };
     if (!input) delete next[key];
+    else if (field.json) next[key] = input;
     else if (field.boolean) next[key] = input === "true";
     else next[key] = field.numeric ? Number(input) : sampleText(input, field.nullable);
     changeFields({ ...fields, extra: next });
@@ -175,13 +189,15 @@ export function DryRun({ config, templates = [], sample, change, fields, changeF
     changeFields({ ...fields, extra: next });
   };
   const failed = event === "failed";
-  const result = explainRuleSample(config, templates, event, sample, extra);
-  const preview = result.firing.flatMap(({ id, actions }) => {
+  const providerScope = hasProviderScope(event);
+  const workspaceIdField = fieldDefinition(event, "workspace.id");
+  const result = explainRuleSample(config, templates, event, sample, facts);
+  const preview = invalidJsonFields.size ? [] : result.firing.flatMap(({ id, actions }) => {
     const prefix = result.firing.length > 1 ? `[${id}] ` : "";
     try {
       return renderActions(actions, result.facts, event).map((action, i) => {
-        const original = displayAction(actions[i]);
-        const rendered = displayAction(action);
+        const original = displayAction(actions[i], event, locale);
+        const rendered = displayAction(action, event, locale);
         return `${prefix}${i + 1}. ${original === rendered ? rendered : original + " → " + rendered}`;
       });
     } catch (error) {
@@ -205,17 +221,28 @@ export function DryRun({ config, templates = [], sample, change, fields, changeF
       }
     }
   }
-  const extraKeys = [...new Set([...fieldKeys(event), ...result.customFields])]
+  const customFields = result.customFields.filter(key => fieldDefinition(event, key));
+  const extraKeys = [...new Set([...fieldKeys(event), ...customFields])]
     .filter(k => !["provider", "workspace.id", "agent.title", "outcome.kind", "error.code", "outcome.error.code", "error.message"].includes(k));
-  const isPrimaryExtra = (k: string) => PRIMARY_DRY_RUN_FIELDS.has(k) || referencedFields.has(k) || k.startsWith("metadata.custom.");
+  const isPrimaryExtra = (k: string) => PRIMARY_DRY_RUN_FIELDS.has(k) || referencedFields.has(k) ||
+    (isLaunchEvent(event) && ["request.branch", "request.slug", "request.path", "request.source", "request.purpose"].includes(k)) ||
+    k.startsWith("workspace.") || k.startsWith("worktree.") || k.startsWith("metadata.custom.");
   const primaryExtraKeys = extraKeys.filter(isPrimaryExtra);
   const secondaryExtraKeys = extraKeys.filter(k => !isPrimaryExtra(k));
   const renderExtraField = (k: string) => {
-    const field = fieldForKey(k);
+    const field = fieldDefinition(event, k);
     if (!field) return null;
     const label = fieldChoice(k, event, locale).label + (event === "resolved" && field.fromRequest ? tx("（来自原请求）") : field.source === "derived" ? tx("（派生值）") : "");
+    if (field.json) return <View key={k} style={{ gap: 4 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{label}</Text>
+      <RuleInput label={label} value={String(extra[k] ?? "")} theme={theme} monospace multiline
+        invalid={invalidJsonFields.has(k)} onChange={value => setFact(k, value)} />
+      {invalidJsonFields.has(k) && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+        {tx("JSON 格式有误，请检查引号、逗号和括号。")}
+      </Text>}
+    </View>;
     return field.values
-      ? <Picker key={k} label={label} value={String(extra[k] ?? "")} choices={["", ...field.values]} choice={value => enumChoice(k, value, locale)} theme={theme} change={v => setFact(k, v)} />
+      ? <Picker key={k} label={label} value={String(extra[k] ?? "")} choices={["", ...field.values]} choice={value => enumChoice(k, value, locale, event)} theme={theme} change={v => setFact(k, v)} />
       : <SampleValueField key={k} label={label} value={extra[k]} nullable={field.nullable} numeric={field.numeric} theme={theme}
           onChangeText={v => setFact(k, v)} onSetSpecial={special => setSpecialFact(k, special)} />;
   };
@@ -227,26 +254,26 @@ export function DryRun({ config, templates = [], sample, change, fields, changeF
         {tx("仅分析当前样例的匹配结果和参数。预览期间不会执行动作。")}{" "}
         {tx("字段留空表示未提供；可用字段右侧按钮快捷设为「空文本」或 null。")}
       </Text>
-      <Field label={tx("会话引擎")} value={sample.provider} onChange={provider => change({ ...sample, provider })} theme={theme} />
-      {workspaces.length > 0 && <RuleSelect label={tx("快速选择工作区")} value={workspaces.some(w => w.id === sample.workspaceId) ? (sample.workspaceId ?? "") : ""}
+      {providerScope && <Field label={tx("会话引擎")} value={sample.provider} onChange={provider => change({ ...sample, provider })} theme={theme} />}
+      {workspaceIdField && workspaces.length > 0 && <RuleSelect label={tx("快速选择工作区")} value={workspaces.some(w => w.id === sample.workspaceId) ? (sample.workspaceId ?? "") : ""}
         options={[{ value: "", label: tx("不限 / 手动填写工作区 ID") }, ...workspaces.map(w => ({ value: w.id, label: w.id }))]} theme={theme}
         onSelect={id => change({ ...sample, workspaceId: id || undefined })} />}
-      <SampleValueField
+      {workspaceIdField && <SampleValueField
         label={tx("工作区 ID")}
         value={sample.workspaceId}
-        nullable
+        nullable={workspaceIdField.nullable}
         theme={theme}
-        onChangeText={input => change({ ...sample, workspaceId: sampleText(input, true) })}
+        onChangeText={input => change({ ...sample, workspaceId: sampleText(input, workspaceIdField.nullable) })}
         onSetSpecial={workspaceId => change({ ...sample, workspaceId })}
-      />
-      <SampleValueField
+      />}
+      {fieldDefinition(event, "agent.title") && <SampleValueField
         label={tx("会话标题")}
         value={sample.title}
         nullable
         theme={theme}
         onChangeText={input => change({ ...sample, title: sampleText(input, true) })}
         onSetSpecial={title => change({ ...sample, title })}
-      />
+      />}
       {failed && <><Field label={tx("错误码")} value={sample.error.code ?? ""} onChange={code => change({ ...sample, error: { ...sample.error, code } })} theme={theme} />
         <Field label={tx("错误文本")} value={sample.error.message} onChange={message => change({ ...sample, error: { ...sample.error, message } })} theme={theme} /></>}
       {primaryExtraKeys.map(renderExtraField)}
@@ -266,12 +293,14 @@ export function DryRun({ config, templates = [], sample, change, fields, changeF
       ]}
     >
       {warnExactWait && <ExactWaitWarning theme={theme} />}
-      <RulePreviewResults result={result} event={event} theme={theme} enabled={enabled} basisLabel={basisLabel} />
-      <View style={{ gap: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{tx("渲染后动作预览")}</Text>
-        <Text selectable style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}>{preview.join("\n") || tx("无匹配动作")}</Text>
-      </View>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("执行时检查会话状态、来源、可用命令和预算。")}</Text>
+      {invalidJsonFields.size === 0 && <>
+        <RulePreviewResults result={result} event={event} theme={theme} enabled={enabled} basisLabel={basisLabel} />
+        <View style={{ gap: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{tx("渲染后动作预览")}</Text>
+          <Text selectable style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 18 }}>{preview.join("\n") || tx("无匹配动作")}</Text>
+        </View>
+      </>}
+      {providerScope && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{tx("执行时检查会话状态、来源、可用命令和预算。")}</Text>}
     </View>
   );
   return (
@@ -284,7 +313,11 @@ export function DryRun({ config, templates = [], sample, change, fields, changeF
   );
 }
 
-function displayAction(action: HookAction) {
+function displayAction(action: HookAction, event: DryRunFields["event"], locale?: string) {
+  if (action.type === "worktreeSet" || action.type === "deny" || action.type === "requirePath" || action.type === "wrap" ||
+      (action.type === "env" && isLaunchEvent(event))) {
+    return shortcutSummary(action, locale);
+  }
   if ("prompt" in action) return action.prompt;
   if ("text" in action) return action.text;
   if (isCompactAction(action)) return "/compact";
@@ -448,7 +481,9 @@ export function EventForm({ rule, config, theme, compact, templates, reservedRul
   const pendingInputs = useContext(PendingRuleInputContext);
   const patch = (update: Partial<HookRule>) => change({ ...rule, ...update });
   const groups = rule.tests ?? [];
-  const blank = (): Predicate => ({ field: "provider", op: "equal", value: "" });
+  const fields = fieldKeys(rule.event);
+  const blank = (): Predicate => ({ field: fields[0], op: "equal", value: "" });
+  const providerScope = hasProviderScope(rule.event);
   const actions = draftActions(rule, config.actionLists);
   const issues = hookDraftIssues(rule, config.actionLists, {
     rules: config.rules,
@@ -461,7 +496,7 @@ export function EventForm({ rule, config, theme, compact, templates, reservedRul
   const setGroup = (i: number, group: Predicate[]) => patch({ tests: groups.map((g, n) => n === i ? group : g).filter(g => g.length) });
   const conditionText = (test: Predicate) => "$" + test.field + " " + test.op + (isPresence(test.op) ? "" : " " + JSON.stringify(test.value));
   const filters = [timings[rule.event].label];
-  if (!rule.providers.includes("*")) filters.push("provider ∈ " + JSON.stringify(rule.providers));
+  if (providerScope && !rule.providers.includes("*")) filters.push("provider ∈ " + JSON.stringify(rule.providers));
   if (rule.workspaceIds) filters.push("workspace.id ∈ " + JSON.stringify(rule.workspaceIds));
   if (actions.some(a => a.type === "permission")) filters.push(conditionText(permissionBinding.condition));
   if (groups.length) filters.push("(" + groups.map(group => group.map(conditionText).join(" AND ")).join(" OR ") + ")");
@@ -469,8 +504,9 @@ export function EventForm({ rule, config, theme, compact, templates, reservedRul
   return <RuleForm displayName={rule.displayName} description={rule.description} onDetails={patch}
     theme={theme} id={rule.id} idError={issues.idIssue} enabled={rule.enabled} workspaceIds={rule.workspaceIds}
     scopeRequired={actions.some(action => needsWorkspace(rule.event, action))}
-    onId={id => patch({ id })} onEnabled={enabled => patch({ enabled })} onScope={workspaceIds => patch({ workspaceIds })}
-    providerScope={<ProviderScope key={rule.event} providers={rule.providers} event={rule.event} theme={theme} change={providers => patch({ providers })} />}
+    onId={id => patch({ id })} onEnabled={enabled => patch({ enabled })}
+    onScope={hasWorkspaceScope(rule.event) ? workspaceIds => patch({ workspaceIds }) : undefined}
+    providerScope={providerScope && <ProviderScope key={rule.event} providers={rule.providers} event={rule.event} theme={theme} change={providers => patch({ providers })} />}
     expression={"[" + filters.join(" AND ") + "] -> " + (actionTypes || tx("请选择动作"))}
     conditions={<><ConditionGroups groups={groups} theme={theme} compact={compact} maxGroups={32} allowEmpty
       onAddGroup={() => patch({ tests: [...groups, [blank()]] })}
@@ -481,19 +517,19 @@ export function EventForm({ rule, config, theme, compact, templates, reservedRul
       }}
       controls={(test, i, j) => {
         const update = (next: Predicate) => setGroup(i, groups[i].map((old, n) => n === j ? canonicalPredicate(next) : old));
-        const field = <EventFieldPicker wrapSelectedValue scope={["condition", rule.event, i, j]} label={tx("字段")} value={test.field} event={rule.event} options={fieldKeys(rule.event).map(value => ({ value, label: fieldForKey(value)?.label ?? value }))} theme={theme}
-          onSelect={field => update({ field, op: operators(field)[0], value: fieldForKey(field)?.values?.[0] ?? "" })} />;
-        const options = operators(test.field).map(value => operatorChoice(test.field, value, rule.event, locale));
+        const field = <EventFieldPicker wrapSelectedValue scope={["condition", rule.event, i, j]} label={tx("字段")} value={test.field} event={rule.event} options={fields.map(value => ({ value, label: fieldDefinition(rule.event, value)?.label ?? value }))} theme={theme}
+          onSelect={field => update({ field, op: operators(field, rule.event)[0], value: fieldDefinition(rule.event, field)?.values?.[0] ?? "" })} />;
+        const options = operators(test.field, rule.event).map(value => operatorChoice(test.field, value, rule.event, locale));
         const operator = <RuleSelect wrapSelectedValue label={tx("比较方式")} value={test.op} options={options} theme={theme}
           onSelect={op => {
-            const currentValues = fieldForKey(test.field)?.values;
+            const currentValues = fieldDefinition(rule.event, test.field)?.values;
             const nextVal = isPresence(op) ? "" : op === "in"
               ? Array.isArray(test.value) ? test.value : [String(test.value || currentValues?.[0] || "")]
               : Array.isArray(test.value) ? test.value[0] : (test.value === "" || test.value === undefined || test.value === null) ? (currentValues?.[0] ?? "") : test.value;
             update({ ...test, op, value: nextVal });
           }} />;
-        const target = isPresence(test.op) ? null : <PredicateInput test={test} theme={theme} change={update} />;
-        const issue = conditionIssue(rule.event, test) ?? conditionValueIssue(test);
+        const target = isPresence(test.op) ? null : <PredicateInput event={rule.event} test={test} theme={theme} change={update} />;
+        const issue = conditionIssue(rule.event, test) ?? conditionValueIssue(test, "strict", rule.event);
         return { field, operator, target, validationMessage: issue && builtin(issue) };
       }} />
       {hasExactWait(groups) && <ExactWaitWarning theme={theme} />}

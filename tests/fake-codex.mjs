@@ -4,6 +4,9 @@ import { createInterface } from 'node:readline';
 import { appendFileSync, existsSync } from 'node:fs';
 if (process.argv.includes('--version')) { process.stdout.write('codex-cli 0.150.0\n'); process.exit(0); }
 const threadId = 'recovery-fixture-thread';
+// The app-server transport requires a numeric JSON-RPC request ID.
+const approvalId = 1;
+let approvalTurn;
 let turns = 0;
 let compacted = false;
 const send = data => process.stdout.write(JSON.stringify(data) + '\n');
@@ -11,9 +14,24 @@ const notify = (method, params) => send({ method, params });
 for await (const line of createInterface({ input: process.stdin })) {
   let request;
   try { request = JSON.parse(line); } catch { continue; }
+  if (request.id === approvalId && !request.method && approvalTurn) {
+    const decision = request.result?.decision;
+    appendFileSync(process.env.RECOVERY_FIXTURE_LOG, JSON.stringify({ method: 'approval-result', decision }) + '\n');
+    notify('turn/completed', { threadId, turn: { id: approvalTurn, status: 'completed', error: null } });
+    approvalTurn = undefined;
+    continue;
+  }
   if (!request.method || request.id === undefined) continue;
   const { id, method, params = {} } = request;
-  if (process.env.RECOVERY_FIXTURE_LOG) appendFileSync(process.env.RECOVERY_FIXTURE_LOG, JSON.stringify({ method, ...(method === 'thread/start' ? { hasStartupInstruction: JSON.stringify(params).includes('HOOK_STARTUP_FIXTURE'), hasStartupEnv: process.env.HOOK_COMBINED === 'yes' } : {}) }) + '\n');
+  if (process.env.RECOVERY_FIXTURE_LOG) {
+    const entry = { method };
+    if (method === 'thread/start') {
+      entry.hasStartupInstruction = JSON.stringify(params).includes('HOOK_STARTUP_FIXTURE');
+      entry.hasStartupEnv = process.env.HOOK_COMBINED === 'yes';
+      entry.hasStartupWrap = process.env.HOOK_WRAP === 'two words';
+    }
+    appendFileSync(process.env.RECOVERY_FIXTURE_LOG, JSON.stringify(entry) + '\n');
+  }
   let result = {};
   switch (method) {
     case 'initialize': result = { userAgent: 'codex/0.150.0' }; break;
@@ -32,6 +50,15 @@ for await (const line of createInterface({ input: process.stdin })) {
       result = { turn: { id: turnId } };
       setTimeout(() => {
         notify('turn/started', { threadId, turnId });
+        if (JSON.stringify(params).includes('Ask for a tool decision.')) {
+          approvalTurn = turnId;
+          send({
+            id: approvalId,
+            method: 'item/commandExecution/requestApproval',
+            params: { threadId, turnId, itemId: 'fixture-command-approval', command: 'git status', cwd: process.cwd() },
+          });
+          return;
+        }
         const finish = () => {
           if (gate && !existsSync(gate)) {
             if (Date.now() < gateDeadline) { setTimeout(finish, 20); return; }

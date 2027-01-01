@@ -35,6 +35,9 @@ const suites = [
   ["hook-rules", 4],
   ["rule-menu-layout", 23],
   ["hook-coverage", 5],
+  ["lifecycle-rules", 3],
+  ["workspace-rules", 4],
+  ["launch-rules", 4],
 ].map(([name, count]) => ({ name, count, file: `tests/browser/${name}.js` }));
 const requested = process.argv.slice(2);
 if (requested.length === 1 && requested[0] === "--list") {

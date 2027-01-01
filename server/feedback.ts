@@ -3,12 +3,14 @@ import type { RecoverySettings, WebhookTestResult } from "../shared/contracts";
 import type { HookEvent } from "../shared/event-catalog";
 import type { HookAction, Target } from "../shared/hook-actions";
 import { isFeedback } from "../shared/rules";
+import type { WebhookEnvelope } from "../shared/targets";
 import { ActionFailed, DeliveryUncertain, type Session } from "./types";
 import { bounded } from "./recovery";
 import { writeMetadata } from "./metadata";
 import { webhookRequest } from "./targets";
 
 type Feedback = Extract<HookAction, {type: "note" | "notify"}>;
+type NotifyAction = Extract<Feedback, { type: "notify" }>;
 export type SessionUpdateAction = Extract<HookAction, { type: "note" | "notify" | "metadata.set" }>;
 export const NOTIFY_QUOTA_EXCEEDED = "通知已达到此规则每小时上限";
 export type NotificationQuota = { refund(): Promise<void> };
@@ -67,7 +69,7 @@ export function classifyWebhookNetworkError(
 
 const invalidWebhookRequest = "请求地址或请求头格式无效，请检查目标配置";
 
-function prepareWebhookRequest(target: Target, envelope: Record<string, string>) {
+function prepareWebhookRequest(target: Target, envelope: WebhookEnvelope) {
   const url = target.url;
   if (!url) throw new NotificationNotSent("通知目标缺少 URL");
   let request: ReturnType<typeof webhookRequest>;
@@ -80,12 +82,14 @@ function prepareWebhookRequest(target: Target, envelope: Record<string, string>)
   return { url, request, timeoutMs: target.timeoutMs ?? 10000 };
 }
 
-export function prepareNotification(
-  action: Extract<Feedback, { type: "notify" }>, deliveryId: string, config: RecoverySettings, event: FeedbackEvent, agentId: string,
-) {
-  const target = config.targets.find(value => value.kind === "webhook" && value.id === action.target);
+function prepareTargetNotification(targetId: string, config: RecoverySettings, envelope: WebhookEnvelope) {
+  const target = config.targets.find(value => value.kind === "webhook" && value.id === targetId);
   if (!target) throw new NotificationNotSent("通知目标不存在");
-  return prepareWebhookRequest(target, { text: action.text, event, agentId, deliveryId });
+  return prepareWebhookRequest(target, envelope);
+}
+
+export function prepareNotification(action: NotifyAction, deliveryId: string, config: RecoverySettings, event: FeedbackEvent, agentId: string) {
+  return prepareTargetNotification(action.target, config, { text: action.text, event, agentId, deliveryId });
 }
 
 export async function testWebhookTarget(target: Target, signal?: AbortSignal): Promise<WebhookTestResult> {
@@ -98,7 +102,8 @@ export async function testWebhookTarget(target: Target, signal?: AbortSignal): P
     return { ok: false, durationMs: elapsed(), message: "请先填写通知目标的 HTTP/HTTPS 地址" };
   }
   const delivery = "test-" + randomUUID();
-  const envelope = { text: "Paseo Hook Actions Webhook 连通性测试通知", event: "test", agentId: "test", deliveryId: delivery };
+  const envelope: WebhookEnvelope = { text: "Paseo Hook Actions Webhook 连通性测试通知", event: "test", agentId: "test", deliveryId: delivery };
+  if (target.body !== undefined) envelope.workspaceId = "test";
   let prepared: ReturnType<typeof prepareWebhookRequest>;
   try {
     prepared = prepareWebhookRequest(target, envelope);
@@ -144,13 +149,29 @@ export async function deliverFeedback(action: Feedback, delivery: string, config
     catch { throw new DeliveryUncertain("备注写入结果待确认"); }
     return "备注已写入";
   }
-  const { url, request, timeoutMs } = prepareNotification(action, delivery, config, event, agentId);
+  const prepared = prepareNotification(action, delivery, config, event, agentId);
+  return sendNotification(prepared, signal);
+}
+
+export async function deliverWorkspaceNotification({ action, deliveryId, config, signal, event, workspaceId }: {
+  action: NotifyAction;
+  deliveryId: string;
+  config: RecoverySettings;
+  signal: AbortSignal;
+  event: "workspaceCreated" | "workspaceArchived";
+  workspaceId: string;
+}) {
+  const prepared = prepareTargetNotification(action.target, config, { text: action.text, event, workspaceId, deliveryId });
+  return sendNotification(prepared, signal);
+}
+
+async function sendNotification({ url, request, timeoutMs }: ReturnType<typeof prepareWebhookRequest>, signal: AbortSignal) {
   const abort = new AbortController();
   const stop = () => abort.abort();
   signal.addEventListener("abort", stop, { once: true });
   const timeout = setTimeout(stop, timeoutMs);
   try {
-    if (signal.aborted) throw new Error("已停止通知投递");
+    if (signal.aborted) throw new NotificationNotSent("已停止通知投递");
     const response = await fetch(url, { ...request, signal: abort.signal, redirect: "manual" })
       .catch(() => { throw new DeliveryUncertain("通知送达结果待确认"); });
     await response.body?.cancel().catch(() => {});

@@ -1,11 +1,11 @@
 import { resolveShortcutSettings, type ActionTemplate } from "./action-templates";
 import { conditionSchema, matchConditions } from "./conditions";
-import { conditionValueIssue, hasIndependentThresholds, readField, testPredicate, type Facts, type HookEvent, type Predicate } from "./event-catalog";
+import { conditionValueIssue, fieldDefinition, hasIndependentThresholds, hasProviderScope, hasWorkspaceScope, isLaunchEvent, isWorkspaceEvent, readField, testPredicate, type Facts, type HookEvent, type Predicate } from "./event-catalog";
 import { PERMISSION_FIELDS_VERSION } from "./event-projection";
 import { errorCodes } from "./error";
 import {
   actionChainIssue, customFieldKeysFromConfig, eventFields, failureFields, hookActions, evaluateHookRule, missingActionTargetId,
-  resolveFailure, type HookAction, type HookConfig, type HookRule,
+  resolveFailure, workspaceEventFields, type HookAction, type HookConfig, type HookRule,
 } from "./hook-actions";
 import { RegexWorkBudget, REGEX_BUDGET_REASON, RegexBudgetExceeded } from "./safe-regex";
 import { evaluateRecoveryRule, matchesRuleError, type RecoveryRule, type RuleSample } from "./rules";
@@ -46,7 +46,8 @@ function firstFailures(groups: Predicate[][], matches: (test: Predicate) => bool
         matchConditions([[{ ...predicate, op: "equal" }]], "", failureText, [])) {
       return [{ group: groupIndex + 1, position: index + 1, predicate, reason: "error-code-evidence" }];
     }
-    const invalid = legacy ? !conditionSchema.safeParse(predicate).success : !!conditionValueIssue(predicate);
+    const registeredEvent = fieldDefinition(event, predicate.field) ? event : undefined;
+    const invalid = legacy ? !conditionSchema.safeParse(predicate).success : !!conditionValueIssue(predicate, "strict", registeredEvent);
     const reason = invalid ? "invalid-condition" :
       field.status === "value" ? "comparison" : field.status;
     return [{ group: groupIndex + 1, position: index + 1, predicate, reason }];
@@ -76,11 +77,13 @@ function evaluateFailure(rule: RecoveryRule, sample: RuleSample, facts: Facts, b
 }
 
 function evaluateHook(rule: HookRule, sample: RuleSample, facts: Facts, lists: HookConfig["actionLists"], budget: RegexWorkBudget): SampleEvaluation {
-  const { provider, workspaceId } = sample;
+  const providerScope = hasProviderScope(rule.event);
+  const provider = providerScope ? sample.provider : undefined;
+  const workspaceId = providerScope ? sample.workspaceId : undefined;
   const { groupIndex, ...result } = evaluateHookRule(rule, rule.event, provider, workspaceId, facts, lists, budget);
   if (result.budgetExhausted) return result;
   if (result.reason === "条件未命中") {
-    const values = { ...facts, provider, "workspace.id": workspaceId };
+    const values = providerScope ? { ...facts, provider, "workspace.id": workspaceId } : facts;
     return { ...result, explain: () => firstFailures(rule.tests ?? [],
       test => testPredicate(test, values, rule.event, budget), values, rule.event) };
   }
@@ -113,12 +116,24 @@ export function explainRuleSample(config: HookConfig, templates: readonly Action
   const resolvedRules = new Map((event === "failed" ? values.rules : values.hookRules).map(rule => [rule.id, rule]));
   const issuesByRule = new Map(issues.filter(issue => issue.ruleId).map(issue => [issue.ruleId, issue]));
   const independent = hasIndependentThresholds(event);
-  const facts: Facts = event === "failed" ? { ...failureFields(sample), ...extra } : {
-    ...eventFields(sample),
-    "$requestFieldsVersion": PERMISSION_FIELDS_VERSION,
-    ...(event === "completed" || event === "canceled" ? { "outcome.kind": event } : {}),
-    ...extra,
-  };
+  let facts: Facts;
+  if (event === "failed") {
+    facts = { ...failureFields(sample), ...extra };
+  } else if (isWorkspaceEvent(event)) {
+    const payload = { workspace: { id: sample.workspaceId ?? undefined } };
+    facts = { ...workspaceEventFields(event, payload), ...extra };
+  } else if (isLaunchEvent(event)) {
+    facts = hasWorkspaceScope(event) && sample.workspaceId !== undefined
+      ? { "workspace.id": sample.workspaceId, ...extra }
+      : { ...extra };
+  } else {
+    facts = {
+      ...eventFields(sample),
+      "$requestFieldsVersion": PERMISSION_FIELDS_VERSION,
+      ...(event === "completed" || event === "canceled" ? { "outcome.kind": event } : {}),
+      ...extra,
+    };
+  }
   const background = readField(event, "agent.background", facts);
   const isBackground = background.status === "value" && background.value === true;
   const firing: { id: string; actions: HookAction[] }[] = [];

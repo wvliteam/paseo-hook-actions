@@ -77,6 +77,7 @@ test("HookRunner attaches all 5 built-in tools and executes metadata, notify, an
     title: "Demo",
     background: false,
     reason: "create",
+    capabilities: { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: true },
     purpose: "interactive",
     labels: {},
     metadata: {},
@@ -118,6 +119,7 @@ test("HookRunner attaches all 5 built-in tools and executes metadata, notify, an
       metadata: metadataStore,
     },
     paseo: fakePaseo as never,
+    notifications: {} as never,
     signal: new AbortController().signal,
   };
 

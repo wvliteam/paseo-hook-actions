@@ -12,6 +12,7 @@ import { createPaseoApi } from "@getpaseo/client";
 import type { Execution } from "../shared/hook-actions";
 import { CUSTOM_METADATA_PREFIX, CUSTOM_STATUS_KEY } from "../shared/plugin-id";
 import { PLUGIN_ID, STATUS_KEY, settingsSchema, type HistoryPage } from "../shared/contracts";
+import { templateSpec } from "../shared/value-spec";
 import { actionTemplates } from "../shared/action-templates";
 import { exportRulesConfigJson } from "../client/rule-import-export";
 import { observeRulesRpc, type ObservationState } from "../shared/rule-observation";
@@ -236,7 +237,39 @@ try {
   console.log("PASS: real user success compacts, waits for its first automatic turn and accepts its final prompt once");
   const beforeCreate = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
   values.rules = [];
-  values.hookRules = [{ id: "startup", event: "create", enabled: true, workspaceIds: [agent.workspaceId], providers: ["codex"], actions: [{ type: "instruction", text: "HOOK_STARTUP_FIXTURE" }, { type: "env", key: "HOOK_COMBINED", value: "yes" }] }];
+  const workspaceRule = { enabled: true, workspaceIds: [agent.workspaceId], providers: ["codex"] };
+  values.hookRules = [
+    {
+      ...workspaceRule,
+      id: "initial-status",
+      event: "creating",
+      actions: [{ type: "metadata.set", patch: { [CUSTOM_STATUS_KEY]: { kind: "literal", value: "initialized" } } }],
+    },
+    {
+      ...workspaceRule,
+      id: "startup",
+      event: "create",
+      actions: [
+        { type: "instruction", text: "HOOK_STARTUP_FIXTURE" },
+        { type: "env", key: "HOOK_COMBINED", value: "yes" },
+        { type: "wrap", executable: "/usr/bin/env", args: ["HOOK_WRAP=two words"] },
+      ],
+    },
+    {
+      ...workspaceRule,
+      id: "welcome",
+      event: "created",
+      tests: [[{ field: "metadata.customStatus", op: "equal", value: "initialized" }]],
+      actions: [{ type: "note", text: "Created with initial status" }],
+    },
+    {
+      ...workspaceRule,
+      id: "message-policy",
+      event: "message",
+      tests: [[{ field: "message.text", op: "equal", value: "Blocked fixture prompt" }]],
+      actions: [{ type: "message", decision: "deny", reason: "Fixture policy denied this prompt" }],
+    },
+  ];
   assert.equal((await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.write", { revision: beforeCreate.revision, values }) as { status: string }).status, "saved");
   const created = await client.workspaces.ref(agent.workspaceId).agents.create({ config: { provider: "codex/gpt-5.4" }, title: "Startup fixture", prompt: "Initial user task" });
   let initialized = false;
@@ -244,13 +277,26 @@ try {
     const calls = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
     if (calls.filter(c => c.method === "turn/start").length >= 9) {
       assert.equal(calls.filter(c => c.method === "turn/start").length, 9);
-      initialized = calls.some(c => c.hasStartupInstruction && c.hasStartupEnv);
+      initialized = calls.some(c => c.hasStartupInstruction && c.hasStartupEnv && c.hasStartupWrap);
       break;
     }
     await pause(250);
   }
   assert.ok(initialized, "startup instruction should reach the provider before the initial task");
-  console.log("PASS: creation with initial user task receives combined system instructions and environment without an extra turn");
+  console.log("PASS: creation with initial user task receives combined system instructions, environment and launcher arguments without an extra turn");
+  await created.refresh();
+  assert.equal(created.metadata?.[CUSTOM_STATUS_KEY], "initialized");
+  await assert.rejects(created.send("Blocked fixture prompt"), /Fixture policy denied this prompt/);
+  let creationNoteFound = false;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const page = await created.timeline.refetch({ direction: "tail", limit: 100, projection: "canonical" });
+    creationNoteFound = page.entries.some(({ item }) => item.type === "plugin" && item.kind === "hook-note" &&
+      JSON.stringify(item.data).includes("Created with initial status"));
+    if (creationNoteFound) break;
+    await pause(200);
+  }
+  assert.ok(creationNoteFound, "the creation hook should see the initial metadata");
+  console.log("PASS: saved initial metadata, matched creation note and refused prompt before dispatch");
   const beforeEvents = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
   values.hookRules = [{ id: "started-title", enabled: true, event: "started", providers: ["*"],
     tests: [[{ field: "agent.title", op: "contains", value: "Startup fixture" }]], actions: [{ type: "note", text: "NEW_RULE_HIT" }] }];
@@ -266,7 +312,7 @@ try {
   }
   assert.ok(matched, "the configured native start hook should match the title and append the note");
   console.log("PASS: saved trigger + typed condition + action dispatch on the next real daemon turn");
-  const deliveries: { event: string; text: string; agentId: string; deliveryId: string }[] = [];
+  const deliveries: { event: string; text: string; agentId?: string; workspaceId?: string; deliveryId: string }[] = [];
   const webhook = createWebhook(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -312,12 +358,75 @@ try {
     }
     assert.ok(run, "the first matching failure rule must finish both feedback steps");
     assert.deepEqual(run.steps.map(s => s.type), ["note", "notify"]);
-    assert.deepEqual(deliveries, [{ event: "failed", text: "session_turn_limit_exceeded", agentId: failed.id, deliveryId: run.steps[1].deliveryId }]);
+    assert.deepEqual([...deliveries], [{ event: "failed", text: "session_turn_limit_exceeded", agentId: failed.id, deliveryId: run.steps[1].deliveryId }]);
     const phase = await daemon.invokePluginRpc(PLUGIN_ID, "recovery.inspect", { agentId: failed.id }) as { phase: string };
     assert.equal(phase.phase, "idle");
     assert.deepEqual(await countCalls(), [turns + 1, compacts]);
     await failed.archive();
     console.log("PASS: actual failed turn writes a note and posts one webhook with no recovery attempt or extra model turn");
+
+    const workspaceSettings = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
+    const scope = { enabled: true, providers: ["*"] };
+    values.rules = [];
+    values.hookRules = [
+      {
+        ...scope, id: "initial-workspace", event: "workspaceCreating",
+        tests: [[{ field: "workspace.sourceKind", op: "equal", value: "directory" }]],
+        actions: [
+          { type: "workspaceTitle", text: "", params: { text: templateSpec("Review {{workspace.name}}") } },
+          { type: "metadata.set", patch: { [CUSTOM_STATUS_KEY]: { kind: "literal", value: "review" } } },
+        ],
+      },
+      {
+        ...scope, id: "report-workspace", event: "workspaceCreated",
+        tests: [[{ field: "metadata.customStatus", op: "equal", value: "review" }]],
+        actions: [{ type: "notify", target: "test-webhook", text: "", params: { text: templateSpec("Created {{workspace.name}}") } }],
+      },
+      {
+        ...scope, id: "check-workspace", event: "workspaceArchiving",
+        tests: [[
+          { field: "metadata.customStatus", op: "equal", value: "review" },
+          { field: "workspace.hasRunningAgents", op: "equal", value: false },
+        ]],
+        actions: [{ type: "workspaceWarning", text: "", params: { text: templateSpec("Confirm archive of {{workspace.name}}.") } }],
+      },
+      {
+        ...scope, id: "report-archive", event: "workspaceArchived",
+        actions: [{ type: "notify", target: "test-webhook", text: "Archived" }],
+      },
+    ];
+    const workspaceSave = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.write", {
+      revision: workspaceSettings.revision, values,
+    }) as { status: string };
+    assert.equal(workspaceSave.status, "saved");
+    const directory = join(home, "workspace-hook-fixture");
+    await mkdir(directory);
+    const workspace = await client.workspaces.create({ source: { kind: "directory", path: directory }, title: "fixture" });
+    await workspace.refresh();
+    assert.equal(workspace.name, "Review fixture");
+    assert.equal(workspace.metadata?.[CUSTOM_STATUS_KEY], "review");
+    const waitForWebhook = async (event: string) => {
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const delivery = deliveries.find(item => item.event === event && item.workspaceId === workspace.id);
+        if (delivery) return delivery;
+        await pause(100);
+      }
+      assert.fail("Missing workspace webhook " + event);
+    };
+    const creation = await waitForWebhook("workspaceCreated");
+    assert.equal(creation.text, "Created Review fixture");
+    assert.equal(Object.hasOwn(creation, "agentId"), false);
+    const inspection = await daemon.inspectWorkspaceArchive([workspace.id]);
+    const checked = inspection.results.find(result => result.workspaceId === workspace.id);
+    assert.ok(checked?.warnings.some(warning => warning.message === "Confirm archive of Review fixture."));
+    const blocked = await workspace.archive();
+    assert.equal(blocked.archivedAt, null);
+    assert.ok(blocked.warnings?.some(warning => warning.message === "Confirm archive of Review fixture."), JSON.stringify(blocked));
+    assert.equal(deliveries.some(item => item.event === "workspaceArchived"), false);
+    const archived = await workspace.archive({ force: true });
+    assert.ok(archived.archivedAt);
+    assert.equal((await waitForWebhook("workspaceArchived")).text, "Archived");
+    console.log("PASS: workspace creation, webhook, archive warning and forced archive notification");
   } finally { webhook.closeAllConnections(); await new Promise<void>(resolve => webhook.close(() => resolve())); }
   const metadataConfig = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
   const obsolete = CUSTOM_METADATA_PREFIX + "obsolete";
@@ -367,6 +476,94 @@ try {
   }
   assert.ok(foundMetadataNote, "the next user turn must read custom metadata and use it as the note parameter");
   console.log("PASS: native hooks write, delete and read back metadata with a typed field parameter");
+  const permissionSettings = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
+  values.hookRules = [{
+    ...workspaceRule,
+    id: "deny-command",
+    event: "permission",
+    tests: [[{ field: "request.command", op: "equal", value: "git status" }]],
+    actions: [{ type: "permission", decision: "deny", reason: "Denied by fixture" }],
+  }];
+  const savedPolicy = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.write", {
+    revision: permissionSettings.revision, values,
+  }) as { status: string };
+  assert.equal(savedPolicy.status, "saved");
+  await agent.send("Ask for a tool decision.");
+  let permissionDecision: string | undefined;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const calls = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    permissionDecision = calls.find(call => call.method === "approval-result")?.decision;
+    if (permissionDecision) break;
+    await pause(200);
+  }
+  assert.equal(permissionDecision, "decline");
+  console.log("PASS: the daemon returns the plugin's tool decision to the provider");
+  const launchSettings = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.read", {}) as { revision: string };
+  const repository = join(home, "repository");
+  await mkdir(repository);
+  execFileSync("git", ["init", "--quiet", "--initial-branch=main"], { cwd: repository });
+  await writeFile(join(repository, "paseo.json"), JSON.stringify({ worktree: { setup: "echo setup" } }));
+  execFileSync("git", ["add", "paseo.json"], { cwd: repository });
+  execFileSync("git", [
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+    "commit", "--quiet", "--no-gpg-sign", "-m", "Initial commit",
+  ], { cwd: repository });
+  const launchRule = { enabled: true, providers: ["*"] };
+  values.hookRules = [
+    {
+      ...launchRule,
+      id: "place-tree",
+      event: "worktreeCreating",
+      tests: [[{ field: "request.slug", op: "equal", value: "initial" }]],
+      actions: [{ type: "worktreeSet", key: "branch", value: "review-policy" }],
+    },
+    {
+      ...launchRule,
+      id: "verify-tree",
+      event: "worktreeCreated",
+      tests: [[{ field: "worktree.branch", op: "equal", value: "review-policy" }]],
+      actions: [{ type: "deny", text: "Rejected review checkout" }],
+    },
+    {
+      ...launchRule,
+      id: "deny-setup",
+      event: "commandRunning",
+      tests: [[{ field: "request.purpose", op: "equal", value: "setup" }]],
+      actions: [{ type: "deny", text: "Rejected setup fixture" }],
+    },
+    {
+      ...launchRule,
+      id: "deny-terminal",
+      event: "terminalCreating",
+      workspaceIds: [agent.workspaceId],
+      actions: [{ type: "deny", text: "Rejected terminal fixture" }],
+    },
+  ];
+  const launchWrite = await daemon.invokePluginRpc(PLUGIN_ID, "settings.recovery.write", {
+    revision: launchSettings.revision, values,
+  }) as { status: string };
+  assert.equal(launchWrite.status, "saved");
+  const checkout = await daemon.createPaseoWorktree({
+    cwd: repository, worktreeSlug: "initial", refName: "main", action: "branch-off",
+  });
+  assert.match(checkout.error ?? "", /Rejected review checkout/);
+  const setupCheckout = await daemon.createPaseoWorktree({
+    cwd: repository, worktreeSlug: "setup-test", refName: "main", action: "branch-off",
+  });
+  assert.ok(setupCheckout.workspace, setupCheckout.error ?? "Missing workspace");
+  const setupWorkspaceId = setupCheckout.workspace.id;
+  let setup = await daemon.fetchWorkspaceSetupStatus(setupWorkspaceId);
+  for (let attempt = 0; attempt < 50 && (!setup.snapshot || setup.snapshot.status === "running"); attempt++) {
+    await pause(100);
+    setup = await daemon.fetchWorkspaceSetupStatus(setupWorkspaceId);
+  }
+  assert.equal(setup.snapshot?.status, "failed");
+  assert.match(setup.snapshot.error ?? "", /Rejected setup fixture/);
+  const terminal = await daemon.createTerminal(join(home, "workspace"), "fixture", undefined, {
+    workspaceId: agent.workspaceId,
+  });
+  assert.match(terminal.error ?? "", /Rejected terminal fixture/);
+  console.log("PASS: worktree creation rules see the changed branch and policies reject setup and terminal creation");
   await created.archive();
   await agent.archive();
 } catch (error) {

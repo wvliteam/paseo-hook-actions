@@ -78,7 +78,9 @@ test("creation instructions are scoped to interactive creation and never queue a
   t.after(() => rm(dir, { recursive: true, force: true }));
   const config = settingsSchema.parse({ hookRules: [{ id: "startup", event: "create", enabled: true, workspaceIds: ["A"], providers: ["codex"], actions: [{ type: "instruction", text: "Hello {{agent.title}}", substitute: true }] }] });
   const runner = new HookRunner(new Store(dir), async () => config, () => false);
-  const request: PluginSessionOpenRequest = { agentId: "a", workspaceId: "A", provider: "codex", cwd: "/", reason: "create", purpose: "interactive",
+  const request: PluginSessionOpenRequest = { agentId: "a", workspaceId: "A", provider: "codex", cwd: "/", reason: "create",
+    capabilities: { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: true },
+    purpose: "interactive",
     title: "task", background: false, labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {}, appendSystemPrompt: ["existing"] };
   const result = await runner.open(request);
   assert.deepEqual(result?.appendSystemPrompt, ["existing", "Hello task"]);

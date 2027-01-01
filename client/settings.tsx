@@ -16,7 +16,7 @@ import { actionLabels, RegisterDraftTarget } from "./action-parameters";
 import { ActionTemplatePanel } from "./action-template-panel";
 import { catalogState, reservedShortcutEditIssue } from "./catalog-state";
 import { useExecutionGuardSettings } from "./execution-guards";
-import { blankRecoveryFromEvent, draftActions, eventFromRecovery, hookDraftIssues, recoveryDraftActions, recoveryFromEvent, stepIssue } from "./hook-draft";
+import { blankRecoveryFromEvent, draftActions, eventFromRecovery, hookDraftIssues, recoveryDraftActions, recoveryFromEvent, stepIssue, withHookTiming } from "./hook-draft";
 import {
   buildRulePresetDraft,
   collectRuleIds,
@@ -607,16 +607,18 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
     } else {
       const saved = newEventDrafts.current.get(value);
       if (saved) { setNewHook(saved.rule); setBlockedItems(saved.blocked); }
-      else if (newHook && editedEventContent) { setNewHook({ ...newHook, event: value, id: nextId }); }
-      else if (!newHook && failedDraft.current.edited) { setNewHook({ ...eventFromRecovery(newRuleDraft, value), id: nextId }); }
+      else if (newHook && editedEventContent) { setNewHook(withHookTiming({ ...newHook, id: nextId }, value)); }
+      else if (!newHook && failedDraft.current.edited) { setNewHook(withHookTiming({ ...eventFromRecovery(newRuleDraft, value), id: nextId }, value)); }
       else {
-        const blank = eventDraft(value, nextId, hookDraft.targets);
-        blank.workspaceIds = newHook?.workspaceIds ?? newRuleDraft.workspaceIds;
-        blank.displayName = (newHook ?? newRuleDraft).displayName;
-        blank.description = (newHook ?? newRuleDraft).description;
-        if (!newHook && failedDraft.current.enabledEdited) blank.enabled = newRuleDraft.enabled;
-        if (!newHook && failedDraft.current.providers) blank.providers = failedDraft.current.providers;
-        if (newHook) Object.assign(blank, { enabled: newHook.enabled, workspaceIds: newHook.workspaceIds, providers: newHook.providers });
+        const source = newHook ?? newRuleDraft;
+        const blank = withHookTiming({
+          ...eventDraft(value, nextId, hookDraft.targets),
+          workspaceIds: source.workspaceIds,
+          displayName: source.displayName,
+          description: source.description,
+          enabled: !!(newHook || failedDraft.current.enabledEdited) && source.enabled,
+          providers: newHook?.providers ?? failedDraft.current.providers ?? ["*"],
+        }, value);
         newEventDrafts.current.set(value, { rule: blank, initial: blank, blocked: [] });
         setNewHook(blank);
         setBlockedItems([]);
@@ -1348,7 +1350,7 @@ function RecoverySettingsSession({ theme, layout, host }: PluginSurfaceProps) {
             if (!current || current.rule.event === event) return current;
             const drafts = new Map(current.drafts);
             drafts.set(current.rule.event, current.rule);
-            const next = drafts.get(event) ?? { ...current.rule, event };
+            const next = drafts.get(event) ?? withHookTiming(current.rule, event);
             return { ...current, rule: next, drafts };
           });
         }}

@@ -6,7 +6,9 @@
 
 | 目录 / 文件 | 职责 |
 | --- | --- |
-| `index.server.ts` | 注册 host 级设置、7 个 Paseo 生命周期 Hook（`turn.before/after`、`open.before`、`permission.before/after`、`close.after`、`archive.after`）、状态/控制、历史游标分页及 Webhook 测试 RPC，并启动历史维护 |
+| `server/launch-hooks.ts` | Worktree 创建前修改请求，创建后检查必需路径。终端和命令启动前修改环境和包装程序。拒绝或检查失败时向 Daemon 抛出错误 |
+| `server/workspace-hooks.ts` | 工作区创建前修改请求，归档前只读检查。创建后与归档后的通知按工作区和规则限频，不关联会话历史 |
+| `index.server.ts` | 注册 host 级设置、10 个 Paseo Agent 生命周期 Hook（`create.before/after`、`message.before`、`turn.before/after`、`open.before`、`permission.before/after`、`close.after`、`archive.after`）、4 个工作区 Hook、2 个 Worktree Hook、终端创建前和命令执行前 Hook、状态/控制、历史游标分页及 Webhook 测试 RPC，并启动历史维护 |
 | `server/controller.ts` | 失败触发筛选、错误与时间线关联、每 Agent worker、压缩并发槽位、恢复速率限制、手动重试/取消与重载恢复 |
 | `server/recovery.ts` | 失败恢复状态机、超时与取消边界、时间线增量观察、发送前复核及有序动作链执行 |
 | `server/hook-runner.ts`、`server/builtin-tools.ts` | 通用事件与启动动作编排、成功链调度、`/hook-input` 来源凭据、通知额度预留，以及 5 个内置 Agent 工具注册（`session_context`、`hook_metadata_get`/`set`、`hook_notify`、`hook_status`） |
@@ -19,7 +21,7 @@
 | `server/store.ts`、`server/paseo-session.ts`、`server/sdk-types.ts` | Zod journal schema、文件锁、原子持久化、恢复历史写入、Paseo SDK 适配，以及从 `@getpaseo/plugin/server` 派生服务端类型（保障无 `node_modules` 干净安装通过边界校验） |
 | `shared/` | 跨端共享的 Zod 契约（`contracts.ts`）、规则与条件匹配（`rules.ts`、`conditions.ts`）、规则预设（`rule-presets.ts`）、内置工具目录（`builtin-tools.ts`）、事件目录（`event-catalog.ts`、`hook-actions.ts`、`action-bindings.ts`）、复用动作（`action-templates.ts`）、值来源与目标校验（`value-spec.ts`、`targets.ts`、`metadata.ts`）。注：客户端「预览匹配」需与服务端共用规则判定与模板渲染语义，因此纯函数匹配逻辑保留在 `shared/`，仅服务端使用的 `matchRecoveryRule` 置于 `server/recovery.ts`。 |
 | `index.client.tsx`、`client/` | 设置屏（`settings.tsx`）、独立执行保护表单（`execution-guards.tsx`）、弹窗（`settings-modals.tsx`）、共享动作链管理与绑定、规则/条件/动作/目标编辑器、选项与悬浮说明、排序、Agent 面板与时间线渲染 |
-| `client/host-i18n.tsx`、`client/i18n.tsx`、`shared/i18n*.ts` | 使用固定 SDK 0.17.4 的语言订阅和注册消息引用，为各 surface 提供独立语言上下文；显示标签翻译与用户参数分开组合 |
+| `client/host-i18n.tsx`、`client/i18n.tsx`、`shared/i18n*.ts` | 使用固定 SDK 0.23.2 的语言订阅和注册消息引用，为各 surface 提供独立语言上下文；显示标签翻译与用户参数分开组合 |
 | `client/settings-draft.ts`、`client/hook-editor-state.ts`、`client/status-classification.ts`、`client/webhook-test-guard.ts` | 表单草稿协调、规则筛选/复制与动作解绑、历史结果分类、Webhook 测试配置签名与迟到响应隔离 |
 | `shared/rule-explanation.ts`、`client/rule-explanation.tsx` | 基于当前样例解释共享匹配器的结果，保留失效引用以供排查，区分首条命中与独立到期 |
 | `shared/execution-classification.ts`、`shared/history-filter.ts`、`server/step-duration.ts` | 复用执行状态分类，按开始时间和筛选条件分页，按现有写入边界保存步骤耗时 |
@@ -46,7 +48,7 @@
 
 ## 3. 防重、并发与持久化
 
-- **先写标记后发送**：在调用 `session.send`、Webhook 或权限应答前先持久化稳定 `deliveryId` / `messageId` 和执行记录。若调用超时或插件重载，记录保持待确认（`uncertain` / `pending`），绝不盲目重发。
+- **先写标记后发送**：会话规则在调用 `session.send`、Webhook 或权限应答前先持久化稳定 `deliveryId` / `messageId` 和执行记录。若调用超时或插件重载，记录保持待确认（`uncertain` / `pending`），绝不盲目重发。工作区通知每次发送时生成 deliveryId，失败由插件日志报告。
 - 同一 Agent 的任务在进程内**串行排队**，跨进程通过 `0600` PID 文件锁避免并发写 journal。探测 PID 时，进程已退出（`ESRCH`）则回收锁。由于锁目录仅限当前用户访问，插件沿用原有约定，将 `EPERM` 视为其他用户复用了 PID，也会回收锁。
 - **Linux 进程启动标记**来自 `/proc/<pid>/stat`，新锁将它保存在 `processStartId` 中，并保留 `processStartedAt` 供旧版读取。若 PID 探测成功且锁有启动标记，只有重新读取的标记与记录不同时才回收锁。读取失败时保留锁，不再用系统时钟推断 PID 复用。
 - **没有启动标记的锁**使用时间判断。插件将当前进程的启动时间或 `ps` 查到的其他进程启动时间与锁中的时间记录对照。纯 PID 锁以文件修改时间作为加锁时间。若可用证据相互矛盾，则保留锁。若无法查询其他进程的启动时间（包括 Windows），且锁中也没有记录进程启动时间，才根据加锁时间是否早于系统启动时间判断。
@@ -63,7 +65,7 @@
 | `hooks/<agentHash>/runs/` | 非保护终态按开始时间排序，保留最新 100 条且 `updatedAt` 在 30 天内的记录；`pending`、`uncertain`、`model.pending` 及有效消息回执引用的执行不参与裁剪 |
 | `history/<agentHash>/` | 恢复展示历史独立应用同样的 100 条与 30 天交集；保留 `pending`、`uncertain` 记录，幂等依据仍在恢复 journal |
 | `hooks/<agentHash>/messages/` | 按文件修改时间清理超过 7 天的回执；仍关联 `pending`、`uncertain` 或 `model.pending` 的回执受保护 |
-| `hooks/<agentHash>/notify-*.json` | 通过 `dedup.json` 校验后，在与限频预留相同的文件级队列及跨进程锁内，清理超过 2 小时且滑动窗口内时间戳均已过期（≥ 1 小时）的计数文件；文件正被其他进程占用时暂缓该文件清理 |
+| `hooks/<scopeHash>/notify-*.json` | 会话使用会话 ID 的散列，工作区使用带 workspace 前缀的工作区 ID 的散列。两者共用相同的清理流程。通过 `dedup.json` 校验后，在与限频预留相同的文件级队列及跨进程锁内，清理超过 2 小时且滑动窗口内时间戳均已过期（≥ 1 小时）的计数文件；文件正被其他进程占用时暂缓该文件清理 |
 | `hooks/<agentHash>/automatic-turns/` | 超过 90 天且未被保留执行或 `model.pending` 引用的合法标记，先持久归并到 `automatic-turns-index.json`，成功后才删除单文件；坏或未知标记保留 |
 | `hooks/<agentHash>/automatic-turns-index.json` | 永久保留已归并的 turn hash，防止旧自动轮次重放；属于防重事实，不是可删除的显示缓存 |
 | `events/requests/` | 定期维护清理超过 30 天的已结束（`done: true`）请求，也清理超过 30 天、可确定所属会话已不存在的未完成请求。关闭、归档、查询失败或身份不明时保留。删除前检查同一请求的队列，已有后续事件时保留文件。权限结果若在异步删除期间到达，优先读取磁盘上的新记录，仅当文件已不存在时才沿用本进程中删除前核验过的字段。请求清理不阻塞提醒和观察器的恢复 |

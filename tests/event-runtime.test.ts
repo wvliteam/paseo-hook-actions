@@ -328,6 +328,7 @@ test("HookRunner.open matches shared actionLists consistently", async t => {
     ...baseAgent,
     agentId: baseAgent.id,
     reason: "create",
+    capabilities: { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: true },
     purpose: "interactive",
     labels: {},
     tools: [],
@@ -969,7 +970,8 @@ test("closed + missing + late resolved() settles HookRunner without writing empt
   runtime.connect(api);
   await (runtime as unknown as { changes: Promise<void> }).changes;
 
-  await runtime.permission({ agent: baseAgent, request });
+  assert.equal(await runtime.permission({ agent: baseAgent, request }), undefined);
+  await until(async () => (await runner.history(baseAgent.id))[0]?.permission?.submission === "accepted");
   assert.equal(responses.length, 1);
   assert.equal((await runner.history(baseAgent.id))[0].state, "pending");
 

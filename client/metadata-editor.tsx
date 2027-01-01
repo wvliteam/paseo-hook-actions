@@ -3,6 +3,7 @@ import { useContext, useEffect, useRef, useState } from "react";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Text, View } from "react-native";
 import { CUSTOM_METADATA_PREFIX } from "../shared/plugin-id";
+import type { HookEvent } from "../shared/event-catalog";
 import type { MetadataPatch } from "../shared/metadata";
 import type { ValueSpec } from "../shared/value-spec";
 import { RuleButton, RuleCard, RuleInput } from "./rule-form";
@@ -171,8 +172,9 @@ export function initialMetadataKey(patch: MetadataPatch): string {
   return Object.keys(patch).length ? "" : "status";
 }
 
-export function MetadataEditor({ patch, fieldIds, theme, change, keyDraft, scope }: {
+export function MetadataEditor({ patch, fieldIds, event, theme, change, keyDraft, scope }: {
   patch: MetadataPatch; fieldIds: string[]; theme: Theme; change(patch: MetadataPatch): void; scope: PendingFieldScope;
+  event?: HookEvent;
   keyDraft?: { value: string; onChange(value: string): void; onAdded?(): void };
 }) {
   const { tx, locale } = useI18n();
@@ -196,8 +198,10 @@ export function MetadataEditor({ patch, fieldIds, theme, change, keyDraft, scope
             options={[{ value: "write", label: tx("写入或替换") }, { value: "delete", label: tx("删除此键") }]}
             onValueChange={kind => { if ((kind === "delete") !== deleting) { clearField(); update({ kind: "literal", value: kind === "delete" ? null : "" }); } }} />
         </View>
-        {deleting ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{tx("动作执行时将从会话元数据中删除此键。")}</Text> :
-          <ValueSourceEditor scope={fieldScope} label={tx("元数据值")} value={spec} expectedType="json" fieldIds={fieldIds} theme={theme} change={update}
+        {deleting ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{tx(event === "workspaceCreating"
+          ? "动作执行时将从工作区元数据中删除此键。"
+          : "动作执行时将从会话元数据中删除此键。")}</Text> :
+          <ValueSourceEditor scope={fieldScope} label={tx("元数据值")} value={spec} expectedType="json" fieldIds={fieldIds} event={event} theme={theme} change={update}
             literalControl={spec.kind === "literal" && <MetadataLiteralInput theme={theme} value={spec.value} change={value => update({ kind: "literal", value })} />} />}
         <View style={{ flexDirection: "row" }}>
           <RuleButton label={tx("移除此项配置")} theme={theme} onPress={() => {

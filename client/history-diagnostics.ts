@@ -53,7 +53,7 @@ export function failureCategory(row: Execution): keyof typeof failureLabels | un
     case "notify": return "notification";
     case "permission": return "permission";
     case "prompt": case "continue": case "command": case "compact": return "modelAction";
-    case "env": case "instruction": case "mcp": case "tool": return "startup";
+    case "env": case "instruction": case "mcp": case "tool": case "config": return "startup";
     case "note": case "metadata.set": return "session";
     default: return "other";
   }

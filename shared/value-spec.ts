@@ -76,6 +76,8 @@ export function resolveValueSpec(spec: ValueSpec, event: Event, facts: Facts, ex
 
 const parameterTypes: Record<string, Record<string, ValueType>> = {
   note: { text: "string" }, notify: { text: "string", maxPerHour: "number" },
+  workspaceTitle: { text: "string" }, workspaceWarning: { text: "string" },
+  worktreeSet: { value: "string" },
   instruction: { text: "string" }, prompt: { prompt: "string" }, continue: { prompt: "string" },
   env: { value: "string" }, permission: { reason: "string" },
 };
@@ -98,7 +100,10 @@ export function authoredParameterIssue(action: AuthoringAction, mode: "rule" | "
     }
     if ((key === "text" || key === "prompt") && action.substitute) return "同一个参数只能设置一个值来源";
   }
-  const textKey = "prompt" in (parameterTypes[action.type] ?? {}) ? "prompt" : "text" in (parameterTypes[action.type] ?? {}) ? "text" : undefined;
+  let textKey: "prompt" | "text" | "value" | undefined;
+  if (action.type === "worktreeSet") textKey = "value";
+  else if (parameterType(action.type, "prompt")) textKey = "prompt";
+  else if (parameterType(action.type, "text")) textKey = "text";
   if (textKey) {
     const spec = action.params?.[textKey];
     let literal: unknown = values[textKey];
@@ -106,7 +111,9 @@ export function authoredParameterIssue(action: AuthoringAction, mode: "rule" | "
     if (spec?.kind === "field") literal = undefined;
     if (spec?.kind === "template") literal = spec.parts.some(part => part.kind === "field") ? undefined : templateText(spec);
     if (typeof literal === "string") {
-      if (mode === "rule" && !literal.trim()) return "请填写动作文本";
+      if (mode === "rule" && !literal.trim()) {
+        return textKey === "value" ? "请填写 Worktree 选项值" : "请填写动作文本";
+      }
       if (textKey === "prompt" && literal.trim().startsWith("/")) return "提示不能是斜杠命令";
     }
   }

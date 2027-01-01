@@ -6,7 +6,7 @@ import { readFile, readdir, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { types } from "node:util";
 import type { PaseoApi, PaseoAgent, AgentPermissionRequest, AgentPermissionResponse } from "./sdk-types";
-import type { PluginHookAgent, PluginHookEvents } from "@getpaseo/plugin/server";
+import type { PluginAgentPermissionDecision, PluginHookAgent, PluginHookEvents, PluginHookPayload } from "@getpaseo/plugin/server";
 import type { RecoverySettings, RecoveryStatus } from "../shared/contracts";
 import { evaluateHookRule, eventFields, hookActions, selectHookRule } from "../shared/hook-actions";
 import { eventSpecificKeys, isObserverEvent, isRequestLaneEvent, projectFields, readField, reminderTimeMatches, requestFieldKeys, testPredicate, type Predicate, type HookEvent, type Facts } from "../shared/event-catalog";
@@ -17,11 +17,18 @@ import { isCompletePage } from "./prompt-tracker";
 import { REGEX_BUDGET_REASON, RegexWorkBudget } from "../shared/safe-regex";
 import { DeliveryUncertain } from "./types";
 import { sessionFor } from "./paseo-session";
-import { assertIdle, bounded, ruleVersion } from "./recovery";
+import { assertIdle, bounded, delay, ruleVersion } from "./recovery";
 import { hash, writeAtomic, type Journal } from "./store";
 import type { Entry, Session } from "./types";
 
-type RequestEvent = PluginHookEvents["agent.permission.before"];
+type RequestEvent = PluginHookPayload<"agent.permission.before">;
+type DirectPermissionDecision = Extract<PluginAgentPermissionDecision, { type: "allow" | "deny" }>;
+type PermissionExecution = {
+  isCurrent: (settings: RecoverySettings | null, currentAgent?: PaseoAgent) => boolean;
+} & (
+  | { kind: "direct"; decide: (decision: DirectPermissionDecision) => void }
+  | { kind: "option"; requestVersion: string; isInvalidated: () => boolean }
+);
 type ReminderAgent = { id: string; background?: boolean };
 type Reminder = { agent: ReminderAgent; event: "slowRequest" | "slowTurn"; id: string; start: number; facts: Facts; fired?: string[]; openId?: string };
 // As for readOpenGeneration: null means unreadable, undefined means confirmed absent.
@@ -33,7 +40,7 @@ function requestFacts(request: AgentPermissionRequest): Facts {
 // Capture detached data and compare the entire request without executing user code.
 // Proxy checks must precede every reflection operation, including on nested values.
 type RequestSnapshot = { value: unknown; version: string };
-function requestSnapshot(value: unknown): RequestSnapshot | undefined {
+function requestSnapshot(value: unknown, source: "hook" | "snapshot" = "snapshot"): RequestSnapshot | undefined {
   const active = new Set<object>();
   let visited = 0;
   const encode = (current: unknown, depth: number): RequestSnapshot | undefined => {
@@ -71,7 +78,11 @@ function requestSnapshot(value: unknown): RequestSnapshot | undefined {
         if (!descriptor || !("value" in descriptor)) return;
         const encoded = encode(descriptor.value, depth + 1);
         if (encoded === undefined) return;
-        entries.push(`${JSON.stringify(key)}:${encoded.version}`);
+        // The hook retains undefined properties that the JSON pending list omits.
+        // Keep them in the copy so projection can still reject invalid request fields.
+        if (source !== "hook" || encoded.value !== undefined) {
+          entries.push(`${JSON.stringify(key)}:${encoded.version}`);
+        }
         Object.defineProperty(copy, key, { value: encoded.value, enumerable: descriptor.enumerable });
       }
       return { value: Object.freeze(copy), version: `{${entries.join(",")}}` };
@@ -83,8 +94,8 @@ function requestSnapshot(value: unknown): RequestSnapshot | undefined {
   };
   return encode(value, 0);
 }
-function captureRequest(value: unknown) {
-  const snapshot = requestSnapshot(value);
+function captureRequest(value: unknown, source: "hook" | "snapshot") {
+  const snapshot = requestSnapshot(value, source);
   const request = snapshot?.value;
   if (!request || typeof request !== "object" || Array.isArray(request)) return;
   const id = Object.getOwnPropertyDescriptor(request, "id")?.value;
@@ -140,6 +151,8 @@ function waitBoundaries(group: Predicate[], event: Reminder["event"]) {
 const EVENT_RETENTION_MS = 30 * 86400000;
 const REMINDER_RETRY_MS = 30_000;
 const OBSERVER_IO_TIMEOUT_MS = 15_000;
+const PERMISSION_PENDING_TIMEOUT_MS = 30_000;
+const PERMISSION_PENDING_POLL_MS = 100;
 const OBSERVER_LIST_MAX_PAGES = 100;
 const OBSERVER_REPLAY_MAX_PAGES = 40;
 // The plugin targets Node 24; React Native's shared ambient declarations omit
@@ -782,12 +795,12 @@ export class EventRuntime {
   private dispatch(event: HookEvent, agent: PluginHookAgent, identity: string, facts: Facts, parentSignal?: AbortSignal,
     options: {
       ruleId?: string;
-      initialRequestVersion?: string;
+      permission?: PermissionExecution;
       compactReservation?: () => void;
       origin?: { ticket?: ObservationTicket };
     } = {}) {
     if (parentSignal?.aborted || this.lifetime.signal.aborted) return Promise.resolve();
-    const { ruleId, initialRequestVersion, compactReservation, origin } = options;
+    const { ruleId, permission, compactReservation, origin } = options;
     let noteOrdinal = 0;
     return this.runner.dispatch(event, agent, identity, facts, async (action, delivery, config, laneSignal, beforePermission, startSubmissionTimer) => {
       const signal = this.observerSignal(parentSignal ? observerAbort.any([parentSignal, laneSignal]) : laneSignal);
@@ -803,56 +816,63 @@ export class EventRuntime {
         },
       });
       if (action.type === "permission") {
-        const ruleVersion = permissionRuleVersion(config, agent, facts);
         const skipped = (reason: string) => ({ state: "skipped" as const, reason });
-        if (!ruleVersion || initialRequestVersion === undefined) return skipped("请求或规则已变更");
-        let invalidated = false;
-        const checkSettings = (settings: RecoverySettings | null) => {
-          if (!settings || permissionRuleVersion(settings, agent, facts) !== ruleVersion) invalidated = true;
-        };
-        const currentRequest = async () => {
-          const refreshed = await bounded(sdk.refresh(), signal).catch(() => undefined);
+        if (!permission || !permission.isCurrent(config)) return skipped("请求或规则已变更");
+        if (permission.kind === "direct") {
+          if (action.decision === "option") return skipped("请求或规则已变更");
+          await beforePermission({ behavior: action.decision });
+          const settings = await this.settings().catch(() => undefined);
+          if (signal.aborted || !settings || !permission.isCurrent(settings)) return skipped("请求或规则已变更");
+          const decision: DirectPermissionDecision = action.decision === "allow"
+            ? { type: "allow" }
+            : { type: "deny", ...(action.reason && { message: action.reason }) };
+          permission.decide(decision);
+          return { state: "confirmed" as const, reason: "已生成权限决定", permissionDecision: true as const };
+        }
+        if (action.decision !== "option") return skipped("请求或规则已变更");
+        const currentRequest = async (lookupSignal: AbortSignal) => {
+          const refreshed = await bounded(sdk.refresh(), lookupSignal).catch(() => undefined);
           const snapshot = requestSnapshot(refreshed)?.value as { agent?: PaseoAgent } | undefined;
           const target = snapshot?.agent;
           if (!target || target.id !== agent.id || target.provider !== agent.provider || target.background ||
-              target.archivedAt || target.status === "closed" || (target.workspaceId ?? null) !== agent.workspaceId) return;
-          const pending = requestSnapshot(target.pendingPermissions)?.value;
-          if (!Array.isArray(pending)) return;
-          const captured = pending.map(captureRequest).find(p => p?.requestId === identity);
-          if (!captured || captured.request.kind !== "tool" || captured.requestVersion !== initialRequestVersion) return;
+              target.archivedAt || target.status === "closed" || (target.workspaceId ?? null) !== agent.workspaceId) return null;
+          if (!Array.isArray(target.pendingPermissions)) return null;
+          const captured = target.pendingPermissions
+            .map(request => captureRequest(request, "snapshot"))
+            .find(candidate => candidate?.requestId === identity);
+          if (!captured) return;
+          if (captured.request.kind !== "tool" || captured.requestVersion !== permission.requestVersion) return null;
           return { target, ...captured };
         };
-        const lane = requestLane(agent.id, identity);
-        this.permissionGuards.set(lane, checkSettings);
-        try {
-          const first = await currentRequest();
-          if (!first) return skipped("会话或权限请求已变更");
-          const choice = first.request.actions?.find(a => a.id === action.option);
-          if (action.decision === "option" && !choice) throw new Error("当前请求缺少指定选项");
-          const behavior = action.decision === "option" ? choice!.behavior : action.decision;
-          const selected = action.decision === "option" ? { selectedActionId: choice!.id } : {};
-          const denyMessage = action.decision === "option" ? action.optionDenyReason : action.reason;
-          const response: AgentPermissionResponse = { behavior, ...selected, ...(behavior === "deny" && denyMessage && { message: denyMessage }) };
-          const requestVersion = first.requestVersion;
-          const fresh = await this.settings();
-          if (signal.aborted || invalidated || permissionRuleVersion(fresh, first.target, { ...requestFacts(first.request), "agent.parentAgentId": agent.parentAgentId }) !== ruleVersion) {
-            return skipped("请求或规则已变更");
-          }
-          await beforePermission({ behavior, ...selected });
-          const settings = await this.settings().catch(() => undefined);
-          const latest = await currentRequest();
-          if (!latest || latest.requestVersion !== requestVersion) return skipped("会话或权限请求已变更");
-          if (signal.aborted || invalidated || !settings || permissionRuleVersion(settings, latest.target, { ...requestFacts(latest.request), "agent.parentAgentId": agent.parentAgentId }) !== ruleVersion) {
-            return skipped("请求或规则已变更");
-          }
-          const finish = startSubmissionTimer();
-          try {
-            await bounded(sdk.respondToPermission({ requestId: identity, response }), signal).catch(() => { throw new DeliveryUncertain("权限应答结果待确认"); });
-          } finally { finish(); }
-          return { state: "pending", reason: "权限应答已提交" };
-        } finally {
-          this.permissionGuards.delete(lane);
+        // A provider option needs the request to be published before the daemon
+        // can accept a selectedActionId.
+        const waitSignal = observerAbort.any([signal, observerAbort.timeout(PERMISSION_PENDING_TIMEOUT_MS)]);
+        let first = await currentRequest(waitSignal);
+        while (first === undefined && !waitSignal.aborted && !permission.isInvalidated()) {
+          await delay(PERMISSION_PENDING_POLL_MS, waitSignal).catch(() => {});
+          if (waitSignal.aborted || permission.isInvalidated()) break;
+          first = await currentRequest(waitSignal);
         }
+        if (!first) return skipped("未找到可应答的待处理权限请求");
+        const choice = first.request.actions?.find(option => option.id === action.option);
+        if (!choice) throw new Error("当前请求缺少指定选项");
+        const attempt = { behavior: choice.behavior, selectedActionId: choice.id };
+        const response: AgentPermissionResponse = {
+          ...attempt,
+          ...(choice.behavior === "deny" && action.optionDenyReason && { message: action.optionDenyReason }),
+        };
+        const fresh = await this.settings();
+        if (signal.aborted || !permission.isCurrent(fresh, first.target)) return skipped("请求或规则已变更");
+        await beforePermission(attempt);
+        const settings = await this.settings().catch(() => undefined);
+        const latest = await currentRequest(signal);
+        if (!latest) return skipped("会话或权限请求已变更");
+        if (signal.aborted || !settings || !permission.isCurrent(settings, latest.target)) return skipped("请求或规则已变更");
+        const finish = startSubmissionTimer();
+        try {
+          await bounded(sdk.respondToPermission({ requestId: identity, response }), signal).catch(() => { throw new DeliveryUncertain("权限应答结果待确认"); });
+        } finally { finish(); }
+        return { state: "pending", reason: "权限应答已提交" };
       }
       if (isCompactAction(action) && event === "contextHigh") {
         const session = sessionFor(this.api!, agent.id);
@@ -872,7 +892,7 @@ export class EventRuntime {
       throw new Error("此事件不支持该动作");
     }, ruleId, sessionFor(this.api!, agent.id), origin);
   }
-  async permission(event: RequestEvent) {
+  async permission(event: RequestEvent, hookSignal = this.lifetime.signal): Promise<PluginAgentPermissionDecision> {
     const safeEvent = requestSnapshot(event)?.value as RequestEvent | undefined;
     const observation = this.controller.observation;
     if (!safeEvent) {
@@ -889,7 +909,7 @@ export class EventRuntime {
       return;
     }
     const safeAgent = safeEvent.agent;
-    const captured = captureRequest(safeEvent.request);
+    const captured = captureRequest(safeEvent.request, "hook");
     const observedFacts = captured && !safeAgent?.background && observation.isActive(safeAgent?.id)
       ? requestFacts(captured.request) : undefined;
     const ticket = observation.permission(safeAgent, observedFacts);
@@ -898,10 +918,12 @@ export class EventRuntime {
       return;
     }
     const { request, requestId } = captured;
-    const start = Date.now(), openAtArrival = this.openIds.get(safeEvent.agent.id);
-    return this.enqueue(safeEvent.agent.id, async signal => {
-      const { agent } = safeEvent;
-      if (agent.background) return;
+    const { agent } = safeEvent;
+    const start = Date.now(), openAtArrival = this.openIds.get(agent.id);
+    const lane = requestLane(agent.id, requestId);
+    let decision: DirectPermissionDecision | undefined;
+    await this.enqueue(agent.id, async signal => {
+      if (agent.background || hookSignal.aborted) return;
       const config = await this.reminderSettings();
       if (config && (!config.enabled || !config.hookRules.some(r => r.enabled && isRequestLaneEvent(r.event)))) {
         observation.recordFor(ticket, config.enabled ? "no-match" : "disabled");
@@ -919,11 +941,60 @@ export class EventRuntime {
         observation.recordFor(ticket, "deferred", { reasonCode: config ? "permission-schedule-deferred" : "settings-unavailable" });
         return;
       }
-      await this.dispatch("permission", agent, requestId, facts, signal, {
-        initialRequestVersion: captured.requestVersion,
-        origin: { ticket },
-      });
-    }, requestLane(safeEvent.agent.id, requestId));
+      const gateSignal = observerAbort.any([signal, hookSignal]);
+      if (gateSignal.aborted) return;
+      if (!config.hookRules.some(rule => rule.event === "permission")) {
+        observation.recordFor(ticket, "no-match");
+        return;
+      }
+      const selection = selectHookRule(config.hookRules, "permission", agent.provider, agent.workspaceId,
+        { ...eventFields(agent), ...facts }, config.actionLists);
+      const origin = { ticket };
+      if (selection.status !== "matched") {
+        await this.dispatch("permission", agent, requestId, facts, gateSignal, { origin });
+        return;
+      }
+      const action = hookActions(selection.rule, config.actionLists).find(step => step.type === "permission");
+      if (!action) {
+        void this.enqueue(agent.id, async feedbackSignal => {
+          await this.dispatch("permission", agent, requestId, facts, feedbackSignal, { origin });
+        }, lane).catch(() => {});
+        return;
+      }
+      const revision = ruleVersion(selection.rule, config.actionLists);
+      let invalidated = false;
+      const isCurrent = (settings: RecoverySettings | null, currentAgent?: PaseoAgent) => {
+        const target = currentAgent ?? agent;
+        if (!settings || permissionRuleVersion(settings, target, { ...facts, "agent.parentAgentId": agent.parentAgentId }) !== revision) {
+          invalidated = true;
+        }
+        return !invalidated;
+      };
+      this.permissionGuards.set(lane, isCurrent);
+      if (action.decision === "option") {
+        // The daemon publishes the pending request only after this hook returns.
+        void this.enqueue(agent.id, async optionSignal => {
+          await this.dispatch("permission", agent, requestId, facts, optionSignal, {
+            permission: { kind: "option", requestVersion: captured.requestVersion, isCurrent, isInvalidated: () => invalidated }, origin,
+          });
+        }, lane).finally(() => this.permissionGuards.delete(lane)).catch(() => {});
+        return;
+      }
+      try {
+        await this.dispatch("permission", agent, requestId, facts, gateSignal, {
+          permission: { kind: "direct", isCurrent, decide: result => { decision = result; } }, origin,
+        });
+        if (decision && !invalidated && !gateSignal.aborted) {
+          // Native decisions have no after hook. Keep the join facts, but let
+          // existing maintenance expire them if the request never becomes pending.
+          await writeAtomic(path, { agentId: agent.id, requestId, done: true, facts });
+        }
+        if (invalidated || gateSignal.aborted) decision = undefined;
+      } finally {
+        this.permissionGuards.delete(lane);
+      }
+    }, lane);
+    return hookSignal.aborted ? undefined : decision;
   }
   private requestPath(agent: string, id: string) { return join(this.directory, "requests", hash(JSON.stringify([agent,id])) + ".json"); }
   async resolved(event: PluginHookEvents["agent.permission.after"]) {
@@ -959,6 +1030,12 @@ export class EventRuntime {
         ...projectFields({ resolution }, resolutionKeys) }, signal);
     }, lane, true);
   }
+  async created(agent: PluginHookAgent) {
+    await this.enqueue(agent.id, async signal => {
+      await this.dispatch("created", agent, agent.id, {}, signal);
+    });
+  }
+
   async started({ agent, turnId }: PluginHookEvents["agent.turn.before"]) {
     const start = Date.now(), openAtArrival = this.openIds.get(agent.id);
     return this.enqueue(agent.id, async signal => {
